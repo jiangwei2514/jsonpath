@@ -1,0 +1,175 @@
+package jsonpath
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"sync"
+	"unicode/utf8"
+)
+
+// Type is a type of the JSONPath function extension type system
+// (RFC 9535 Section 2.4.1).
+type Type uint8
+
+const (
+	// ValueType values are JSON values or Nothing. At run time they are
+	// represented by *Value, where a nil *Value denotes Nothing.
+	ValueType Type = iota + 1
+	// LogicalType values are LogicalTrue or LogicalFalse, represented by bool.
+	LogicalType
+	// NodesType values are nodelists, represented by NodeList.
+	NodesType
+)
+
+// String returns the RFC 9535 name of the type.
+func (t Type) String() string {
+	switch t {
+	case ValueType:
+		return "ValueType"
+	case LogicalType:
+		return "LogicalType"
+	case NodesType:
+		return "NodesType"
+	}
+	return fmt.Sprintf("Type(%d)", uint8(t))
+}
+
+// Function is a function extension (RFC 9535 Section 2.4).
+//
+// Call receives one argument per parameter, represented according to the
+// parameter's declared type (*Value, bool or NodeList), and must return a
+// value represented according to Result. Call must be safe for concurrent use.
+type Function struct {
+	Name   string
+	Params []Type
+	Result Type
+	Call   func(args []any) any
+}
+
+func (f *Function) validate() error {
+	if f == nil || f.Call == nil {
+		return errors.New("jsonpath: function has no Call implementation")
+	}
+	if !isFunctionName(f.Name) {
+		return fmt.Errorf("jsonpath: invalid function name %q", f.Name)
+	}
+	for _, p := range f.Params {
+		if p < ValueType || p > NodesType {
+			return fmt.Errorf("jsonpath: function %s: invalid parameter type %v", f.Name, p)
+		}
+	}
+	if f.Result < ValueType || f.Result > NodesType {
+		return fmt.Errorf("jsonpath: function %s: invalid result type %v", f.Name, f.Result)
+	}
+	return nil
+}
+
+// isFunctionName reports whether s matches
+// function-name = LCALPHA *( LCALPHA / "_" / DIGIT ).
+func isFunctionName(s string) bool {
+	if s == "" || s[0] < 'a' || s[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if c := s[i]; !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func argValue(a any) *Value {
+	v, _ := a.(*Value)
+	return v
+}
+
+func builtinFunctions() []*Function {
+	return []*Function{
+		{
+			// length(): RFC 9535 Section 2.4.4.
+			Name: "length", Params: []Type{ValueType}, Result: ValueType,
+			Call: func(args []any) any {
+				v := argValue(args[0])
+				switch v.Kind() {
+				case KindString:
+					return Int(int64(utf8.RuneCountInString(v.s)))
+				case KindArray, KindObject:
+					return Int(int64(v.Len()))
+				}
+				return (*Value)(nil)
+			},
+		},
+		{
+			// count(): RFC 9535 Section 2.4.5.
+			Name: "count", Params: []Type{NodesType}, Result: ValueType,
+			Call: func(args []any) any {
+				l, _ := args[0].(NodeList)
+				return Int(int64(len(l)))
+			},
+		},
+		{
+			// match(): RFC 9535 Section 2.4.6.
+			Name: "match", Params: []Type{ValueType, ValueType}, Result: LogicalType,
+			Call: func(args []any) any { return regexpCall(args, true) },
+		},
+		{
+			// search(): RFC 9535 Section 2.4.7.
+			Name: "search", Params: []Type{ValueType, ValueType}, Result: LogicalType,
+			Call: func(args []any) any { return regexpCall(args, false) },
+		},
+		{
+			// value(): RFC 9535 Section 2.4.8.
+			Name: "value", Params: []Type{NodesType}, Result: ValueType,
+			Call: func(args []any) any {
+				if l, _ := args[0].(NodeList); len(l) == 1 {
+					return l[0].Value
+				}
+				return (*Value)(nil)
+			},
+		},
+	}
+}
+
+func regexpCall(args []any, full bool) bool {
+	s, pat := argValue(args[0]), argValue(args[1])
+	if s.Kind() != KindString || pat.Kind() != KindString {
+		return false
+	}
+	re := cachedIRegexp(pat.s, full)
+	return re != nil && re.MatchString(s.s)
+}
+
+type regexpKey struct {
+	pattern string
+	full    bool
+}
+
+const regexpCacheSize = 512
+
+var regexpCache struct {
+	sync.Mutex
+	m map[regexpKey]*regexp.Regexp
+}
+
+// cachedIRegexp compiles an I-Regexp, returning nil if it is invalid.
+func cachedIRegexp(pattern string, full bool) *regexp.Regexp {
+	key := regexpKey{pattern, full}
+	regexpCache.Lock()
+	re, ok := regexpCache.m[key]
+	regexpCache.Unlock()
+	if ok {
+		return re
+	}
+	re, err := compileIRegexp(pattern, full)
+	if err != nil {
+		re = nil
+	}
+	regexpCache.Lock()
+	if regexpCache.m == nil || len(regexpCache.m) >= regexpCacheSize {
+		regexpCache.m = make(map[regexpKey]*regexp.Regexp)
+	}
+	regexpCache.m[key] = re
+	regexpCache.Unlock()
+	return re
+}

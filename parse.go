@@ -1,0 +1,770 @@
+package jsonpath
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+// SyntaxError reports an invalid JSONPath query: either a violation of the
+// RFC 9535 grammar or an expression that is not well-typed.
+type SyntaxError struct {
+	Query  string // the query being parsed
+	Offset int    // byte offset in Query where the error was detected
+	Msg    string // description of the error
+}
+
+func (e *SyntaxError) Error() string {
+	return fmt.Sprintf("jsonpath: %s at offset %d in %q", e.Msg, e.Offset, e.Query)
+}
+
+// I-JSON (RFC 7493) range for integers used in index and slice selectors.
+const maxSafeInt = 1<<53 - 1
+
+type parser struct {
+	funcs map[string]*Function
+	src   string
+	pos   int
+	// absRef is set when a filter expression contains an absolute query ($...).
+	absRef bool
+}
+
+func (p *parser) errorf(pos int, format string, args ...any) error {
+	return &SyntaxError{Query: p.src, Offset: pos, Msg: fmt.Sprintf(format, args...)}
+}
+
+func (p *parser) eof() bool { return p.pos >= len(p.src) }
+
+func (p *parser) peek() byte {
+	if p.pos >= len(p.src) {
+		return 0
+	}
+	return p.src[p.pos]
+}
+
+// skipS skips blank space: S = *( %x20 / %x09 / %x0A / %x0D ).
+func (p *parser) skipS() {
+	for p.pos < len(p.src) {
+		switch p.src[p.pos] {
+		case ' ', '\t', '\n', '\r':
+			p.pos++
+		default:
+			return
+		}
+	}
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+// jsonpath-query = root-identifier segments
+func (p *parser) parseQuery() (*query, error) {
+	if !utf8.ValidString(p.src) {
+		return nil, p.errorf(0, "query is not valid UTF-8")
+	}
+	if p.peek() != '$' {
+		return nil, p.errorf(0, "query must start with '$'")
+	}
+	p.pos++
+	segs, err := p.parseSegments()
+	if err != nil {
+		return nil, err
+	}
+	if !p.eof() {
+		return nil, p.errorf(p.pos, "unexpected character %q", p.src[p.pos])
+	}
+	return &query{segments: segs}, nil
+}
+
+// segments = *( S segment )
+func (p *parser) parseSegments() ([]*segment, error) {
+	var segs []*segment
+	for {
+		save := p.pos
+		p.skipS()
+		switch p.peek() {
+		case '[':
+			sels, err := p.parseBracketed()
+			if err != nil {
+				return nil, err
+			}
+			segs = append(segs, &segment{selectors: sels})
+		case '.':
+			descendant := p.pos+1 < len(p.src) && p.src[p.pos+1] == '.'
+			if descendant {
+				p.pos += 2
+			} else {
+				p.pos++
+			}
+			var sels []selector
+			switch {
+			case descendant && p.peek() == '[':
+				var err error
+				if sels, err = p.parseBracketed(); err != nil {
+					return nil, err
+				}
+			case p.peek() == '*':
+				p.pos++
+				sels = []selector{wildcardSelector{}}
+			default:
+				name, ok := p.parseShorthand()
+				if !ok {
+					return nil, p.errorf(p.pos, "expected member name or '*' after '.'")
+				}
+				sels = []selector{&nameSelector{name: name}}
+			}
+			segs = append(segs, &segment{descendant: descendant, selectors: sels})
+		default:
+			p.pos = save
+			return segs, nil
+		}
+	}
+}
+
+func isNameFirst(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_' || r >= 0x80
+}
+
+// member-name-shorthand = name-first *name-char
+func (p *parser) parseShorthand() (string, bool) {
+	start := p.pos
+	for p.pos < len(p.src) {
+		r, size := utf8.DecodeRuneInString(p.src[p.pos:])
+		if !isNameFirst(r) && !(p.pos > start && r >= '0' && r <= '9') {
+			break
+		}
+		p.pos += size
+	}
+	return p.src[start:p.pos], p.pos > start
+}
+
+// bracketed-selection = "[" S selector *( S "," S selector ) S "]"
+func (p *parser) parseBracketed() ([]selector, error) {
+	p.pos++
+	var sels []selector
+	for {
+		p.skipS()
+		sel, err := p.parseSelector()
+		if err != nil {
+			return nil, err
+		}
+		sels = append(sels, sel)
+		p.skipS()
+		switch p.peek() {
+		case ',':
+			p.pos++
+		case ']':
+			p.pos++
+			return sels, nil
+		default:
+			return nil, p.errorf(p.pos, "expected ',' or ']'")
+		}
+	}
+}
+
+func (p *parser) parseSelector() (selector, error) {
+	switch c := p.peek(); {
+	case c == '\'' || c == '"':
+		name, err := p.parseStringLiteral()
+		if err != nil {
+			return nil, err
+		}
+		return &nameSelector{name: name}, nil
+	case c == '*':
+		p.pos++
+		return wildcardSelector{}, nil
+	case c == '?':
+		p.pos++
+		p.skipS()
+		start := p.pos
+		e, err := p.parseLogicalOr()
+		if err != nil {
+			return nil, err
+		}
+		l, err := p.toLogical(e, start)
+		if err != nil {
+			return nil, err
+		}
+		return &filterSelector{expr: l}, nil
+	case c == ':' || c == '-' || isDigit(c):
+		return p.parseIndexOrSlice()
+	}
+	return nil, p.errorf(p.pos, "invalid selector")
+}
+
+// index-selector = int
+// slice-selector = [ start S ] ":" S [ end S ] [ ":" [ S step ] ]
+func (p *parser) parseIndexOrSlice() (selector, error) {
+	s := &sliceSelector{step: 1}
+	if p.peek() != ':' {
+		n, err := p.parseInt()
+		if err != nil {
+			return nil, err
+		}
+		save := p.pos
+		p.skipS()
+		if p.peek() != ':' {
+			p.pos = save
+			return &indexSelector{index: n}, nil
+		}
+		s.start, s.hasStart = n, true
+	}
+	p.pos++ // first ':'
+	p.skipS()
+	if c := p.peek(); c == '-' || isDigit(c) {
+		n, err := p.parseInt()
+		if err != nil {
+			return nil, err
+		}
+		s.end, s.hasEnd = n, true
+		p.skipS()
+	}
+	if p.peek() == ':' {
+		p.pos++
+		save := p.pos
+		p.skipS()
+		if c := p.peek(); c == '-' || isDigit(c) {
+			n, err := p.parseInt()
+			if err != nil {
+				return nil, err
+			}
+			s.step = n
+		} else {
+			p.pos = save
+		}
+	}
+	return s, nil
+}
+
+// int = "0" / ( [ "-" ] DIGIT1 *DIGIT ), restricted to the I-JSON range.
+func (p *parser) parseInt() (int64, error) {
+	start := p.pos
+	if p.peek() == '-' {
+		p.pos++
+	}
+	if !isDigit(p.peek()) {
+		return 0, p.errorf(p.pos, "expected digit")
+	}
+	if p.peek() == '0' {
+		p.pos++
+		if p.pos-start == 2 {
+			return 0, p.errorf(start, "negative zero is not a valid integer")
+		}
+		if isDigit(p.peek()) {
+			return 0, p.errorf(start, "leading zeros are not allowed")
+		}
+		return 0, nil
+	}
+	for isDigit(p.peek()) {
+		p.pos++
+	}
+	n, err := strconv.ParseInt(p.src[start:p.pos], 10, 64)
+	if err != nil || n > maxSafeInt || n < -maxSafeInt {
+		return 0, p.errorf(start, "integer %s out of range", p.src[start:p.pos])
+	}
+	return n, nil
+}
+
+// parseStringLiteral parses a single- or double-quoted string literal.
+func (p *parser) parseStringLiteral() (string, error) {
+	quote := p.src[p.pos]
+	p.pos++
+	var b strings.Builder
+	for {
+		if p.eof() {
+			return "", p.errorf(p.pos, "unterminated string literal")
+		}
+		c := p.src[p.pos]
+		switch {
+		case c == quote:
+			p.pos++
+			return b.String(), nil
+		case c == '\\':
+			p.pos++
+			if p.eof() {
+				return "", p.errorf(p.pos, "unterminated string literal")
+			}
+			e := p.src[p.pos]
+			p.pos++
+			switch e {
+			case 'b':
+				b.WriteByte('\b')
+			case 'f':
+				b.WriteByte('\f')
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				b.WriteByte('\r')
+			case 't':
+				b.WriteByte('\t')
+			case '/', '\\':
+				b.WriteByte(e)
+			case quote:
+				b.WriteByte(quote)
+			case 'u':
+				r, err := p.parseUnicodeEscape()
+				if err != nil {
+					return "", err
+				}
+				b.WriteRune(r)
+			default:
+				return "", p.errorf(p.pos-2, "invalid escape sequence \\%c", e)
+			}
+		case c < 0x20:
+			return "", p.errorf(p.pos, "control character in string literal")
+		default:
+			b.WriteByte(c)
+			p.pos++
+		}
+	}
+}
+
+// parseUnicodeEscape parses hexchar after "\u", including surrogate pairs.
+func (p *parser) parseUnicodeEscape() (rune, error) {
+	start := p.pos - 2
+	hi, err := p.parseHex4()
+	if err != nil {
+		return 0, err
+	}
+	switch {
+	case hi >= 0xDC00 && hi <= 0xDFFF:
+		return 0, p.errorf(start, "unpaired low surrogate")
+	case hi >= 0xD800 && hi <= 0xDBFF:
+		if !strings.HasPrefix(p.src[p.pos:], `\u`) {
+			return 0, p.errorf(start, "unpaired high surrogate")
+		}
+		p.pos += 2
+		lo, err := p.parseHex4()
+		if err != nil {
+			return 0, err
+		}
+		if lo < 0xDC00 || lo > 0xDFFF {
+			return 0, p.errorf(start, "invalid surrogate pair")
+		}
+		return 0x10000 + (hi-0xD800)<<10 + (lo - 0xDC00), nil
+	}
+	return hi, nil
+}
+
+func (p *parser) parseHex4() (rune, error) {
+	if p.pos+4 > len(p.src) {
+		return 0, p.errorf(p.pos, "invalid unicode escape")
+	}
+	var r rune
+	for i := range 4 {
+		c := p.src[p.pos+i]
+		var d byte
+		switch {
+		case c >= '0' && c <= '9':
+			d = c - '0'
+		case c >= 'a' && c <= 'f':
+			d = c - 'a' + 10
+		case c >= 'A' && c <= 'F':
+			d = c - 'A' + 10
+		default:
+			return 0, p.errorf(p.pos, "invalid unicode escape")
+		}
+		r = r<<4 | rune(d)
+	}
+	p.pos += 4
+	return r, nil
+}
+
+// expr is a parsed (sub)expression whose type is resolved by its context.
+type expr struct {
+	kind    exprKind
+	logical logicalExpr
+	lit     *Value
+	query   *query
+	call    *funcCall
+}
+
+type exprKind uint8
+
+const (
+	exprLogical exprKind = iota // logical-or/and/not, paren-expr, comparison
+	exprLiteral
+	exprQuery
+	exprFunc
+)
+
+// logical-or-expr = logical-and-expr *( S "||" S logical-and-expr )
+func (p *parser) parseLogicalOr() (expr, error) {
+	start := p.pos
+	first, err := p.parseLogicalAnd()
+	if err != nil {
+		return expr{}, err
+	}
+	var terms orExpr
+	for {
+		save := p.pos
+		p.skipS()
+		if !strings.HasPrefix(p.src[p.pos:], "||") {
+			p.pos = save
+			break
+		}
+		if terms == nil {
+			l, err := p.toLogical(first, start)
+			if err != nil {
+				return expr{}, err
+			}
+			terms = orExpr{l}
+		}
+		p.pos += 2
+		p.skipS()
+		pos := p.pos
+		next, err := p.parseLogicalAnd()
+		if err != nil {
+			return expr{}, err
+		}
+		l, err := p.toLogical(next, pos)
+		if err != nil {
+			return expr{}, err
+		}
+		terms = append(terms, l)
+	}
+	if terms == nil {
+		return first, nil
+	}
+	return expr{kind: exprLogical, logical: terms}, nil
+}
+
+// logical-and-expr = basic-expr *( S "&&" S basic-expr )
+func (p *parser) parseLogicalAnd() (expr, error) {
+	start := p.pos
+	first, err := p.parseBasic()
+	if err != nil {
+		return expr{}, err
+	}
+	var terms andExpr
+	for {
+		save := p.pos
+		p.skipS()
+		if !strings.HasPrefix(p.src[p.pos:], "&&") {
+			p.pos = save
+			break
+		}
+		if terms == nil {
+			l, err := p.toLogical(first, start)
+			if err != nil {
+				return expr{}, err
+			}
+			terms = andExpr{l}
+		}
+		p.pos += 2
+		p.skipS()
+		pos := p.pos
+		next, err := p.parseBasic()
+		if err != nil {
+			return expr{}, err
+		}
+		l, err := p.toLogical(next, pos)
+		if err != nil {
+			return expr{}, err
+		}
+		terms = append(terms, l)
+	}
+	if terms == nil {
+		return first, nil
+	}
+	return expr{kind: exprLogical, logical: terms}, nil
+}
+
+// basic-expr = paren-expr / comparison-expr / test-expr
+func (p *parser) parseBasic() (expr, error) {
+	start := p.pos
+	switch p.peek() {
+	case '!':
+		p.pos++
+		p.skipS()
+		pos := p.pos
+		var inner expr
+		var err error
+		if p.peek() == '(' {
+			inner, err = p.parseParen()
+		} else {
+			inner, err = p.parsePrimary()
+		}
+		if err != nil {
+			return expr{}, err
+		}
+		l, err := p.toLogical(inner, pos)
+		if err != nil {
+			return expr{}, err
+		}
+		return expr{kind: exprLogical, logical: notExpr{l}}, nil
+	case '(':
+		return p.parseParen()
+	}
+	left, err := p.parsePrimary()
+	if err != nil {
+		return expr{}, err
+	}
+	save := p.pos
+	p.skipS()
+	op, ok := p.parseCmpOp()
+	if !ok {
+		p.pos = save
+		return left, nil
+	}
+	p.skipS()
+	rpos := p.pos
+	right, err := p.parsePrimary()
+	if err != nil {
+		return expr{}, err
+	}
+	l, err := p.toComparable(left, start)
+	if err != nil {
+		return expr{}, err
+	}
+	r, err := p.toComparable(right, rpos)
+	if err != nil {
+		return expr{}, err
+	}
+	return expr{kind: exprLogical, logical: compareExpr{op: op, left: l, right: r}}, nil
+}
+
+func (p *parser) parseCmpOp() (cmpOp, bool) {
+	rest := p.src[p.pos:]
+	for _, c := range [...]struct {
+		s  string
+		op cmpOp
+	}{{"==", opEq}, {"!=", opNe}, {"<=", opLe}, {">=", opGe}, {"<", opLt}, {">", opGt}} {
+		if strings.HasPrefix(rest, c.s) {
+			p.pos += len(c.s)
+			return c.op, true
+		}
+	}
+	return 0, false
+}
+
+// paren-expr (without the optional "!") = "(" S logical-expr S ")"
+func (p *parser) parseParen() (expr, error) {
+	p.pos++
+	p.skipS()
+	start := p.pos
+	e, err := p.parseLogicalOr()
+	if err != nil {
+		return expr{}, err
+	}
+	p.skipS()
+	if p.peek() != ')' {
+		return expr{}, p.errorf(p.pos, "expected ')'")
+	}
+	p.pos++
+	l, err := p.toLogical(e, start)
+	if err != nil {
+		return expr{}, err
+	}
+	return expr{kind: exprLogical, logical: l}, nil
+}
+
+// parsePrimary parses a literal, a filter query or a function expression.
+func (p *parser) parsePrimary() (expr, error) {
+	start := p.pos
+	switch c := p.peek(); {
+	case c == '$' || c == '@':
+		p.pos++
+		if c == '$' {
+			p.absRef = true
+		}
+		segs, err := p.parseSegments()
+		if err != nil {
+			return expr{}, err
+		}
+		return expr{kind: exprQuery, query: &query{relative: c == '@', segments: segs}}, nil
+	case c == '\'' || c == '"':
+		s, err := p.parseStringLiteral()
+		if err != nil {
+			return expr{}, err
+		}
+		return expr{kind: exprLiteral, lit: String(s)}, nil
+	case c == '-' || isDigit(c):
+		return p.parseNumber()
+	case c >= 'a' && c <= 'z':
+		for p.pos < len(p.src) {
+			c := p.src[p.pos]
+			if !(c >= 'a' && c <= 'z' || isDigit(c) || c == '_') {
+				break
+			}
+			p.pos++
+		}
+		name := p.src[start:p.pos]
+		if p.peek() == '(' {
+			return p.parseFunction(name, start)
+		}
+		switch name {
+		case "true":
+			return expr{kind: exprLiteral, lit: trueValue}, nil
+		case "false":
+			return expr{kind: exprLiteral, lit: falseValue}, nil
+		case "null":
+			return expr{kind: exprLiteral, lit: nullValue}, nil
+		}
+		return expr{}, p.errorf(start, "unexpected identifier %q", name)
+	}
+	if p.eof() {
+		return expr{}, p.errorf(p.pos, "unexpected end of query")
+	}
+	return expr{}, p.errorf(p.pos, "unexpected character %q", p.src[p.pos])
+}
+
+// number = ( int / "-0" ) [ frac ] [ exp ]
+func (p *parser) parseNumber() (expr, error) {
+	start := p.pos
+	if p.peek() == '-' {
+		p.pos++
+	}
+	if !isDigit(p.peek()) {
+		return expr{}, p.errorf(p.pos, "invalid number")
+	}
+	if p.peek() == '0' {
+		p.pos++
+		if isDigit(p.peek()) {
+			return expr{}, p.errorf(start, "leading zeros are not allowed")
+		}
+	} else {
+		for isDigit(p.peek()) {
+			p.pos++
+		}
+	}
+	if p.peek() == '.' {
+		p.pos++
+		if !isDigit(p.peek()) {
+			return expr{}, p.errorf(p.pos, "expected digit after decimal point")
+		}
+		for isDigit(p.peek()) {
+			p.pos++
+		}
+	}
+	if c := p.peek(); c == 'e' || c == 'E' {
+		p.pos++
+		if c := p.peek(); c == '+' || c == '-' {
+			p.pos++
+		}
+		if !isDigit(p.peek()) {
+			return expr{}, p.errorf(p.pos, "expected digit in exponent")
+		}
+		for isDigit(p.peek()) {
+			p.pos++
+		}
+	}
+	return expr{kind: exprLiteral, lit: numberFromText(p.src[start:p.pos])}, nil
+}
+
+// function-expr = function-name "(" S [ function-argument
+// *( S "," S function-argument ) ] S ")"
+func (p *parser) parseFunction(name string, start int) (expr, error) {
+	fn := p.funcs[name]
+	if fn == nil {
+		return expr{}, p.errorf(start, "unknown function %s()", name)
+	}
+	p.pos++ // '('
+	p.skipS()
+	var args []expr
+	var argPos []int
+	if p.peek() != ')' {
+		for {
+			argPos = append(argPos, p.pos)
+			a, err := p.parseLogicalOr()
+			if err != nil {
+				return expr{}, err
+			}
+			args = append(args, a)
+			p.skipS()
+			if p.peek() != ',' {
+				break
+			}
+			p.pos++
+			p.skipS()
+		}
+	}
+	if p.peek() != ')' {
+		return expr{}, p.errorf(p.pos, "expected ',' or ')' in arguments of %s()", name)
+	}
+	p.pos++
+	if len(args) != len(fn.Params) {
+		return expr{}, p.errorf(start, "function %s() expects %d argument(s), got %d", name, len(fn.Params), len(args))
+	}
+	call := &funcCall{fn: fn, args: make([]funcArg, len(args))}
+	for i, a := range args {
+		fa, err := p.toArg(a, fn.Params[i], argPos[i], name)
+		if err != nil {
+			return expr{}, err
+		}
+		call.args[i] = fa
+	}
+	return expr{kind: exprFunc, call: call}, nil
+}
+
+// toLogical converts e for use as a test expression / LogicalType operand.
+func (p *parser) toLogical(e expr, pos int) (logicalExpr, error) {
+	switch e.kind {
+	case exprLogical:
+		return e.logical, nil
+	case exprQuery:
+		return existsExpr{q: e.query, singular: e.query.isSingular()}, nil
+	case exprFunc:
+		switch e.call.fn.Result {
+		case LogicalType:
+			return funcLogicalExpr{e.call}, nil
+		case NodesType:
+			return funcExistsExpr{e.call}, nil
+		}
+		return nil, p.errorf(pos, "result of %s() is ValueType and cannot be used as a test expression", e.call.fn.Name)
+	}
+	return nil, p.errorf(pos, "literal cannot be used as a test expression")
+}
+
+// toComparable converts e for use as an operand of a comparison.
+func (p *parser) toComparable(e expr, pos int) (valueExpr, error) {
+	switch e.kind {
+	case exprLiteral:
+		return literalExpr{e.lit}, nil
+	case exprQuery:
+		if !e.query.isSingular() {
+			return nil, p.errorf(pos, "non-singular query is not comparable")
+		}
+		return singularQueryExpr{e.query}, nil
+	case exprFunc:
+		if e.call.fn.Result != ValueType {
+			return nil, p.errorf(pos, "result of %s() is %v and is not comparable", e.call.fn.Name, e.call.fn.Result)
+		}
+		return funcValueExpr{e.call}, nil
+	}
+	return nil, p.errorf(pos, "logical expression is not comparable")
+}
+
+// toArg converts e into an argument for a parameter of type typ
+// (RFC 9535 Section 2.4.3).
+func (p *parser) toArg(e expr, typ Type, pos int, fname string) (funcArg, error) {
+	switch typ {
+	case ValueType:
+		if e.kind == exprLogical {
+			return funcArg{}, p.errorf(pos, "argument of %s() must be ValueType", fname)
+		}
+		v, err := p.toComparable(e, pos)
+		if err != nil {
+			return funcArg{}, err
+		}
+		return funcArg{typ: typ, value: v}, nil
+	case LogicalType:
+		if e.kind == exprLiteral {
+			return funcArg{}, p.errorf(pos, "argument of %s() must be LogicalType", fname)
+		}
+		l, err := p.toLogical(e, pos)
+		if err != nil {
+			return funcArg{}, err
+		}
+		return funcArg{typ: typ, logical: l}, nil
+	case NodesType:
+		switch {
+		case e.kind == exprQuery:
+			return funcArg{typ: typ, nodes: queryNodesExpr{e.query}}, nil
+		case e.kind == exprFunc && e.call.fn.Result == NodesType:
+			return funcArg{typ: typ, nodes: funcNodesExpr{e.call}}, nil
+		}
+		return funcArg{}, p.errorf(pos, "argument of %s() must be NodesType (a query)", fname)
+	}
+	return funcArg{}, p.errorf(pos, "invalid parameter type %v", typ)
+}

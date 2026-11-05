@@ -1,0 +1,90 @@
+package jsonpath
+
+import (
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"os"
+	"slices"
+	"testing"
+)
+
+// ctsCase is a test case of the JSONPath Compliance Test Suite
+// (https://github.com/jsonpath-standard/jsonpath-compliance-test-suite).
+type ctsCase struct {
+	Name            string           `json:"name"`
+	Selector        string           `json:"selector"`
+	Document        jsontext.Value   `json:"document"`
+	Result          jsontext.Value   `json:"result"`
+	Results         []jsontext.Value `json:"results"`
+	ResultPaths     []string         `json:"result_paths"`
+	ResultsPaths    [][]string       `json:"results_paths"`
+	InvalidSelector bool             `json:"invalid_selector"`
+}
+
+func TestCompliance(t *testing.T) {
+	data, err := os.ReadFile("testdata/cts.json")
+	if err != nil {
+		t.Skipf("compliance test suite not available: %v", err)
+	}
+	var suite struct {
+		Tests []ctsCase `json:"tests"`
+	}
+	if err := json.Unmarshal(data, &suite); err != nil {
+		t.Fatalf("decode cts.json: %v", err)
+	}
+	if len(suite.Tests) == 0 {
+		t.Fatal("no tests in cts.json")
+	}
+	for _, tc := range suite.Tests {
+		t.Run(tc.Name, func(t *testing.T) {
+			p, err := Parse(tc.Selector)
+			if tc.InvalidSelector {
+				if err == nil {
+					t.Fatalf("Parse(%q) succeeded, want error", tc.Selector)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", tc.Selector, err)
+			}
+			doc, err := ParseJSON(tc.Document)
+			if err != nil {
+				t.Fatalf("ParseJSON(document): %v", err)
+			}
+			nodes := p.Query(doc)
+			got := Array(nodes.Values()...)
+			gotPaths := nodes.Paths()
+
+			if tc.Result != nil {
+				want := mustParseJSON(t, tc.Result)
+				if !got.Equal(want) {
+					t.Errorf("Query(%q)\n got: %v\nwant: %v", tc.Selector, got, want)
+				}
+				if tc.ResultPaths != nil && !slices.Equal(gotPaths, tc.ResultPaths) {
+					t.Errorf("Query(%q) paths\n got: %q\nwant: %q", tc.Selector, gotPaths, tc.ResultPaths)
+				}
+				return
+			}
+			for i, r := range tc.Results {
+				want := mustParseJSON(t, r)
+				if !got.Equal(want) {
+					continue
+				}
+				if tc.ResultsPaths != nil && !slices.Equal(gotPaths, tc.ResultsPaths[i]) {
+					continue
+				}
+				return
+			}
+			t.Errorf("Query(%q)\n got: %v %q\nwant one of: %s", tc.Selector, got, gotPaths, tc.Results)
+		})
+	}
+}
+
+func mustParseJSON(t *testing.T, data []byte) *Value {
+	t.Helper()
+	v, err := ParseJSON(data)
+	if err != nil {
+		t.Fatalf("ParseJSON(%s): %v", data, err)
+	}
+	return v
+}
