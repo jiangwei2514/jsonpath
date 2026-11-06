@@ -2,6 +2,7 @@ package jsonpath
 
 import (
 	"encoding/json/jsontext"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -101,21 +102,22 @@ func (p *Path) IsSingular() bool { return p.q.isSingular() }
 // Query applies the query to the root value and returns the resulting
 // nodelist. Each node carries its Normalized Path.
 func (p *Path) Query(root *Value) NodeList {
-	if root == nil {
-		return nil
-	}
-	ctx := &evalCtx{root: root}
-	return p.q.eval(ctx, root, rootLocation)
+	return p.collect(root, rootLocation, 0)
 }
 
 // QueryValues is like [Path.Query] but returns only the values. It does not
 // track node locations and is therefore cheaper.
 func (p *Path) QueryValues(root *Value) []*Value {
+	return p.collect(root, nil, 0).Values()
+}
+
+// collect evaluates the query on root and returns the first limit nodes, or
+// all nodes if limit is 0.
+func (p *Path) collect(root *Value, loc *location, limit int) NodeList {
 	if root == nil {
 		return nil
 	}
-	ctx := &evalCtx{root: root}
-	return p.q.eval(ctx, root, nil).Values()
+	return p.q.collect(&evalCtx{root: root}, root, loc, limit)
 }
 
 // QueryJSON parses data as JSON (see [ParseJSON]) and applies the query to
@@ -128,14 +130,34 @@ func (p *Path) QueryJSON(data []byte, opts ...jsontext.Options) (NodeList, error
 	return p.Query(root), nil
 }
 
-// Get returns the value selected by the query if the result contains exactly
-// one node. It reports false if the result is empty or has several nodes,
-// even if the query is not singular (see [Path.IsSingular]); use
-// [Path.Query] to tell these cases apart.
-func (p *Path) Get(root *Value) (*Value, bool) {
-	vs := p.QueryValues(root)
-	if len(vs) != 1 {
-		return nil, false
+// ErrNoMatch is returned by [Path.QueryOne] when the query selects no node.
+var ErrNoMatch = errors.New("jsonpath: query selected no node")
+
+// ErrMultipleMatches is returned by [Path.QueryOne] when the query selects
+// more than one node.
+var ErrMultipleMatches = errors.New("jsonpath: query selected more than one node")
+
+// QueryOne returns the value of the only node selected by the query. It
+// returns [ErrNoMatch] if the result is empty and [ErrMultipleMatches] if it
+// has several nodes. A singular query (see [Path.IsSingular]) never returns
+// ErrMultipleMatches. Evaluation stops at the second node.
+func (p *Path) QueryOne(root *Value) (*Value, error) {
+	switch l := p.collect(root, nil, 2); len(l) {
+	case 0:
+		return nil, ErrNoMatch
+	case 1:
+		return l[0].Value, nil
+	default:
+		return nil, ErrMultipleMatches
 	}
-	return vs[0], true
+}
+
+// QueryFirst returns the value of the first node selected by the query, in
+// the order of [Path.Query], and reports whether there was one. Evaluation
+// stops at the first node.
+func (p *Path) QueryFirst(root *Value) (*Value, bool) {
+	if l := p.collect(root, nil, 1); len(l) > 0 {
+		return l[0].Value, true
+	}
+	return nil, false
 }

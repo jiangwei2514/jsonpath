@@ -50,9 +50,9 @@ func TestStreamCompliance(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Stream(%q): %v", tc.Selector, err)
 			}
-			if !Array(got.Values()...).Equal(Array(want.Values()...)) || !slices.Equal(got.Paths(), want.Paths()) {
+			if !Array(got.Values()...).Equal(Array(want.Values()...)) || !slices.Equal(got.NormalizedPaths(), want.NormalizedPaths()) {
 				t.Errorf("Stream(%q)\n got: %v %q\nwant: %v %q", tc.Selector,
-					Array(got.Values()...), got.Paths(), Array(want.Values()...), want.Paths())
+					Array(got.Values()...), got.NormalizedPaths(), Array(want.Values()...), want.NormalizedPaths())
 			}
 		})
 	}
@@ -117,7 +117,7 @@ func TestStreamDecoderNDJSON(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got = append(got, n.Path()+"="+n.Value.String())
+			got = append(got, n.NormalizedPath()+"="+n.Value.String())
 			if first {
 				break
 			}
@@ -149,7 +149,7 @@ func TestStreamDecoderNested(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got = append(got, n.Path()+"="+n.Value.String())
+			got = append(got, n.NormalizedPath()+"="+n.Value.String())
 		}
 	}
 	if _, err := dec.ReadToken(); err != nil {

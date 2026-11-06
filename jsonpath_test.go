@@ -74,13 +74,13 @@ func TestLocations(t *testing.T) {
 	if len(nodes) != 1 {
 		t.Fatalf("got %d nodes", len(nodes))
 	}
-	if got, want := nodes[0].Path(), `$['a'][0]['x\'\\y\u0001/~']`; got != want {
+	if got, want := nodes[0].NormalizedPath(), `$['a'][0]['x\'\\y\u0001/~']`; got != want {
 		t.Errorf("Path() = %s, want %s", got, want)
 	}
 	if got, want := nodes[0].Pointer(), jsontext.Pointer("/a/0/x'\\y\x01~1~0"); got != want {
 		t.Errorf("Pointer() = %q, want %q", got, want)
 	}
-	if got := MustParse(`$`).Query(doc)[0].Path(); got != "$" {
+	if got := MustParse(`$`).Query(doc)[0].NormalizedPath(); got != "$" {
 		t.Errorf("root Path() = %s", got)
 	}
 }
@@ -133,6 +133,47 @@ func TestCustomFunction(t *testing.T) {
 	}
 	if _, err := Parse(`$[?upper(@.name)]`); err == nil {
 		t.Error("default parser accepted unknown function")
+	}
+}
+
+// TestEarlyStop checks that evaluation stops as soon as enough results are
+// found: filters are counted with a function extension that is always true.
+func TestEarlyStop(t *testing.T) {
+	calls := 0
+	p := NewParser()
+	if err := p.Register(&Function{
+		Name: "seen", Params: []Type{ValueType}, Result: LogicalType,
+		Call: func([]any) any { calls++; return true },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	doc := mustParseJSON(t, []byte(`{"a":[[1,2,3],[4,5,6],[7,8,9]],"b":[[[1,2],[3]]]}`))
+	data := []byte(doc.String())
+
+	for _, tt := range []struct {
+		name  string
+		query string
+		run   func(*Path)
+		calls int
+	}{
+		{"Query", `$.a[*][?seen(@)]`, func(q *Path) { q.Query(doc) }, 9},
+		{"QueryFirst", `$.a[*][?seen(@)]`, func(q *Path) { q.QueryFirst(doc) }, 1},
+		{"QueryOne", `$.a[*][?seen(@)]`, func(q *Path) { q.QueryOne(doc) }, 2},
+		{"QueryOne/descendant", `$..[?seen(@)]`, func(q *Path) { q.QueryOne(doc) }, 2},
+		// The existence test of the outer filter stops at the first inner
+		// match, so each of the 3 rows is tested once.
+		{"exists", `$.a[?@[?seen(@)]]`, func(q *Path) { q.Query(doc) }, 3},
+		{"Stream/remainder", `$.b..[?seen(@)]`, func(q *Path) {
+			for range q.Stream(bytes.NewReader(data)) {
+				break
+			}
+		}, 1},
+	} {
+		calls = 0
+		tt.run(p.MustParse(tt.query))
+		if calls != tt.calls {
+			t.Errorf("%s: %s evaluated the filter %d times, want %d", tt.name, tt.query, calls, tt.calls)
+		}
 	}
 }
 
@@ -199,7 +240,7 @@ func TestValueJSON(t *testing.T) {
 			t.Errorf("ParseJSON(%q) succeeded, want error", bad)
 		}
 	}
-	if !slices.Equal(MustParse(`$.a.*`).Query(v).Paths(), []string{`$['a']['z']`, `$['a']['y']`, `$['a']['x']`}) {
+	if !slices.Equal(MustParse(`$.a.*`).Query(v).NormalizedPaths(), []string{`$['a']['z']`, `$['a']['y']`, `$['a']['x']`}) {
 		t.Error("object member order not preserved")
 	}
 }
@@ -408,8 +449,8 @@ func FuzzValue(f *testing.F) {
 				}
 				got = append(got, n)
 			}
-			if !Array(got.Values()...).Equal(Array(want.Values()...)) || !slices.Equal(got.Paths(), want.Paths()) {
-				t.Fatalf("%s: Stream %q, Query %q", p, got.Paths(), want.Paths())
+			if !Array(got.Values()...).Equal(Array(want.Values()...)) || !slices.Equal(got.NormalizedPaths(), want.NormalizedPaths()) {
+				t.Fatalf("%s: Stream %q, Query %q", p, got.NormalizedPaths(), want.NormalizedPaths())
 			}
 		}
 	})
@@ -660,11 +701,26 @@ func TestParserAPI(t *testing.T) {
 	}()
 
 	p := MustParse(`$[*]`)
-	if v, ok := p.Get(Array(Int(1))); !ok || v.Float() != 1 {
-		t.Errorf("Get = %v, %v", v, ok)
-	}
-	if _, ok := p.Get(doc); ok {
-		t.Error("Get should fail for several nodes")
+	for _, tt := range []struct {
+		root    *Value
+		one     string // value returned by QueryOne, or "" on error
+		oneErr  error
+		first   string // value returned by QueryFirst, or "" if none
+		firstOK bool
+	}{
+		{Array(Int(1)), "1", nil, "1", true},
+		{doc, "", ErrMultipleMatches, "1", true},
+		{Array(), "", ErrNoMatch, "", false},
+		{nil, "", ErrNoMatch, "", false},
+	} {
+		v, err := p.QueryOne(tt.root)
+		if err != tt.oneErr || (err == nil) != (v != nil) || v != nil && v.String() != tt.one {
+			t.Errorf("QueryOne(%v) = %v, %v; want %s, %v", tt.root, v, err, tt.one, tt.oneErr)
+		}
+		v, ok := p.QueryFirst(tt.root)
+		if ok != tt.firstOK || ok != (v != nil) || v != nil && v.String() != tt.first {
+			t.Errorf("QueryFirst(%v) = %v, %v; want %s, %v", tt.root, v, ok, tt.first, tt.firstOK)
+		}
 	}
 	if got := Array(p.QueryValues(doc)...).String(); got != `[1,2]` {
 		t.Errorf("QueryValues = %s", got)

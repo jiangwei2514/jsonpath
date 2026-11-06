@@ -48,10 +48,10 @@ func (l *location) steps() []*location {
 	return s
 }
 
-// Path returns the Normalized Path (RFC 9535 Section 2.7) of the node,
-// such as $['store']['book'][0]. It returns "" if the location of the node is
-// not tracked (nodes passed to function extensions).
-func (n Node) Path() string {
+// NormalizedPath returns the Normalized Path (RFC 9535 Section 2.7) of the
+// node, such as $['store']['book'][0]. It returns "" if the location of the
+// node is not tracked (nodes passed to function extensions).
+func (n Node) NormalizedPath() string {
 	if n.loc == nil {
 		return ""
 	}
@@ -70,7 +70,7 @@ func (n Node) Path() string {
 
 // Pointer returns the location of the node as a JSON Pointer (RFC 6901).
 // It returns "" both for the root node and for untracked locations; use
-// [Node.Path], which returns "$" for the root, to tell them apart.
+// [Node.NormalizedPath], which returns "$" for the root, to tell them apart.
 func (n Node) Pointer() jsontext.Pointer {
 	var p jsontext.Pointer
 	if n.loc == nil {
@@ -130,11 +130,11 @@ func (l NodeList) Values() []*Value {
 	return vs
 }
 
-// Paths returns the Normalized Paths of the nodes.
-func (l NodeList) Paths() []string {
+// NormalizedPaths returns the Normalized Paths of the nodes.
+func (l NodeList) NormalizedPaths() []string {
 	ps := make([]string, len(l))
 	for i, n := range l {
-		ps[i] = n.Path()
+		ps[i] = n.NormalizedPath()
 	}
 	return ps
 }

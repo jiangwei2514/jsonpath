@@ -14,7 +14,7 @@
 //	}
 //	nodes, err := p.QueryJSON(data)
 //	for _, n := range nodes {
-//		fmt.Println(n.Path(), n.Value)
+//		fmt.Println(n.NormalizedPath(), n.Value)
 //	}
 //
 // # Supported features

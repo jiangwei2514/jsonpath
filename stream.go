@@ -127,13 +127,25 @@ type streamer struct {
 	segs    []*segment
 	prefix  int
 	ctx     evalCtx
+	rest    walker // evaluates the segments after the prefix in memory
 	yield   func(Node, error) bool
 	stopped bool // the consumer stopped the iteration
 	err     error
 }
 
 func (p *Path) newStreamer(dec *jsontext.Decoder, yield func(Node, error) bool) *streamer {
-	return &streamer{dec: dec, segs: p.q.segments, prefix: p.streamPrefix, yield: yield}
+	s := &streamer{dec: dec, segs: p.q.segments, prefix: p.streamPrefix, yield: yield}
+	s.rest = walker{ctx: &s.ctx, segs: s.segs, yield: s.yieldNode}
+	return s
+}
+
+// yieldNode passes a result node to the consumer.
+func (s *streamer) yieldNode(n Node) bool {
+	if !s.yield(n, nil) {
+		s.stopped = true
+		return false
+	}
+	return true
 }
 
 // run evaluates the query on the next value of the decoder. It reports
@@ -168,23 +180,10 @@ func (s *streamer) skip() bool {
 	return true
 }
 
-// emit evaluates the segments from index i on in memory and yields the
-// results.
+// emit passes v, located at loc, through the segments from index i on in
+// memory and yields the results as they are found.
 func (s *streamer) emit(v *Value, loc *location, i int) bool {
-	if i == len(s.segs) {
-		if !s.yield(Node{Value: v, loc: loc}, nil) {
-			s.stopped = true
-			return false
-		}
-		return true
-	}
-	for _, n := range applySegments(&s.ctx, s.segs[i:], NodeList{{Value: v, loc: loc}}) {
-		if !s.yield(n, nil) {
-			s.stopped = true
-			return false
-		}
-	}
-	return true
+	return s.rest.walk(i, Node{Value: v, loc: loc})
 }
 
 // value processes the next value of the decoder, located at loc, as input

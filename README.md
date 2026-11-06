@@ -22,7 +22,7 @@ if err != nil { /* *jsonpath.SyntaxError */ }
 nodes, err := p.QueryJSON(data)           // 也可以先 jsonpath.ParseJSON(data)，再调用 p.Query(v)
 if err != nil { /* JSON 解析错误 */ }
 for _, n := range nodes {
-    fmt.Println(n.Path(), n.Pointer(), n.Value) // 规范化路径、JSON Pointer、值
+    fmt.Println(n.NormalizedPath(), n.Pointer(), n.Value) // 规范化路径、JSON Pointer、值
 }
 ```
 
@@ -50,7 +50,7 @@ path, _ := p.Parse(`$[?upper(@.name) == 'BOB']`)
 
 nodes, _ := path.QueryJSON([]byte(`[{"name":"alice"},{"name":"bob"},{"name":42}]`))
 for _, n := range nodes {
-    fmt.Println(n.Path(), n.Value)
+    fmt.Println(n.NormalizedPath(), n.Value)
 }
 ```
 
@@ -64,7 +64,7 @@ $[1] {"name":"bob"}
 
 `Register` 会复制传入的 `Function`。`Call` 的返回值必须与 `Result` 声明的类型一致（`ValueType` 返回 `*Value`，`LogicalType` 返回 `bool`，`NodesType` 返回 `NodeList`；`ValueType` 和 `NodesType` 也可以直接返回 `nil`），否则会 panic 并给出明确信息。
 
-`*jsonpath.Value` 实现了 `encoding/json` 和 `encoding/json/v2` 的序列化接口（`MarshalJSONTo` 和 `UnmarshalJSONFrom`）。对象成员会保持原始顺序，数字会保留原始文本。`Value` 是不可变的：`Array`、`Object` 会复制传入的切片，反序列化只能写入零值 `Value`（否则返回 `ErrNotZeroValue`）。任意 Go 值可以用 `jsonpath.ValueOf(x)` 转成 `*Value`；只需要值、不需要路径时可用 `p.QueryValues(v)`，开销更小。
+`*jsonpath.Value` 实现了 `encoding/json` 和 `encoding/json/v2` 的序列化接口（`MarshalJSONTo` 和 `UnmarshalJSONFrom`）。对象成员会保持原始顺序，数字会保留原始文本。`Value` 是不可变的：`Array`、`Object` 会复制传入的切片，反序列化只能写入零值 `Value`（否则返回 `ErrNotZeroValue`）。任意 Go 值可以用 `jsonpath.ValueOf(x)` 转成 `*Value`；只需要值、不需要路径时可用 `p.QueryValues(v)`，开销更小。只需要一个结果时，`p.QueryOne(v)` 要求结果恰好一个（否则返回 `ErrNoMatch` 或 `ErrMultipleMatches`），`p.QueryFirst(v)` 返回第一个结果。
 
 ## 流式查询
 
@@ -75,7 +75,7 @@ $[1] {"name":"bob"}
 ```go
 for n, err := range p.Stream(bytes.NewReader(data)) {
     if err != nil { return err }   // 前面可能已经输出过部分结果，错误放在最后返回
-    fmt.Println(n.Path(), n.Value)
+    fmt.Println(n.NormalizedPath(), n.Value)
 }
 fmt.Println(p.StreamPrefix())
 ```
@@ -100,7 +100,7 @@ dec := jsontext.NewDecoder(r)
 for dec.PeekKind() != jsontext.KindInvalid {
     for n, err := range p.StreamDecoder(dec) { // 提前 break 也会把当前值读完，dec 可以继续使用
         if err != nil { return err }
-        fmt.Println(n.Path(), n.Value)
+        fmt.Println(n.NormalizedPath(), n.Value)
     }
 }
 ```

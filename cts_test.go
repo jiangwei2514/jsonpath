@@ -53,7 +53,7 @@ func TestCompliance(t *testing.T) {
 			}
 			nodes := p.Query(doc)
 			got := Array(nodes.Values()...)
-			gotPaths := nodes.Paths()
+			gotPaths := nodes.NormalizedPaths()
 
 			if tc.Result != nil {
 				want := mustParseJSON(t, tc.Result)

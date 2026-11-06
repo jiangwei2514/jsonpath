@@ -19,7 +19,7 @@ func Example() {
 		panic(err)
 	}
 	for _, n := range nodes {
-		fmt.Println(n.Path(), n.Value)
+		fmt.Println(n.NormalizedPath(), n.Value)
 	}
 	// Output:
 	// $['store']['book'][0]['title'] "Sayings of the Century"
