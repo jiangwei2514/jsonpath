@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -238,11 +239,77 @@ func TestValueSize(t *testing.T) {
 	if strconv.IntSize != 64 {
 		t.Skip("layout checked on 64-bit platforms only")
 	}
-	if got := unsafe.Sizeof(Value{}); got != 32 {
-		t.Errorf("unsafe.Sizeof(Value{}) = %d, want 32", got)
+	if got := unsafe.Sizeof(Value{}); got != 24 {
+		t.Errorf("unsafe.Sizeof(Value{}) = %d, want 24", got)
 	}
 	if got := unsafe.Sizeof(object{}); got != 32 {
 		t.Errorf("unsafe.Sizeof(object{}) = %d, want 32", got)
+	}
+	limit := uint64(math.MaxUint32) // a variable, so this compiles where int is 32 bits
+	if fitsLen(int(limit+1)) || !fitsLen(int(limit)) {
+		t.Errorf("fitsLen: limit is not math.MaxUint32")
+	}
+}
+
+// TestValueTooLong checks that lengths beyond maxValueLen are reported as
+// errors when decoding or parsing, and panic in the constructors. The limit
+// is lowered so the test does not need 4 GiB inputs.
+func TestValueTooLong(t *testing.T) {
+	defer func(old uint64) { maxValueLen = old }(maxValueLen)
+	maxValueLen = 3
+
+	for _, src := range []string{`"abc"`, `123`, `[1,2,3]`, `{"long name":[1,2,3]}`, `[[1,2,3],"abc"]`} {
+		if _, err := ParseJSON([]byte(src)); err != nil {
+			t.Errorf("ParseJSON(%s) = %v, want success", src, err)
+		}
+	}
+	for _, src := range []string{`"abcd"`, `1234`, `-1.5`, `[1,2,3,4]`, `{"a":[[1,2,3,4]]}`, `["abcd"]`} {
+		if _, err := ParseJSON([]byte(src)); !errors.Is(err, errValueTooLong) {
+			t.Errorf("ParseJSON(%s) error = %v, want errValueTooLong", src, err)
+		}
+		var v Value
+		if err := json.Unmarshal([]byte(src), &v); !errors.Is(err, errValueTooLong) {
+			t.Errorf("json.Unmarshal(%s) error = %v, want errValueTooLong", src, err)
+		}
+	}
+
+	var streamErr error
+	for _, err := range MustParse(`$[0]`).Stream(strings.NewReader(`["abcd"]`)) {
+		if err != nil {
+			streamErr = err
+			break
+		}
+	}
+	if !errors.Is(streamErr, errValueTooLong) {
+		t.Errorf("Stream error = %v, want errValueTooLong", streamErr)
+	}
+
+	for _, q := range []string{`$[?@ == 'abcd']`, `$[?@ == 1234]`} {
+		if _, err := Parse(q); err == nil || !strings.Contains(err.Error(), "too long") {
+			t.Errorf("Parse(%q) error = %v, want literal too long", q, err)
+		}
+	}
+	for _, q := range []string{`$[?@ == 'abc']`, `$['abcd']`, `$.abcdef`} {
+		if _, err := Parse(q); err != nil {
+			t.Errorf("Parse(%q) = %v, want success", q, err)
+		}
+	}
+
+	for name, f := range map[string]func(){
+		"String": func() { String("abcd") },
+		"Array":  func() { Array(nil, nil, nil, nil) },
+	} {
+		func() {
+			defer func() {
+				if r := recover(); r != errValueTooLong {
+					t.Errorf("%s: recovered %v, want errValueTooLong", name, r)
+				}
+			}()
+			f()
+		}()
+	}
+	if String("abc").Text() != "abc" || Array(nil, nil, nil).Len() != 3 {
+		t.Error("values at the limit must be accepted")
 	}
 }
 

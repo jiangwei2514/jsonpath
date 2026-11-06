@@ -578,6 +578,9 @@ func (p *parser) parsePrimary() (expr, error) {
 		if err != nil {
 			return expr{}, err
 		}
+		if !fitsLen(len(s)) {
+			return expr{}, p.errorf(start, "string literal too long")
+		}
 		return expr{kind: exprLiteral, lit: String(s)}, nil
 	case c == '-' || isDigit(c):
 		return p.parseNumber()
@@ -648,6 +651,9 @@ func (p *parser) parseNumber() (expr, error) {
 		for isDigit(p.peek()) {
 			p.pos++
 		}
+	}
+	if !fitsLen(p.pos - start) {
+		return expr{}, p.errorf(start, "number literal too long")
 	}
 	return expr{kind: exprLiteral, lit: numberFromText(p.src[start:p.pos])}, nil
 }

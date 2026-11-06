@@ -24,7 +24,7 @@ const indexThreshold = 8
 // slices returned by [Value.Elems] and [Value.Members] must be treated as
 // read-only.
 type Value struct {
-	// Value is a tagged union kept at 32 bytes on 64-bit platforms, since a
+	// Value is a tagged union kept at 24 bytes on 64-bit platforms, since a
 	// parsed document holds one Value per JSON value. The meaning of p and l
 	// depends on kind:
 	//
@@ -39,37 +39,61 @@ type Value struct {
 	// memory alive. It must only be read through the accessors below, and
 	// only after checking kind: reading p as the wrong type is memory
 	// corruption, not a panic.
+	//
+	// l is a uint32 declared right after kind so that both share one word;
+	// lengths are therefore limited to maxValueLen.
 	kind jsontext.Kind
+	l    uint32
 	p    unsafe.Pointer
-	l    int
 	f    float64
 }
 
+// maxValueLen is the maximum length in bytes of a string or number text, and
+// the maximum number of elements of an array, that a Value can hold. It is a
+// variable so that tests can lower it.
+var maxValueLen uint64 = math.MaxUint32
+
+// errValueTooLong is returned when decoding a string, number or array longer
+// than maxValueLen.
+var errValueTooLong = errors.New("jsonpath: JSON string, number or array exceeds 4294967295 bytes or elements")
+
+// fitsLen reports whether n is at most maxValueLen.
+func fitsLen(n int) bool { return uint64(n) <= maxValueLen }
+
+// valueLen converts n to the stored length, panicking if it is too large.
+// Decoders check fitsLen first and report errValueTooLong instead.
+func valueLen(n int) uint32 {
+	if !fitsLen(n) {
+		panic(errValueTooLong)
+	}
+	return uint32(n)
+}
+
 // str returns the content of a String or the literal text of a Number.
-func (v *Value) str() string { return unsafe.String((*byte)(v.p), v.l) }
+func (v *Value) str() string { return unsafe.String((*byte)(v.p), int(v.l)) }
 
 // num returns the value of a Number.
 func (v *Value) num() float64 { return v.f }
 
 // arr returns the elements of an Array. The result has cap == len, so
 // appending to it never writes into the shared backing array.
-func (v *Value) arr() []*Value { return unsafe.Slice((**Value)(v.p), v.l) }
+func (v *Value) arr() []*Value { return unsafe.Slice((**Value)(v.p), int(v.l)) }
 
 // obj returns the data of an Object.
 func (v *Value) obj() *object { return (*object)(v.p) }
 
 func newString(s string) *Value {
-	return &Value{kind: jsontext.KindString, p: unsafe.Pointer(unsafe.StringData(s)), l: len(s)}
+	return &Value{kind: jsontext.KindString, l: valueLen(len(s)), p: unsafe.Pointer(unsafe.StringData(s))}
 }
 
 func newNumber(text string, f float64) *Value {
-	return &Value{kind: jsontext.KindNumber, p: unsafe.Pointer(unsafe.StringData(text)), l: len(text), f: f}
+	return &Value{kind: jsontext.KindNumber, l: valueLen(len(text)), p: unsafe.Pointer(unsafe.StringData(text)), f: f}
 }
 
 // newArray returns an array Value that takes ownership of elems. A non-nil
 // empty elems keeps [Value.Elems] non-nil for empty arrays.
 func newArray(elems []*Value) *Value {
-	return &Value{kind: jsontext.KindBeginArray, p: unsafe.Pointer(unsafe.SliceData(elems)), l: len(elems)}
+	return &Value{kind: jsontext.KindBeginArray, l: valueLen(len(elems)), p: unsafe.Pointer(unsafe.SliceData(elems))}
 }
 
 // newObject returns an object Value that takes ownership of members.
@@ -167,10 +191,12 @@ func numberFromText(text string) *Value {
 	return newNumber(text, f)
 }
 
-// String returns a JSON string.
+// String returns a JSON string. It panics if s is longer than
+// [math.MaxUint32] bytes.
 func String(s string) *Value { return newString(s) }
 
 // Array returns a JSON array. elems is copied; nil elements become null.
+// It panics if there are more than [math.MaxUint32] elements.
 func Array(elems ...*Value) *Value {
 	a := make([]*Value, len(elems))
 	for i, e := range elems {
@@ -700,13 +726,21 @@ func DecodeValue(dec *jsontext.Decoder) (*Value, error) {
 		return falseValue, nil
 	case jsontext.KindTrue:
 		return trueValue, nil
-	case jsontext.KindString:
-		return String(tok.String()), nil
-	case jsontext.KindNumber:
-		return numberFromText(tok.String()), nil
+	case jsontext.KindString, jsontext.KindNumber:
+		s := tok.String()
+		if !fitsLen(len(s)) {
+			return nil, errValueTooLong
+		}
+		if tok.Kind() == jsontext.KindString {
+			return String(s), nil
+		}
+		return numberFromText(s), nil
 	case jsontext.KindBeginArray:
 		var elems []*Value
 		for dec.PeekKind() != jsontext.KindEndArray {
+			if !fitsLen(len(elems) + 1) {
+				return nil, errValueTooLong
+			}
 			e, err := DecodeValue(dec)
 			if err != nil {
 				return nil, err
