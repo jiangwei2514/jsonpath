@@ -103,7 +103,7 @@ func (s *segment) descend(ctx *evalCtx, n Node, out NodeList) NodeList {
 			out = s.descend(ctx, Node{Value: e, loc: n.loc.elem(i)}, out)
 		}
 	case jsontext.KindBeginObject:
-		for _, m := range v.members {
+		for _, m := range v.obj.members {
 			out = s.descend(ctx, Node{Value: m.Value, loc: n.loc.child(m.Name)}, out)
 		}
 	}
@@ -132,7 +132,7 @@ func (wildcardSelector) apply(_ *evalCtx, n Node, out NodeList) NodeList {
 			out = append(out, Node{Value: e, loc: n.loc.elem(i)})
 		}
 	case jsontext.KindBeginObject:
-		for _, m := range v.members {
+		for _, m := range v.obj.members {
 			out = append(out, Node{Value: m.Value, loc: n.loc.child(m.Name)})
 		}
 	}
@@ -227,7 +227,7 @@ func (s *filterSelector) apply(ctx *evalCtx, n Node, out NodeList) NodeList {
 			}
 		}
 	case jsontext.KindBeginObject:
-		for _, m := range v.members {
+		for _, m := range v.obj.members {
 			if s.expr.test(ctx, m.Value) {
 				out = append(out, Node{Value: m.Value, loc: n.loc.child(m.Name)})
 			}

@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 const bookstore = `{
@@ -226,6 +228,91 @@ func TestValueImmutable(t *testing.T) {
 	if b, err := json.Marshal(&Value{}); err != nil || string(b) != `null` {
 		t.Errorf("Marshal(zero Value) = %s, %v", b, err)
 	}
+}
+
+// TestValueSize guards the memory layout of Value: every JSON scalar, array
+// and object in a parsed document costs one Value.
+func TestValueSize(t *testing.T) {
+	if strconv.IntSize != 64 {
+		t.Skip("layout checked on 64-bit platforms only")
+	}
+	if got := unsafe.Sizeof(Value{}); got != 64 {
+		t.Errorf("unsafe.Sizeof(Value{}) = %d, want 64", got)
+	}
+	if got := unsafe.Sizeof(object{}); got != 32 {
+		t.Errorf("unsafe.Sizeof(object{}) = %d, want 32", got)
+	}
+	if (&Value{}).Get("a") != nil || (&Value{}).Len() != 0 || (&Value{}).Members() != nil {
+		t.Error("zero Value must behave as a non-object")
+	}
+}
+
+// TestObjectLazyIndex checks that the name index of large objects is built on
+// the second lookup only, and that lookups agree before and after.
+func TestObjectLazyIndex(t *testing.T) {
+	small := mustParseJSON(t, []byte(`{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8}`))
+	var ms []Member
+	for i, name := range strings.Split("a b c d e f g h i a", " ") {
+		ms = append(ms, Member{name, Int(int64(i + 1))})
+	}
+	large := Object(ms...) // 10 members, 9 distinct names
+
+	state := func(v *Value) string {
+		switch p := v.obj.index.Load(); p {
+		case nil:
+			return "none"
+		case scannedOnce:
+			return "scanned"
+		default:
+			return fmt.Sprintf("indexed(%d)", len(*p))
+		}
+	}
+	check := func(v *Value, want string) {
+		t.Helper()
+		if got := state(v); got != want {
+			t.Errorf("%v: index state = %s, want %s", v, got, want)
+		}
+	}
+
+	check(small, "none")
+	check(large, "none")
+	for range 3 {
+		small.Get("h")
+	}
+	check(small, "none")
+
+	lookups := []struct {
+		name string
+		want *Value
+	}{{"i", Int(9)}, {"a", Int(1)}, {"z", nil}, {"h", Int(8)}}
+	for i, lk := range lookups {
+		if got := large.Get(lk.name); !got.Equal(lk.want) {
+			t.Errorf("lookup %d: Get(%q) = %v, want %v", i, lk.name, got, lk.want)
+		}
+		if i == 0 {
+			check(large, "scanned")
+		}
+	}
+	check(large, "indexed(9)")
+
+	// Concurrent first lookups on a shared value must agree.
+	shared := mustParseJSON(t, []byte(`{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9}`))
+	done := make(chan bool)
+	for range 8 {
+		go func() {
+			ok := true
+			for _, m := range shared.Members() {
+				ok = ok && shared.Get(m.Name) == m.Value
+			}
+			done <- ok
+		}()
+	}
+	for range 8 {
+		if !<-done {
+			t.Error("concurrent Get returned a wrong member")
+		}
+	}
+	check(shared, "indexed(9)")
 }
 
 func TestValueEqualDuplicates(t *testing.T) {

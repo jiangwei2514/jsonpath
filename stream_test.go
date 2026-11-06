@@ -202,6 +202,17 @@ func TestStreamSkipsUnselected(t *testing.T) {
 	}
 }
 
+func BenchmarkParseJSON(b *testing.B) {
+	data := largeDocument(20000)
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := ParseJSON(data); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkFilter(b *testing.B) {
 	data := largeDocument(20000)
 	p := MustParse(`$.items[?@.price == 99].id`)

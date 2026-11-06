@@ -9,10 +9,11 @@ import (
 	"io"
 	"math"
 	"strconv"
+	"sync/atomic"
 )
 
-// indexThreshold is the number of object members above which a hash index is
-// built to speed up name lookups.
+// indexThreshold is the number of object members above which a hash index may
+// be built to speed up name lookups (see [object.lookupIndex]).
 const indexThreshold = 8
 
 // Value is an immutable JSON value.
@@ -21,13 +22,62 @@ const indexThreshold = 8
 // textual representation. A Value must not be modified after construction;
 // slices returned by [Value.Elems] and [Value.Members] must be treated as
 // read-only.
+//
+// Only the fields of the value's kind are set: s for strings, s and n for
+// numbers, elems for arrays and obj for objects. Object data lives behind a
+// pointer to keep Value small (64 bytes on 64-bit platforms), since documents
+// usually contain far more scalars and arrays than objects.
 type Value struct {
-	kind    jsontext.Kind // Null, False, True, Number, String, BeginArray or BeginObject
-	s       string        // string content, or the literal text of a number
-	n       float64
-	elems   []*Value
+	kind  jsontext.Kind // Null, False, True, Number, String, BeginArray or BeginObject
+	s     string        // string content, or the literal text of a number
+	n     float64       // numeric value of a number
+	elems []*Value      // array elements
+	obj   *object       // object data; non-nil iff kind is BeginObject
+}
+
+// object holds the data of a JSON object.
+type object struct {
 	members []Member
-	index   map[string]int
+	// index maps each name to the position of its first member. It is built
+	// lazily, see lookupIndex. It is nil until the first lookup, then
+	// scannedOnce, then the built index.
+	index atomic.Pointer[map[string]int]
+}
+
+// scannedOnce marks an object whose members have been scanned once by name.
+var scannedOnce = new(map[string]int)
+
+// lookupIndex returns the name index of o, or nil if the lookup should scan
+// the members.
+//
+// Objects with at most indexThreshold members are always scanned. Larger
+// objects are scanned on their first lookup and indexed on the second, so that
+// objects that are never looked up by name, or only once (the common case for
+// a one-shot query on a freshly parsed document), cost no map.
+//
+// Values may be shared between goroutines. Concurrent callers may build the
+// index more than once, but every build has the same content, and atomic
+// publication makes a built map safe to read.
+func (o *object) lookupIndex() map[string]int {
+	if len(o.members) <= indexThreshold {
+		return nil
+	}
+	switch p := o.index.Load(); p {
+	case nil:
+		o.index.CompareAndSwap(nil, scannedOnce)
+		return nil
+	case scannedOnce:
+		m := make(map[string]int, len(o.members))
+		for i, mem := range o.members {
+			if _, ok := m[mem.Name]; !ok {
+				m[mem.Name] = i
+			}
+		}
+		o.index.Store(&m)
+		return m
+	default:
+		return *p
+	}
 }
 
 // Member is a name/value pair of a JSON object.
@@ -100,21 +150,12 @@ func Object(members ...Member) *Value {
 		}
 		ms[i] = m
 	}
-	v := &Value{kind: jsontext.KindBeginObject, members: ms}
-	v.buildIndex()
-	return v
+	return newObject(ms)
 }
 
-func (v *Value) buildIndex() {
-	if len(v.members) <= indexThreshold {
-		return
-	}
-	v.index = make(map[string]int, len(v.members))
-	for i, m := range v.members {
-		if _, ok := v.index[m.Name]; !ok {
-			v.index[m.Name] = i
-		}
-	}
+// newObject returns an object Value that takes ownership of members.
+func newObject(members []Member) *Value {
+	return &Value{kind: jsontext.KindBeginObject, obj: &object{members: members}}
 }
 
 // Kind returns the kind of v as a [jsontext.Kind]: [jsontext.KindNull],
@@ -174,7 +215,7 @@ func (v *Value) Len() int {
 	case jsontext.KindBeginArray:
 		return len(v.elems)
 	case jsontext.KindBeginObject:
-		return len(v.members)
+		return len(v.obj.members)
 	}
 	return 0
 }
@@ -200,13 +241,14 @@ func (v *Value) Get(name string) *Value {
 	if v == nil || v.kind != jsontext.KindBeginObject {
 		return nil
 	}
-	if v.index != nil {
-		if i, ok := v.index[name]; ok {
-			return v.members[i].Value
+	o := v.obj
+	if index := o.lookupIndex(); index != nil {
+		if i, ok := index[name]; ok {
+			return o.members[i].Value
 		}
 		return nil
 	}
-	for _, m := range v.members {
+	for _, m := range o.members {
 		if m.Name == name {
 			return m.Value
 		}
@@ -227,7 +269,7 @@ func (v *Value) Members() []Member {
 	if v == nil || v.kind != jsontext.KindBeginObject {
 		return nil
 	}
-	return v.members
+	return v.obj.members
 }
 
 // Equal reports whether v and o are equal according to RFC 9535
@@ -263,7 +305,7 @@ func (v *Value) Equal(o *Value) bool {
 		}
 		return true
 	case jsontext.KindBeginObject:
-		for _, m := range v.members {
+		for _, m := range v.obj.members {
 			if v.Get(m.Name) != m.Value {
 				continue // shadowed duplicate
 			}
@@ -271,7 +313,7 @@ func (v *Value) Equal(o *Value) bool {
 				return false
 			}
 		}
-		for _, m := range o.members {
+		for _, m := range o.obj.members {
 			if v.Get(m.Name) == nil {
 				return false
 			}
@@ -303,8 +345,8 @@ func (v *Value) Interface() any {
 		}
 		return a
 	case jsontext.KindBeginObject:
-		m := make(map[string]any, len(v.members))
-		for _, mem := range v.members {
+		m := make(map[string]any, len(v.obj.members))
+		for _, mem := range v.obj.members {
 			if _, ok := m[mem.Name]; !ok {
 				m[mem.Name] = mem.Value.Interface()
 			}
@@ -452,7 +494,7 @@ func (v *Value) AppendJSON(dst []byte) []byte {
 		return append(dst, ']')
 	case jsontext.KindBeginObject:
 		dst = append(dst, '{')
-		for i, m := range v.members {
+		for i, m := range v.obj.members {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
@@ -506,7 +548,7 @@ func (v *Value) MarshalJSONTo(enc *jsontext.Encoder) error {
 		if err := enc.WriteToken(jsontext.BeginObject); err != nil {
 			return err
 		}
-		for _, m := range v.members {
+		for _, m := range v.obj.members {
 			if err := enc.WriteToken(jsontext.String(m.Name)); err != nil {
 				return err
 			}
@@ -654,9 +696,7 @@ func DecodeValue(dec *jsontext.Decoder) (*Value, error) {
 		if _, err := dec.ReadToken(); err != nil {
 			return nil, err
 		}
-		v := &Value{kind: jsontext.KindBeginObject, members: members}
-		v.buildIndex()
-		return v, nil
+		return newObject(members), nil
 	}
 	return nil, fmt.Errorf("jsonpath: unexpected JSON token %v", tok.Kind())
 }
