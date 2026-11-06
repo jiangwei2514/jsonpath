@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"sync/atomic"
+	"unsafe"
 )
 
 // indexThreshold is the number of object members above which a hash index may
@@ -22,17 +23,58 @@ const indexThreshold = 8
 // textual representation. A Value must not be modified after construction;
 // slices returned by [Value.Elems] and [Value.Members] must be treated as
 // read-only.
-//
-// Only the fields of the value's kind are set: s for strings, s and n for
-// numbers, elems for arrays and obj for objects. Object data lives behind a
-// pointer to keep Value small (64 bytes on 64-bit platforms), since documents
-// usually contain far more scalars and arrays than objects.
 type Value struct {
-	kind  jsontext.Kind // Null, False, True, Number, String, BeginArray or BeginObject
-	s     string        // string content, or the literal text of a number
-	n     float64       // numeric value of a number
-	elems []*Value      // array elements
-	obj   *object       // object data; non-nil iff kind is BeginObject
+	// Value is a tagged union kept at 32 bytes on 64-bit platforms, since a
+	// parsed document holds one Value per JSON value. The meaning of p and l
+	// depends on kind:
+	//
+	//	String:       p, l = bytes and length of the content    (see str)
+	//	Number:       p, l = bytes and length of the literal text (see str),
+	//	              f = numeric value                           (see num)
+	//	BeginArray:   p, l = first element and length            (see arr)
+	//	BeginObject:  p = *object                                 (see obj)
+	//	Null, False, True, and the zero Value: unused
+	//
+	// p is an unsafe.Pointer so that the garbage collector keeps the referenced
+	// memory alive. It must only be read through the accessors below, and
+	// only after checking kind: reading p as the wrong type is memory
+	// corruption, not a panic.
+	kind jsontext.Kind
+	p    unsafe.Pointer
+	l    int
+	f    float64
+}
+
+// str returns the content of a String or the literal text of a Number.
+func (v *Value) str() string { return unsafe.String((*byte)(v.p), v.l) }
+
+// num returns the value of a Number.
+func (v *Value) num() float64 { return v.f }
+
+// arr returns the elements of an Array. The result has cap == len, so
+// appending to it never writes into the shared backing array.
+func (v *Value) arr() []*Value { return unsafe.Slice((**Value)(v.p), v.l) }
+
+// obj returns the data of an Object.
+func (v *Value) obj() *object { return (*object)(v.p) }
+
+func newString(s string) *Value {
+	return &Value{kind: jsontext.KindString, p: unsafe.Pointer(unsafe.StringData(s)), l: len(s)}
+}
+
+func newNumber(text string, f float64) *Value {
+	return &Value{kind: jsontext.KindNumber, p: unsafe.Pointer(unsafe.StringData(text)), l: len(text), f: f}
+}
+
+// newArray returns an array Value that takes ownership of elems. A non-nil
+// empty elems keeps [Value.Elems] non-nil for empty arrays.
+func newArray(elems []*Value) *Value {
+	return &Value{kind: jsontext.KindBeginArray, p: unsafe.Pointer(unsafe.SliceData(elems)), l: len(elems)}
+}
+
+// newObject returns an object Value that takes ownership of members.
+func newObject(members []Member) *Value {
+	return &Value{kind: jsontext.KindBeginObject, p: unsafe.Pointer(&object{members: members})}
 }
 
 // object holds the data of a JSON object.
@@ -108,12 +150,12 @@ func Float(f float64) *Value {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		panic("jsonpath: invalid JSON number " + strconv.FormatFloat(f, 'g', -1, 64))
 	}
-	return &Value{kind: jsontext.KindNumber, n: f, s: string(jsontext.AppendFloat(nil, f, 64))}
+	return newNumber(string(jsontext.AppendFloat(nil, f, 64)), f)
 }
 
 // Int returns a JSON number holding an integer.
 func Int(i int64) *Value {
-	return &Value{kind: jsontext.KindNumber, n: float64(i), s: strconv.FormatInt(i, 10)}
+	return newNumber(strconv.FormatInt(i, 10), float64(i))
 }
 
 // numberFromText creates a number from already validated JSON number text.
@@ -122,11 +164,11 @@ func numberFromText(text string) *Value {
 	if err != nil && !errors.Is(err, strconv.ErrRange) {
 		f = math.NaN()
 	}
-	return &Value{kind: jsontext.KindNumber, n: f, s: text}
+	return newNumber(text, f)
 }
 
 // String returns a JSON string.
-func String(s string) *Value { return &Value{kind: jsontext.KindString, s: s} }
+func String(s string) *Value { return newString(s) }
 
 // Array returns a JSON array. elems is copied; nil elements become null.
 func Array(elems ...*Value) *Value {
@@ -137,7 +179,7 @@ func Array(elems ...*Value) *Value {
 		}
 		a[i] = e
 	}
-	return &Value{kind: jsontext.KindBeginArray, elems: a}
+	return newArray(a)
 }
 
 // Object returns a JSON object. members is copied; nil values become null.
@@ -151,11 +193,6 @@ func Object(members ...Member) *Value {
 		ms[i] = m
 	}
 	return newObject(ms)
-}
-
-// newObject returns an object Value that takes ownership of members.
-func newObject(members []Member) *Value {
-	return &Value{kind: jsontext.KindBeginObject, obj: &object{members: members}}
 }
 
 // Kind returns the kind of v as a [jsontext.Kind]: [jsontext.KindNull],
@@ -177,7 +214,7 @@ func (v *Value) Float() float64 {
 	if v == nil || v.kind != jsontext.KindNumber {
 		return 0
 	}
-	return v.n
+	return v.num()
 }
 
 // Int64 returns the value of a number that is an integer representable as an
@@ -187,11 +224,11 @@ func (v *Value) Int64() (int64, bool) {
 	if v == nil || v.kind != jsontext.KindNumber {
 		return 0, false
 	}
-	if i, err := strconv.ParseInt(v.s, 10, 64); err == nil {
+	if i, err := strconv.ParseInt(v.str(), 10, 64); err == nil {
 		return i, true
 	}
-	if v.n == math.Trunc(v.n) && v.n >= -(1<<63) && v.n < 1<<63 {
-		return int64(v.n), true
+	if f := v.num(); f == math.Trunc(f) && f >= -(1<<63) && f < 1<<63 {
+		return int64(f), true
 	}
 	return 0, false
 }
@@ -202,7 +239,7 @@ func (v *Value) Text() string {
 	if v == nil || (v.kind != jsontext.KindString && v.kind != jsontext.KindNumber) {
 		return ""
 	}
-	return v.s
+	return v.str()
 }
 
 // Len returns the number of elements of an array or members of an object,
@@ -213,9 +250,9 @@ func (v *Value) Len() int {
 	}
 	switch v.kind {
 	case jsontext.KindBeginArray:
-		return len(v.elems)
+		return len(v.arr())
 	case jsontext.KindBeginObject:
-		return len(v.obj.members)
+		return len(v.obj().members)
 	}
 	return 0
 }
@@ -226,13 +263,14 @@ func (v *Value) Index(i int) *Value {
 	if v == nil || v.kind != jsontext.KindBeginArray {
 		return nil
 	}
+	elems := v.arr()
 	if i < 0 {
-		i += len(v.elems)
+		i += len(elems)
 	}
-	if i < 0 || i >= len(v.elems) {
+	if i < 0 || i >= len(elems) {
 		return nil
 	}
-	return v.elems[i]
+	return elems[i]
 }
 
 // Get returns the value of the object member with the given name, or nil if
@@ -241,7 +279,7 @@ func (v *Value) Get(name string) *Value {
 	if v == nil || v.kind != jsontext.KindBeginObject {
 		return nil
 	}
-	o := v.obj
+	o := v.obj()
 	if index := o.lookupIndex(); index != nil {
 		if i, ok := index[name]; ok {
 			return o.members[i].Value
@@ -261,7 +299,7 @@ func (v *Value) Elems() []*Value {
 	if v == nil || v.kind != jsontext.KindBeginArray {
 		return nil
 	}
-	return v.elems
+	return v.arr()
 }
 
 // Members returns the members of an object in document order (read-only).
@@ -269,7 +307,7 @@ func (v *Value) Members() []Member {
 	if v == nil || v.kind != jsontext.KindBeginObject {
 		return nil
 	}
-	return v.obj.members
+	return v.obj().members
 }
 
 // Equal reports whether v and o are equal according to RFC 9535
@@ -291,21 +329,22 @@ func (v *Value) Equal(o *Value) bool {
 	case jsontext.KindNull, jsontext.KindFalse, jsontext.KindTrue:
 		return true
 	case jsontext.KindNumber:
-		return v.n == o.n
+		return v.num() == o.num()
 	case jsontext.KindString:
-		return v.s == o.s
+		return v.str() == o.str()
 	case jsontext.KindBeginArray:
-		if len(v.elems) != len(o.elems) {
+		a, b := v.arr(), o.arr()
+		if len(a) != len(b) {
 			return false
 		}
-		for i := range v.elems {
-			if !v.elems[i].Equal(o.elems[i]) {
+		for i := range a {
+			if !a[i].Equal(b[i]) {
 				return false
 			}
 		}
 		return true
 	case jsontext.KindBeginObject:
-		for _, m := range v.obj.members {
+		for _, m := range v.obj().members {
 			if v.Get(m.Name) != m.Value {
 				continue // shadowed duplicate
 			}
@@ -313,7 +352,7 @@ func (v *Value) Equal(o *Value) bool {
 				return false
 			}
 		}
-		for _, m := range o.obj.members {
+		for _, m := range o.obj().members {
 			if v.Get(m.Name) == nil {
 				return false
 			}
@@ -335,18 +374,20 @@ func (v *Value) Interface() any {
 	case jsontext.KindTrue:
 		return true
 	case jsontext.KindNumber:
-		return v.n
+		return v.num()
 	case jsontext.KindString:
-		return v.s
+		return v.str()
 	case jsontext.KindBeginArray:
-		a := make([]any, len(v.elems))
-		for i, e := range v.elems {
+		elems := v.arr()
+		a := make([]any, len(elems))
+		for i, e := range elems {
 			a[i] = e.Interface()
 		}
 		return a
 	case jsontext.KindBeginObject:
-		m := make(map[string]any, len(v.obj.members))
-		for _, mem := range v.obj.members {
+		members := v.obj().members
+		m := make(map[string]any, len(members))
+		for _, mem := range members {
 			if _, ok := m[mem.Name]; !ok {
 				m[mem.Name] = mem.Value.Interface()
 			}
@@ -453,11 +494,11 @@ func (v *Value) uint64() (uint64, bool) {
 	if v == nil || v.kind != jsontext.KindNumber {
 		return 0, false
 	}
-	if u, err := strconv.ParseUint(v.s, 10, 64); err == nil {
+	if u, err := strconv.ParseUint(v.str(), 10, 64); err == nil {
 		return u, true
 	}
-	if v.n == math.Trunc(v.n) && v.n >= 0 && v.n < 1<<64 {
-		return uint64(v.n), true
+	if f := v.num(); f == math.Trunc(f) && f >= 0 && f < 1<<64 {
+		return uint64(f), true
 	}
 	return 0, false
 }
@@ -479,13 +520,13 @@ func (v *Value) AppendJSON(dst []byte) []byte {
 	case jsontext.KindFalse:
 		return append(dst, "false"...)
 	case jsontext.KindNumber:
-		return append(dst, v.s...)
+		return append(dst, v.str()...)
 	case jsontext.KindString:
-		dst, _ = jsontext.AppendQuote(dst, v.s)
+		dst, _ = jsontext.AppendQuote(dst, v.str())
 		return dst
 	case jsontext.KindBeginArray:
 		dst = append(dst, '[')
-		for i, e := range v.elems {
+		for i, e := range v.arr() {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
@@ -494,7 +535,7 @@ func (v *Value) AppendJSON(dst []byte) []byte {
 		return append(dst, ']')
 	case jsontext.KindBeginObject:
 		dst = append(dst, '{')
-		for i, m := range v.obj.members {
+		for i, m := range v.obj().members {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
@@ -531,14 +572,14 @@ func (v *Value) MarshalJSONTo(enc *jsontext.Encoder) error {
 	case jsontext.KindTrue:
 		return enc.WriteToken(jsontext.True)
 	case jsontext.KindNumber:
-		return enc.WriteValue(jsontext.Value(v.s))
+		return enc.WriteValue(jsontext.Value(v.str()))
 	case jsontext.KindString:
-		return enc.WriteToken(jsontext.String(v.s))
+		return enc.WriteToken(jsontext.String(v.str()))
 	case jsontext.KindBeginArray:
 		if err := enc.WriteToken(jsontext.BeginArray); err != nil {
 			return err
 		}
-		for _, e := range v.elems {
+		for _, e := range v.arr() {
 			if err := e.MarshalJSONTo(enc); err != nil {
 				return err
 			}
@@ -548,7 +589,7 @@ func (v *Value) MarshalJSONTo(enc *jsontext.Encoder) error {
 		if err := enc.WriteToken(jsontext.BeginObject); err != nil {
 			return err
 		}
-		for _, m := range v.obj.members {
+		for _, m := range v.obj().members {
 			if err := enc.WriteToken(jsontext.String(m.Name)); err != nil {
 				return err
 			}
@@ -678,7 +719,7 @@ func DecodeValue(dec *jsontext.Decoder) (*Value, error) {
 		if elems == nil {
 			elems = []*Value{}
 		}
-		return &Value{kind: jsontext.KindBeginArray, elems: elems}, nil
+		return newArray(elems), nil
 	case jsontext.KindBeginObject:
 		var members []Member
 		for dec.PeekKind() != jsontext.KindEndObject {

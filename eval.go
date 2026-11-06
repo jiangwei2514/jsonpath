@@ -99,11 +99,11 @@ func (s *segment) descend(ctx *evalCtx, n Node, out NodeList) NodeList {
 	out = s.selectAll(ctx, n, out)
 	switch v := n.Value; v.kind {
 	case jsontext.KindBeginArray:
-		for i, e := range v.elems {
+		for i, e := range v.arr() {
 			out = s.descend(ctx, Node{Value: e, loc: n.loc.elem(i)}, out)
 		}
 	case jsontext.KindBeginObject:
-		for _, m := range v.obj.members {
+		for _, m := range v.obj().members {
 			out = s.descend(ctx, Node{Value: m.Value, loc: n.loc.child(m.Name)}, out)
 		}
 	}
@@ -128,11 +128,11 @@ type wildcardSelector struct{}
 func (wildcardSelector) apply(_ *evalCtx, n Node, out NodeList) NodeList {
 	switch v := n.Value; v.kind {
 	case jsontext.KindBeginArray:
-		for i, e := range v.elems {
+		for i, e := range v.arr() {
 			out = append(out, Node{Value: e, loc: n.loc.elem(i)})
 		}
 	case jsontext.KindBeginObject:
-		for _, m := range v.obj.members {
+		for _, m := range v.obj().members {
 			out = append(out, Node{Value: m.Value, loc: n.loc.child(m.Name)})
 		}
 	}
@@ -145,7 +145,7 @@ func (s *indexSelector) normalize(v *Value) (int, bool) {
 	if v.Kind() != jsontext.KindBeginArray {
 		return 0, false
 	}
-	i, n := s.index, int64(len(v.elems))
+	i, n := s.index, int64(len(v.arr()))
 	if i < 0 {
 		i += n
 	}
@@ -157,14 +157,14 @@ func (s *indexSelector) normalize(v *Value) (int, bool) {
 
 func (s *indexSelector) lookup(v *Value) *Value {
 	if i, ok := s.normalize(v); ok {
-		return v.elems[i]
+		return v.arr()[i]
 	}
 	return nil
 }
 
 func (s *indexSelector) apply(_ *evalCtx, n Node, out NodeList) NodeList {
 	if i, ok := s.normalize(n.Value); ok {
-		out = append(out, Node{Value: n.Value.elems[i], loc: n.loc.elem(i)})
+		out = append(out, Node{Value: n.Value.arr()[i], loc: n.loc.elem(i)})
 	}
 	return out
 }
@@ -180,7 +180,8 @@ func (s *sliceSelector) apply(_ *evalCtx, n Node, out NodeList) NodeList {
 	if v.kind != jsontext.KindBeginArray || s.step == 0 {
 		return out
 	}
-	length := int64(len(v.elems))
+	elems := v.arr()
+	length := int64(len(elems))
 	normalize := func(i int64) int64 {
 		if i >= 0 {
 			return i
@@ -204,13 +205,13 @@ func (s *sliceSelector) apply(_ *evalCtx, n Node, out NodeList) NodeList {
 		lower := min(max(nStart, 0), length)
 		upper := min(max(nEnd, 0), length)
 		for i := lower; i < upper; i += s.step {
-			out = append(out, Node{Value: v.elems[i], loc: n.loc.elem(int(i))})
+			out = append(out, Node{Value: elems[i], loc: n.loc.elem(int(i))})
 		}
 	} else {
 		upper := min(max(nStart, -1), length-1)
 		lower := min(max(nEnd, -1), length-1)
 		for i := upper; lower < i; i += s.step {
-			out = append(out, Node{Value: v.elems[i], loc: n.loc.elem(int(i))})
+			out = append(out, Node{Value: elems[i], loc: n.loc.elem(int(i))})
 		}
 	}
 	return out
@@ -221,13 +222,13 @@ type filterSelector struct{ expr logicalExpr }
 func (s *filterSelector) apply(ctx *evalCtx, n Node, out NodeList) NodeList {
 	switch v := n.Value; v.kind {
 	case jsontext.KindBeginArray:
-		for i, e := range v.elems {
+		for i, e := range v.arr() {
 			if s.expr.test(ctx, e) {
 				out = append(out, Node{Value: e, loc: n.loc.elem(i)})
 			}
 		}
 	case jsontext.KindBeginObject:
-		for _, m := range v.obj.members {
+		for _, m := range v.obj().members {
 			if s.expr.test(ctx, m.Value) {
 				out = append(out, Node{Value: m.Value, loc: n.loc.child(m.Name)})
 			}
@@ -337,10 +338,10 @@ func less(a, b *Value) bool {
 	}
 	switch a.kind {
 	case jsontext.KindNumber:
-		return a.n < b.n
+		return a.num() < b.num()
 	case jsontext.KindString:
 		// Byte-wise comparison of UTF-8 equals comparison of Unicode scalar values.
-		return a.s < b.s
+		return a.str() < b.str()
 	}
 	return false
 }

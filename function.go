@@ -123,7 +123,7 @@ func builtinFunctions() []*Function {
 				v := argValue(args[0])
 				switch v.Kind() {
 				case jsontext.KindString:
-					return Int(int64(utf8.RuneCountInString(v.s)))
+					return Int(int64(utf8.RuneCountInString(v.str())))
 				case jsontext.KindBeginArray, jsontext.KindBeginObject:
 					return Int(int64(v.Len()))
 				}
@@ -166,8 +166,8 @@ func regexpCall(args []any, full bool) bool {
 	if s.Kind() != jsontext.KindString || pat.Kind() != jsontext.KindString {
 		return false
 	}
-	re := cachedIRegexp(pat.s, full)
-	return re != nil && re.MatchString(s.s)
+	re := cachedIRegexp(pat.str(), full)
+	return re != nil && re.MatchString(s.str())
 }
 
 type regexpKey struct {

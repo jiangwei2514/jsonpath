@@ -1,10 +1,12 @@
 package jsonpath
 
 import (
+	"bytes"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -236,15 +238,114 @@ func TestValueSize(t *testing.T) {
 	if strconv.IntSize != 64 {
 		t.Skip("layout checked on 64-bit platforms only")
 	}
-	if got := unsafe.Sizeof(Value{}); got != 64 {
-		t.Errorf("unsafe.Sizeof(Value{}) = %d, want 64", got)
+	if got := unsafe.Sizeof(Value{}); got != 32 {
+		t.Errorf("unsafe.Sizeof(Value{}) = %d, want 32", got)
 	}
 	if got := unsafe.Sizeof(object{}); got != 32 {
 		t.Errorf("unsafe.Sizeof(object{}) = %d, want 32", got)
 	}
-	if (&Value{}).Get("a") != nil || (&Value{}).Len() != 0 || (&Value{}).Members() != nil {
-		t.Error("zero Value must behave as a non-object")
+}
+
+// TestValueUnion exercises the accessors of every kind, including empty and
+// zero values, whose payload pointer may be nil.
+func TestValueUnion(t *testing.T) {
+	zero := &Value{}
+	if zero.Get("a") != nil || zero.Len() != 0 || zero.Members() != nil || zero.Elems() != nil ||
+		zero.Text() != "" || zero.Index(0) != nil || zero.String() != "null" {
+		t.Error("zero Value must behave as an invalid value")
 	}
+
+	for _, src := range []string{`""`, `[]`, `{}`} {
+		v := mustParseJSON(t, []byte(src))
+		if v.Len() != 0 || v.Text() != "" || v.String() != src {
+			t.Errorf("%s: Len=%d Text=%q String=%s", src, v.Len(), v.Text(), v)
+		}
+	}
+	if e := mustParseJSON(t, []byte(`[]`)).Elems(); e == nil || len(e) != 0 {
+		t.Errorf("Elems() of [] = %#v, want non-nil empty slice", e)
+	}
+	if e, ok := Array().As[[]*Value](); !ok || e == nil {
+		t.Errorf("Array().As[[]*Value]() = %#v, %v", e, ok)
+	}
+	if !String("").Equal(mustParseJSON(t, []byte(`""`))) || String("").Equal(String("a")) {
+		t.Error("empty string equality")
+	}
+
+	v := mustParseJSON(t, []byte(`{"s":"héllo","n":-1.5e2,"a":[1,"x",[]],"o":{"k":null}}`))
+	if got := v.Get("s").Text(); got != "héllo" {
+		t.Errorf("string = %q", got)
+	}
+	if n := v.Get("n"); n.Text() != "-1.5e2" || n.Float() != -150 {
+		t.Errorf("number = %q, %v", n.Text(), n.Float())
+	}
+	// cap == len, so append(Elems(), x) copies instead of writing into the
+	// shared backing array.
+	a := v.Get("a").Elems()
+	if len(a) != 3 || cap(a) != 3 || a[1].Text() != "x" || v.Get("a").Index(-1).Len() != 0 {
+		t.Errorf("array = %v (cap %d)", a, cap(a))
+	}
+	if o := v.Get("o"); o.Len() != 1 || o.Get("k").Kind() != jsontext.KindNull {
+		t.Errorf("object = %v", o)
+	}
+
+	// Unmarshaling copies the Value header; the copy must share the payload.
+	var w Value
+	if err := json.Unmarshal([]byte(`["a",{"b":2}]`), &w); err != nil {
+		t.Fatal(err)
+	}
+	if w.Index(0).Text() != "a" || w.Index(1).Get("b").Float() != 2 {
+		t.Errorf("unmarshaled = %v", &w)
+	}
+}
+
+// FuzzValue checks the accessors of parsed values against encoding/json/v2
+// and checks that streaming and in-memory evaluation agree.
+func FuzzValue(f *testing.F) {
+	for _, s := range []string{
+		`null`, `true`, `0`, `-1.5e300`, `""`, `"a\u00e9\n"`, `[]`, `{}`,
+		`[1,[2,[]],{"a":"b"}]`, `{"a":{"b":[1,2,3]},"c":"d","e":[{"f":1}]}`,
+		`{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"j":10}`,
+	} {
+		f.Add([]byte(s))
+	}
+	queries := []*Path{
+		MustParse(`$..*`), MustParse(`$[*]`), MustParse(`$..a`), MustParse(`$[1:]`),
+		MustParse(`$[?@ == 1 || @ == 'b' || length(@) > 1]`), MustParse(`$.a.b[-1]`),
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		v, err := ParseJSON(data)
+		if valid := jsontext.Value(data).IsValid(); (err == nil) != valid {
+			t.Fatalf("ParseJSON error = %v, IsValid = %v", err, valid)
+		}
+		if err != nil {
+			return
+		}
+		// encoding/json rejects numbers out of float64 range; ParseJSON keeps
+		// them (as ±Inf), so only compare when both accept the input.
+		var want any
+		if json.Unmarshal(data, &want) == nil {
+			if got := v.Interface(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("Interface() = %#v, want %#v", got, want)
+			}
+		}
+		w, err := ParseJSON([]byte(v.String()))
+		if err != nil || !w.Equal(v) || w.String() != v.String() {
+			t.Fatalf("round trip of %s: %v, %v", v, w, err)
+		}
+		for _, p := range queries {
+			want := p.Query(v)
+			var got NodeList
+			for n, err := range p.Stream(bytes.NewReader(data)) {
+				if err != nil {
+					t.Fatalf("%s: Stream: %v", p, err)
+				}
+				got = append(got, n)
+			}
+			if !Array(got.Values()...).Equal(Array(want.Values()...)) || !slices.Equal(got.Paths(), want.Paths()) {
+				t.Fatalf("%s: Stream %q, Query %q", p, got.Paths(), want.Paths())
+			}
+		}
+	})
 }
 
 // TestObjectLazyIndex checks that the name index of large objects is built on
@@ -258,7 +359,7 @@ func TestObjectLazyIndex(t *testing.T) {
 	large := Object(ms...) // 10 members, 9 distinct names
 
 	state := func(v *Value) string {
-		switch p := v.obj.index.Load(); p {
+		switch p := v.obj().index.Load(); p {
 		case nil:
 			return "none"
 		case scannedOnce:
