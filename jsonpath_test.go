@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -242,6 +243,59 @@ func TestValueJSON(t *testing.T) {
 	}
 	if !slices.Equal(MustParse(`$.a.*`).Query(v).NormalizedPaths(), []string{`$['a']['z']`, `$['a']['y']`, `$['a']['x']`}) {
 		t.Error("object member order not preserved")
+	}
+}
+
+// ParseJSON lets jsontext read straight out of the caller's bytes, so it must
+// neither modify them nor make the resulting Values depend on them.
+func TestParseJSONDoesNotModifyInput(t *testing.T) {
+	data := []byte(`{"a":[1,"x"],"b":"y","k\n\u00e9":["a\"b\\c\u0041",1.5e3,-0],"\ud83d\ude00":"\t"}`)
+	orig := slices.Clone(data)
+	v, err := ParseJSON(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(data, orig) {
+		t.Errorf("ParseJSON modified its input: %q", data)
+	}
+	want := v.String()
+	for i := range data {
+		data[i] = 'z'
+	}
+	if got := v.String(); got != want {
+		t.Errorf("value changed with the input: %s, want %s", got, want)
+	}
+}
+
+// liveHeap returns the number of bytes of live heap objects.
+func liveHeap() uint64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+// Keeping one query result must not keep the rest of the parsed document
+// alive, wherever the result is located in the document.
+func TestQueryResultDoesNotRetainDocument(t *testing.T) {
+	data := largeDocument(20000)
+	for _, q := range []string{`$.target`, `$.items[0].id`, `$.items[10000].id`, `$.skip[5].tags`} {
+		base := liveHeap()
+		doc, err := ParseJSON(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		size := liveHeap() - base
+		r, ok := MustParse(q).QueryFirst(doc)
+		if !ok {
+			t.Fatalf("%s: no result", q)
+		}
+		doc = nil
+		if kept := int64(liveHeap()) - int64(base); kept > int64(size/20) {
+			t.Errorf("%s: result keeps %d of %d bytes of the document alive", q, kept, size)
+		}
+		runtime.KeepAlive(r)
 	}
 }
 

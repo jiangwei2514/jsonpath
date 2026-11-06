@@ -182,13 +182,50 @@ func Int(i int64) *Value {
 	return newNumber(strconv.FormatInt(i, 10), float64(i))
 }
 
-// numberFromText creates a number from already validated JSON number text.
-func numberFromText(text string) *Value {
+// numberValue returns the float64 value of already validated JSON number text.
+func numberValue(text string) float64 {
+	if f, ok := parseInt(text); ok {
+		return f
+	}
 	f, err := strconv.ParseFloat(text, 64)
 	if err != nil && !errors.Is(err, strconv.ErrRange) {
 		f = math.NaN()
 	}
-	return newNumber(text, f)
+	return f
+}
+
+// parseInt returns the value of text as a float64 if it is an integer literal
+// of at most 15 digits, which is the common case for numbers in JSON documents
+// and avoids the cost of strconv.ParseFloat. Fifteen digits are always exactly
+// representable by a float64.
+func parseInt(text string) (float64, bool) {
+	s := text
+	neg := false
+	if len(s) > 0 && s[0] == '-' {
+		neg = true
+		s = s[1:]
+	}
+	if n := len(s); n == 0 || n > 15 {
+		return 0, false
+	}
+	var u uint64
+	for i := 0; i < len(s); i++ {
+		c := s[i] - '0'
+		if c > 9 {
+			return 0, false
+		}
+		u = u*10 + uint64(c)
+	}
+	f := float64(u)
+	if neg {
+		f = -f
+	}
+	return f, true
+}
+
+// numberFromText creates a number from already validated JSON number text.
+func numberFromText(text string) *Value {
+	return newNumber(text, numberValue(text))
 }
 
 // String returns a JSON string. It panics if s is longer than
@@ -690,7 +727,9 @@ func ValueOf(x any) (*Value, error) {
 // (RFC 7493), invalid UTF-8 and duplicate object member names are rejected;
 // opts may change this.
 func ParseJSON(data []byte, opts ...jsontext.Options) (*Value, error) {
-	return ReadJSON(bytes.NewReader(data), opts...)
+	// A *bytes.Buffer lets jsontext decode straight out of data instead of
+	// copying it into a growing internal buffer.
+	return ReadJSON(bytes.NewBuffer(data), opts...)
 }
 
 // ReadJSON reads a single JSON text from r, which must contain nothing else
@@ -712,6 +751,56 @@ func ReadJSON(r io.Reader, opts ...jsontext.Options) (*Value, error) {
 
 // DecodeValue reads the next JSON value from dec.
 func DecodeValue(dec *jsontext.Decoder) (*Value, error) {
+	var d valueDecoder
+	return d.decode(dec)
+}
+
+// maxLeafSlab is the maximum number of Values in a leaf slab.
+const maxLeafSlab = 1024
+
+// valueDecoder decodes JSON values with fewer allocations than building every
+// Value separately. The zero valueDecoder is ready to use, and may be reused
+// for successive values.
+//
+// The Values of strings and numbers are carved out of shared slabs, whose size
+// doubles from 2 up to maxLeafSlab. Keeping any one of them keeps its whole
+// slab alive, so only leaves, which refer to no other Value, are put there: a
+// kept query result then retains at most one slab of other leaves and their
+// text, never other parts of the document. Arrays and objects are allocated
+// one by one.
+//
+// The elements and members of the containers being decoded are collected on
+// shared stacks, so that each container's slice is allocated once with its
+// exact length instead of being grown by appending. Popped entries are
+// cleared so that a reused decoder does not keep earlier values alive.
+type valueDecoder struct {
+	leaves  []Value // unused part of the current leaf slab
+	slab    int     // size of the current leaf slab
+	elems   []*Value
+	members []Member
+}
+
+// decode reads the next JSON value from dec. Values from different calls
+// never share a slab, so keeping one of them does not keep the others alive.
+func (d *valueDecoder) decode(dec *jsontext.Decoder) (*Value, error) {
+	d.leaves, d.slab = nil, 0
+	clear(d.elems)
+	clear(d.members)
+	d.elems, d.members = d.elems[:0], d.members[:0]
+	return d.value(dec)
+}
+
+func (d *valueDecoder) leaf() *Value {
+	if len(d.leaves) == 0 {
+		d.slab = min(max(2*d.slab, 2), maxLeafSlab)
+		d.leaves = make([]Value, d.slab)
+	}
+	v := &d.leaves[0]
+	d.leaves = d.leaves[1:]
+	return v
+}
+
+func (d *valueDecoder) value(dec *jsontext.Decoder) (*Value, error) {
 	tok, err := dec.ReadToken()
 	if err != nil {
 		if err == io.EOF {
@@ -731,45 +820,55 @@ func DecodeValue(dec *jsontext.Decoder) (*Value, error) {
 		if !fitsLen(len(s)) {
 			return nil, errValueTooLong
 		}
-		if tok.Kind() == jsontext.KindString {
-			return String(s), nil
+		v := d.leaf()
+		*v = Value{kind: tok.Kind(), l: uint32(len(s)), p: unsafe.Pointer(unsafe.StringData(s))}
+		if v.kind == jsontext.KindNumber {
+			v.f = numberValue(s)
 		}
-		return numberFromText(s), nil
+		return v, nil
 	case jsontext.KindBeginArray:
-		var elems []*Value
+		start := len(d.elems)
 		for dec.PeekKind() != jsontext.KindEndArray {
-			if !fitsLen(len(elems) + 1) {
+			if !fitsLen(len(d.elems) - start + 1) {
 				return nil, errValueTooLong
 			}
-			e, err := DecodeValue(dec)
+			e, err := d.value(dec)
 			if err != nil {
 				return nil, err
 			}
-			elems = append(elems, e)
+			d.elems = append(d.elems, e)
 		}
 		if _, err := dec.ReadToken(); err != nil {
 			return nil, err
 		}
-		if elems == nil {
-			elems = []*Value{}
-		}
+		elems := make([]*Value, len(d.elems)-start)
+		copy(elems, d.elems[start:])
+		clear(d.elems[start:])
+		d.elems = d.elems[:start]
 		return newArray(elems), nil
 	case jsontext.KindBeginObject:
-		var members []Member
+		start := len(d.members)
 		for dec.PeekKind() != jsontext.KindEndObject {
 			name, err := dec.ReadToken()
 			if err != nil {
 				return nil, err
 			}
 			key := name.String()
-			val, err := DecodeValue(dec)
+			val, err := d.value(dec)
 			if err != nil {
 				return nil, err
 			}
-			members = append(members, Member{Name: key, Value: val})
+			d.members = append(d.members, Member{Name: key, Value: val})
 		}
 		if _, err := dec.ReadToken(); err != nil {
 			return nil, err
+		}
+		var members []Member
+		if n := len(d.members) - start; n > 0 {
+			members = make([]Member, n)
+			copy(members, d.members[start:])
+			clear(d.members[start:])
+			d.members = d.members[:start]
 		}
 		return newObject(members), nil
 	}

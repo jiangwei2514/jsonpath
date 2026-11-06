@@ -124,6 +124,7 @@ func (p *Path) StreamDecoder(dec *jsontext.Decoder) iter.Seq2[Node, error] {
 
 type streamer struct {
 	dec     *jsontext.Decoder
+	vd      valueDecoder // reused for every value materialized from dec
 	segs    []*segment
 	prefix  int
 	ctx     evalCtx
@@ -190,7 +191,7 @@ func (s *streamer) emit(v *Value, loc *location, i int) bool {
 // of segment i. It returns false if processing must stop.
 func (s *streamer) value(i int, loc *location) bool {
 	if i == s.prefix {
-		v, err := DecodeValue(s.dec)
+		v, err := s.vd.decode(s.dec)
 		if err != nil {
 			return s.fail(err)
 		}
@@ -220,7 +221,7 @@ func (s *streamer) value(i int, loc *location) bool {
 // tested; the remaining segments are then evaluated in memory.
 func (s *streamer) child(i int, sel selector, loc *location) bool {
 	if f, ok := sel.(*filterSelector); ok {
-		v, err := DecodeValue(s.dec)
+		v, err := s.vd.decode(s.dec)
 		if err != nil {
 			return s.fail(err)
 		}

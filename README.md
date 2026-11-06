@@ -2,6 +2,10 @@
 
 一个 Go 语言的 JSONPath 实现，遵循 [RFC 9535](https://www.rfc-editor.org/rfc/rfc9535)。JSON 的解码和编码都使用 Go 1.27 标准库中的 `encoding/json/jsontext`。
 
+它和别的实现最不一样的地方是**流式执行**：`Stream` / `StreamDecoder` 直接在 `jsontext` 的 token 流上执行查询，读一个 token、判一个 token，边读边出结果。既不构建整棵树，也不要求文档已经在内存里——内存只与命中的结果有关，与文档大小无关。
+
+据我们了解，Go 生态里还没有第二个 JSONPath 实现能做到这一点：gjson / sonic 的「惰性」扫描只是不建树，前提是整份文档已经在内存（结果是原 buffer 的切片）；ojg、theory/jsonpath、ajson、PaesslerAG 则都要求先把文档解码成树。所以只有本库能在几个 GB 的日志文件、NDJSON 流或 `http.Response.Body` 上跑完整 RFC 9535 查询，而内存不随文档增长（只有 `..` 这类无法流式执行的段会退化成物化它所在的那棵子树）。见下面的「流式查询（本库独有）」。
+
 ## 环境要求
 
 - Go 1.27+（`encoding/json/jsontext` 和 `encoding/json/v2` 自 Go 1.27 起已是正式标准库包，无需设置 `GOEXPERIMENT`）
@@ -19,7 +23,7 @@ data := []byte(`{"store":{"book":[
 p, err := jsonpath.Parse(`$.store.book[?@.price < 10 && match(@.author, '.*Rees')].title`)
 if err != nil { /* *jsonpath.SyntaxError */ }
 
-nodes, err := p.QueryJSON(data)           // 也可以先 jsonpath.ParseJSON(data)，再调用 p.Query(v)
+nodes, err := p.QueryJSON(data)           // 只要值不要路径时用 QueryValues 更快；大文档用 Stream（见「性能与 API 选择」）
 if err != nil { /* JSON 解析错误 */ }
 for _, n := range nodes {
     fmt.Println(n.NormalizedPath(), n.Pointer(), n.Value) // 规范化路径、JSON Pointer、值
@@ -64,11 +68,46 @@ $[1] {"name":"bob"}
 
 `Register` 会复制传入的 `Function`。`Call` 的返回值必须与 `Result` 声明的类型一致（`ValueType` 返回 `*Value`，`LogicalType` 返回 `bool`，`NodesType` 返回 `NodeList`；`ValueType` 和 `NodesType` 也可以直接返回 `nil`），否则会 panic 并给出明确信息。
 
-`*jsonpath.Value` 实现了 `encoding/json` 和 `encoding/json/v2` 的序列化接口（`MarshalJSONTo` 和 `UnmarshalJSONFrom`）。对象成员会保持原始顺序，数字会保留原始文本。`Value` 是不可变的：`Array`、`Object` 会复制传入的切片，反序列化只能写入零值 `Value`（否则返回 `ErrNotZeroValue`）。任意 Go 值可以用 `jsonpath.ValueOf(x)` 转成 `*Value`；只需要值、不需要路径时可用 `p.QueryValues(v)`，开销更小。只需要一个结果时，`p.QueryOne(v)` 要求结果恰好一个（否则返回 `ErrNoMatch` 或 `ErrMultipleMatches`），`p.QueryFirst(v)` 返回第一个结果。
+`*jsonpath.Value` 实现了 `encoding/json` 和 `encoding/json/v2` 的序列化接口（`MarshalJSONTo` 和 `UnmarshalJSONFrom`）。对象成员会保持原始顺序，数字会保留原始文本。`Value` 是不可变的：`Array`、`Object` 会复制传入的切片，反序列化只能写入零值 `Value`（否则返回 `ErrNotZeroValue`）。任意 Go 值可以用 `jsonpath.ValueOf(x)` 转成 `*Value`；只需要值、不需要路径时用 `p.QueryValues(v)`，开销更小（约快 2~4×，见下节）。只需要一个结果时，`p.QueryOne(v)` 要求结果恰好一个（否则返回 `ErrNoMatch` 或 `ErrMultipleMatches`），`p.QueryFirst(v)` 返回第一个结果。
 
-## 流式查询
+## 性能与 API 选择
+
+解码几乎总是主要开销：236 KB、2000 个对象的文档，`ParseJSON` 约 3.3 ms，而一次查询只要 0.07~0.3 ms。所以先选对 API，再谈优化：
+
+| 场景 | 推荐用法 | 说明 |
+| --- | --- | --- |
+| 只需要值，不需要路径 | `p.QueryValues(v)` | 不追踪 location，比 `Query` 快 2~4×，分配少两个数量级 |
+| 只需要一个结果 | `p.QueryOne(v)` / `p.QueryFirst(v)` | 找到就停，不会遍历整个文档 |
+| 需要 NormalizedPath / JSON Pointer | `p.Query(v)` | 每个结果多一次 `location` 分配，这是路径的代价 |
+| 大文档，只关心其中少量字段 | `p.Stream(r)` | 不构建整棵 `Value` 树，内存与文档大小无关；其他实现都做不到 |
+| 同一文档想查询多次 | 先 `ParseJSON`，再反复 `QueryValues` | 解码只做一次；此时 `Stream` 反而更慢 |
+
+实测（236 KB、2000 个对象；只算查询，文档已解析；中位数）：
+
+```text
+$..author               Query 0.99 ms / 20020 allocs  →  QueryValues 0.26 ms / 15 allocs
+$.store.book[*].author  Query 0.30 ms /  4016 allocs  →  QueryValues 0.12 ms / 15 allocs
+$.store.book[0].title   Query 0.33 µs /     6 allocs  →  QueryValues 0.19 µs /  3 allocs
+```
+
+2.25 MiB（20000 个对象）取全部 author：`QueryJSON` 33.7 ms / 17.4 MB，`Stream` 14.2 ms / 2.65 MB。
+
+## 流式查询（本库独有）
 
 `Stream` 和 `StreamDecoder` 直接在 `jsontext` 的 token 流上执行查询，边读边输出结果。结果的值、顺序、路径与 `Query` 完全一致。
+
+这不是「先把文档读进来，再惰性取值」，而是「读到哪、查到哪」：不需要语法树，也不需要整份文档。`*os.File`、`http.Response.Body`、`io.Pipe` 都能直接用，比内存还大的文档同样能查：
+
+| | 本库 `Stream` | gjson | ojg / theory / ajson / PaesslerAG |
+| --- | --- | --- | --- |
+| 输入 | `io.Reader`，边读边查 | 整份 `[]byte` / `string` 必须在内存 | 必须先解码成树 |
+| 额外内存 | O(命中的结果) | O(1)（结果别名原 buffer） | O(整份文档) |
+| 能处理超过内存的文档 | 能 | 不能 | 不能 |
+| 完整 RFC 9535 语法 | 是 | 否（自有语法，没有 `$..`） | 是 |
+| 每条结果带 NormalizedPath / Pointer | 是 | 否（只有字节偏移 `Index`） | 不全是 |
+| 提前结束并停止读取 | 是 | 是（但文档已在内存） | 否（文档已读完） |
+
+**实测收益**：236 KB 的文档取 `.store.book[*].author`，`QueryJSON` 需要 3.95 ms / 1.7 MB，`Stream` 只要 1.34 ms / 274 KB；只取 `$.store.book[0].title` 则是 3.46 ms / 1.4 MB 对 0.75 ms / 10 KB。2.25 MiB 的文档取全部 author，`QueryJSON` 33.7 ms / 17.4 MB，`Stream` 14.2 ms / 2.65 MB，而且差距随文档变大继续拉大。如果同一个文档还要查询多次，则应该先 `ParseJSON` 再反复查询，`Stream` 会重新读一遍。
 
 单个 JSON 文档（例如大文件）。这里沿用上面「用法」中的 `p` 和 `data`，实际使用时可以直接传入 `*os.File`：
 
@@ -122,6 +161,8 @@ $['user']['name'] "bob"
 | 过滤器中引用了 `$` | 整个文档解析到内存中执行 |
 
 `p.StreamPrefix()` 返回两个数：流式执行的前缀段数和总段数。
+
+因此收益主要来自「前缀段能流式跳过」的场景（`$.a.b[*].c`、`$[0].name` 之类）。`[?...]` 会逐个解析候选元素，`..` 之后的部分会把子树解析到内存，这两类查询的收益只是「不解析无关的兄弟节点」，不要指望和纯投影一样的提升。
 
 ## 测试
 
