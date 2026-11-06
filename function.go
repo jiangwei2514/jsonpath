@@ -38,13 +38,42 @@ func (t Type) String() string {
 // Function is a function extension (RFC 9535 Section 2.4).
 //
 // Call receives one argument per parameter, represented according to the
-// parameter's declared type (*Value, bool or NodeList), and must return a
-// value represented according to Result. Call must be safe for concurrent use.
+// parameter's declared type (*Value, bool or NodeList; a nil *Value denotes
+// Nothing), and must return a value represented according to Result. For
+// ValueType and NodesType results, an untyped nil is accepted as Nothing and
+// as the empty nodelist respectively. Returning a value of another type is a
+// programming error and causes a panic with a descriptive message.
+// Call must be safe for concurrent use.
 type Function struct {
 	Name   string
 	Params []Type
 	Result Type
 	Call   func(args []any) any
+}
+
+// checkResult validates and normalizes a result returned by f.Call.
+func (f *Function) checkResult(r any) any {
+	switch f.Result {
+	case ValueType:
+		switch v := r.(type) {
+		case nil:
+			return (*Value)(nil)
+		case *Value:
+			return v
+		}
+	case LogicalType:
+		if b, ok := r.(bool); ok {
+			return b
+		}
+	case NodesType:
+		switch l := r.(type) {
+		case nil:
+			return NodeList(nil)
+		case NodeList:
+			return l
+		}
+	}
+	panic(fmt.Sprintf("jsonpath: function %s() has result type %v but returned %T", f.Name, f.Result, r))
 }
 
 func (f *Function) validate() error {

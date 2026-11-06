@@ -408,5 +408,5 @@ func (c *funcCall) invoke(ctx *evalCtx, cur *Value) any {
 			args[i] = a.nodes.nodes(ctx, cur)
 		}
 	}
-	return c.fn.Call(args)
+	return c.fn.checkResult(c.fn.Call(args))
 }

@@ -2,7 +2,6 @@ package jsonpath
 
 import (
 	"encoding/json/jsontext"
-	"errors"
 	"io"
 	"iter"
 )
@@ -83,7 +82,7 @@ func (p *Path) Stream(r io.Reader, opts ...jsontext.Options) iter.Seq2[Node, err
 		}
 		if _, err := dec.ReadToken(); err != io.EOF {
 			if err == nil {
-				err = errors.New("jsonpath: unexpected data after top-level JSON value")
+				err = ErrTrailingData
 			}
 			yield(Node{}, err)
 		}
@@ -96,7 +95,10 @@ func (p *Path) Stream(r io.Reader, opts ...jsontext.Options) iter.Seq2[Node, err
 // navigating with dec; node paths are relative to that value.
 //
 // If the caller stops the iteration early, the remainder of the value is
-// skipped so that dec is positioned after it, ready for the next value.
+// skipped so that dec is positioned after it, ready for the next value. An
+// error encountered while skipping cannot be delivered through the iterator
+// (the caller has already stopped it); dec is then left as after any other
+// error, so callers that keep using dec should check its next read.
 // After an error the state of dec is unspecified.
 func (p *Path) StreamDecoder(dec *jsontext.Decoder) iter.Seq2[Node, error] {
 	return func(yield func(Node, error) bool) {

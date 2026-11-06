@@ -4,6 +4,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -195,5 +196,132 @@ func TestValueJSON(t *testing.T) {
 	}
 	if !slices.Equal(MustParse(`$.a.*`).Query(v).Paths(), []string{`$['a']['z']`, `$['a']['y']`, `$['a']['x']`}) {
 		t.Error("object member order not preserved")
+	}
+}
+
+func TestValueImmutable(t *testing.T) {
+	if err := json.Unmarshal([]byte(`1`), Null()); !errors.Is(err, ErrNotZeroValue) {
+		t.Errorf("Unmarshal into Null() error = %v, want ErrNotZeroValue", err)
+	}
+	if err := Bool(true).UnmarshalJSON([]byte(`false`)); !errors.Is(err, ErrNotZeroValue) {
+		t.Errorf("UnmarshalJSON into Bool(true) error = %v", err)
+	}
+	if Null().Kind() != KindNull || !Bool(true).Bool() {
+		t.Fatal("shared constants were modified")
+	}
+
+	elems := []*Value{nil, Int(1)}
+	a := Array(elems...)
+	elems[1] = Int(2)
+	if elems[0] != nil || a.String() != `[null,1]` {
+		t.Errorf("Array: input = %v, value = %s", elems, a)
+	}
+	members := []Member{{Name: "a"}}
+	o := Object(members...)
+	members[0].Name = "b"
+	if members[0].Value != nil || o.String() != `{"a":null}` {
+		t.Errorf("Object: input = %v, value = %s", members, o)
+	}
+
+	if b, err := json.Marshal(&Value{}); err != nil || string(b) != `null` {
+		t.Errorf("Marshal(zero Value) = %s, %v", b, err)
+	}
+}
+
+func TestValueEqualDuplicates(t *testing.T) {
+	dup := Object(Member{"a", Int(1)}, Member{"a", Int(2)})
+	other := Object(Member{"a", Int(1)}, Member{"b", Int(2)})
+	if dup.Equal(other) || other.Equal(dup) {
+		t.Error("objects with different names compare equal")
+	}
+	single := Object(Member{"a", Int(1)})
+	if !dup.Equal(single) || !single.Equal(dup) {
+		t.Error("duplicate member should be shadowed by the first one")
+	}
+}
+
+func TestValueAccessors(t *testing.T) {
+	for _, tt := range []struct {
+		src  string
+		want int64
+		ok   bool
+	}{
+		{`42`, 42, true}, {`-7`, -7, true}, {`1e3`, 1000, true}, {`2.0`, 2, true},
+		{`9223372036854775807`, 9223372036854775807, true}, {`1.5`, 0, false},
+		{`1e300`, 0, false}, {`"1"`, 0, false},
+	} {
+		v, err := ParseJSON([]byte(tt.src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := v.Int64(); got != tt.want || ok != tt.ok {
+			t.Errorf("Int64(%s) = %d, %v; want %d, %v", tt.src, got, ok, tt.want, tt.ok)
+		}
+	}
+
+	v, err := ValueOf(map[string]any{"a": []int{1, 2}})
+	if err != nil || v.String() != `{"a":[1,2]}` {
+		t.Errorf("ValueOf = %v, %v", v, err)
+	}
+	if x, _ := ValueOf(v); x != v {
+		t.Error("ValueOf(*Value) should return its argument")
+	}
+
+	if _, err := ParseJSON([]byte(`1 2`)); !errors.Is(err, ErrTrailingData) {
+		t.Errorf("ParseJSON trailing data error = %v", err)
+	}
+	if _, err := ParseJSON([]byte(`{"a":1,"a":2}`), jsontext.AllowDuplicateNames(true)); err != nil {
+		t.Errorf("ParseJSON with AllowDuplicateNames: %v", err)
+	}
+}
+
+func TestParserAPI(t *testing.T) {
+	var zp Parser
+	if _, err := zp.Parse(`$[?length(@) > 1]`); err != nil {
+		t.Errorf("zero Parser cannot parse built-in function: %v", err)
+	}
+	f := &Function{
+		Name: "nothing", Params: []Type{ValueType}, Result: ValueType,
+		Call: func([]any) any { return nil },
+	}
+	if err := zp.Register(f); err != nil {
+		t.Fatal(err)
+	}
+	path := zp.MustParse(`$[?nothing(@) == 1]`)
+	f.Params[0] = NodesType
+	f.Call = func([]any) any { return Int(1) }
+	doc := Array(Int(1), Int(2))
+	if got := path.QueryValues(doc); len(got) != 0 {
+		t.Errorf("registered function changed after Register: got %v", got)
+	}
+	if _, err := zp.Parse(`$[?nothing(1) == 1]`); err != nil {
+		t.Errorf("Params of registered function changed after Register: %v", err)
+	}
+
+	bad := NewParser()
+	if err := bad.Register(&Function{
+		Name: "bad", Params: []Type{ValueType}, Result: LogicalType,
+		Call: func([]any) any { return Int(1) },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() {
+			if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "bad()") {
+				t.Errorf("wrong result type: recover() = %v", r)
+			}
+		}()
+		bad.MustParse(`$[?bad(@)]`).Query(doc)
+	}()
+
+	p := MustParse(`$[*]`)
+	if v, ok := p.Get(Array(Int(1))); !ok || v.Float() != 1 {
+		t.Errorf("Get = %v, %v", v, ok)
+	}
+	if _, ok := p.Get(doc); ok {
+		t.Error("Get should fail for several nodes")
+	}
+	if got := Array(p.QueryValues(doc)...).String(); got != `[1,2]` {
+		t.Errorf("QueryValues = %s", got)
 	}
 }

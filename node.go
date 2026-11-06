@@ -69,7 +69,8 @@ func (n Node) Path() string {
 }
 
 // Pointer returns the location of the node as a JSON Pointer (RFC 6901).
-// It returns "" for the root node or untracked locations.
+// It returns "" both for the root node and for untracked locations; use
+// [Node.Path], which returns "$" for the root, to tell them apart.
 func (n Node) Pointer() jsontext.Pointer {
 	var p jsontext.Pointer
 	if n.loc == nil {

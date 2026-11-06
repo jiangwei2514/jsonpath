@@ -21,19 +21,21 @@ for _, n := range nodes {
 自定义函数扩展：
 
 ```go
-p := jsonpath.NewParser()
+p := jsonpath.NewParser() // 零值 jsonpath.Parser{} 也可直接使用
 p.Register(&jsonpath.Function{
     Name: "upper", Params: []jsonpath.Type{jsonpath.ValueType}, Result: jsonpath.ValueType,
     Call: func(args []any) any {
         v, _ := args[0].(*jsonpath.Value)
-        if v.Kind() != jsonpath.KindString { return (*jsonpath.Value)(nil) } // Nothing
+        if v.Kind() != jsonpath.KindString { return nil } // Nothing
         return jsonpath.String(strings.ToUpper(v.Text()))
     },
 })
 path, _ := p.Parse(`$[?upper(@.name) == 'BOB']`)
 ```
 
-`*jsonpath.Value` 实现了 `encoding/json` 和 `encoding/json/v2` 的序列化接口（`MarshalJSONTo` 和 `UnmarshalJSONFrom`）。对象成员会保持原始顺序，数字会保留原始文本。
+`Register` 会复制传入的 `Function`。`Call` 的返回值必须与 `Result` 声明的类型一致（`ValueType` 返回 `*Value`，`LogicalType` 返回 `bool`，`NodesType` 返回 `NodeList`；`ValueType` 和 `NodesType` 也可以直接返回 `nil`），否则会 panic 并给出明确信息。
+
+`*jsonpath.Value` 实现了 `encoding/json` 和 `encoding/json/v2` 的序列化接口（`MarshalJSONTo` 和 `UnmarshalJSONFrom`）。对象成员会保持原始顺序，数字会保留原始文本。`Value` 是不可变的：`Array`、`Object` 会复制传入的切片，反序列化只能写入零值 `Value`（否则返回 `ErrNotZeroValue`）。任意 Go 值可以用 `jsonpath.ValueOf(x)` 转成 `*Value`；只需要值、不需要路径时可用 `p.QueryValues(v)`，开销更小。
 
 ## 流式查询
 

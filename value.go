@@ -3,6 +3,7 @@ package jsonpath
 import (
 	"bytes"
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -111,25 +112,29 @@ func numberFromText(text string) *Value {
 // String returns a JSON string.
 func String(s string) *Value { return &Value{kind: KindString, s: s} }
 
-// Array returns a JSON array. The slice is retained by the returned value.
+// Array returns a JSON array. elems is copied; nil elements become null.
 func Array(elems ...*Value) *Value {
+	a := make([]*Value, len(elems))
 	for i, e := range elems {
 		if e == nil {
-			elems[i] = nullValue
+			e = nullValue
 		}
+		a[i] = e
 	}
-	return &Value{kind: KindArray, elems: elems}
+	return &Value{kind: KindArray, elems: a}
 }
 
-// Object returns a JSON object. The slice is retained by the returned value.
+// Object returns a JSON object. members is copied; nil values become null.
 // If names are duplicated, lookups return the first matching member.
 func Object(members ...Member) *Value {
-	for i := range members {
-		if members[i].Value == nil {
-			members[i].Value = nullValue
+	ms := make([]Member, len(members))
+	for i, m := range members {
+		if m.Value == nil {
+			m.Value = nullValue
 		}
+		ms[i] = m
 	}
-	v := &Value{kind: KindObject, members: members}
+	v := &Value{kind: KindObject, members: ms}
 	v.buildIndex()
 	return v
 }
@@ -163,6 +168,22 @@ func (v *Value) Float() float64 {
 		return 0
 	}
 	return v.n
+}
+
+// Int64 returns the value of a number that is an integer representable as an
+// int64. Integers beyond the float64 precision are read from the original
+// text. It reports false for other values.
+func (v *Value) Int64() (int64, bool) {
+	if v == nil || v.kind != KindNumber {
+		return 0, false
+	}
+	if i, err := strconv.ParseInt(v.s, 10, 64); err == nil {
+		return i, true
+	}
+	if v.n == math.Trunc(v.n) && v.n >= -(1<<63) && v.n < 1<<63 {
+		return int64(v.n), true
+	}
+	return 0, false
 }
 
 // Text returns the content of a string, or the literal text of a number.
@@ -242,7 +263,9 @@ func (v *Value) Members() []Member {
 
 // Equal reports whether v and o are equal according to RFC 9535
 // Section 2.3.5.2.2: numbers compare by value, arrays element-wise and
-// objects by their sets of members, regardless of member order.
+// objects by their sets of members, regardless of member order. If an object
+// has duplicate member names, only the first member with a given name is
+// considered, consistent with [Value.Get].
 func (v *Value) Equal(o *Value) bool {
 	if v == nil || o == nil {
 		return v == o
@@ -273,11 +296,16 @@ func (v *Value) Equal(o *Value) bool {
 		}
 		return true
 	case KindObject:
-		if len(v.members) != len(o.members) {
-			return false
-		}
 		for _, m := range v.members {
+			if v.Get(m.Name) != m.Value {
+				continue // shadowed duplicate
+			}
 			if !m.Value.Equal(o.Get(m.Name)) {
+				return false
+			}
+		}
+		for _, m := range o.members {
+			if v.Get(m.Name) == nil {
 				return false
 			}
 		}
@@ -373,13 +401,14 @@ func (v *Value) MarshalJSON() ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-// MarshalJSONTo implements encoding/json/v2.MarshalerTo.
+// MarshalJSONTo implements encoding/json/v2.MarshalerTo. Like
+// [Value.AppendJSON], a nil or zero Value is encoded as null.
 func (v *Value) MarshalJSONTo(enc *jsontext.Encoder) error {
 	if v == nil {
 		return enc.WriteToken(jsontext.Null)
 	}
 	switch v.kind {
-	case KindNull:
+	case KindNull, KindInvalid:
 		return enc.WriteToken(jsontext.Null)
 	case KindBool:
 		return enc.WriteToken(jsontext.Bool(v.b))
@@ -414,8 +443,12 @@ func (v *Value) MarshalJSONTo(enc *jsontext.Encoder) error {
 	return fmt.Errorf("jsonpath: cannot marshal value of kind %v", v.kind)
 }
 
-// UnmarshalJSON implements encoding/json.Unmarshaler.
+// UnmarshalJSON implements encoding/json.Unmarshaler. Since Values are
+// immutable, v must be a zero Value, e.g. new(Value).
 func (v *Value) UnmarshalJSON(data []byte) error {
+	if err := v.checkUnmarshal(); err != nil {
+		return err
+	}
 	x, err := ParseJSON(data)
 	if err != nil {
 		return err
@@ -424,8 +457,12 @@ func (v *Value) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom.
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom. Since Values
+// are immutable, v must be a zero Value, e.g. new(Value).
 func (v *Value) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	if err := v.checkUnmarshal(); err != nil {
+		return err
+	}
 	x, err := DecodeValue(dec)
 	if err != nil {
 		return err
@@ -434,14 +471,45 @@ func (v *Value) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	return nil
 }
 
-// ParseJSON parses a single JSON text. Following I-JSON (RFC 7493), invalid
-// UTF-8 and duplicate object member names are rejected.
-func ParseJSON(data []byte) (*Value, error) {
-	return ReadJSON(bytes.NewReader(data))
+// ErrNotZeroValue is returned when unmarshaling into a Value that already
+// holds a JSON value. Values may be shared (for example [Null] and [Bool]
+// return shared instances, and query results point into the document), so
+// they are never modified in place.
+var ErrNotZeroValue = errors.New("jsonpath: cannot unmarshal into a non-zero Value")
+
+func (v *Value) checkUnmarshal() error {
+	if v.kind != KindInvalid {
+		return ErrNotZeroValue
+	}
+	return nil
+}
+
+// ErrTrailingData is returned when a JSON text is followed by anything other
+// than whitespace.
+var ErrTrailingData = errors.New("jsonpath: unexpected data after top-level JSON value")
+
+// ValueOf converts x into a *Value by encoding it with encoding/json/v2.
+// A *Value is returned as is.
+func ValueOf(x any) (*Value, error) {
+	if v, ok := x.(*Value); ok && v != nil {
+		return v, nil
+	}
+	b, err := json.Marshal(x)
+	if err != nil {
+		return nil, err
+	}
+	return ParseJSON(b)
+}
+
+// ParseJSON parses a single JSON text. By default, following I-JSON
+// (RFC 7493), invalid UTF-8 and duplicate object member names are rejected;
+// opts may change this.
+func ParseJSON(data []byte, opts ...jsontext.Options) (*Value, error) {
+	return ReadJSON(bytes.NewReader(data), opts...)
 }
 
 // ReadJSON reads a single JSON text from r, which must contain nothing else
-// apart from whitespace.
+// apart from whitespace; otherwise [ErrTrailingData] is returned.
 func ReadJSON(r io.Reader, opts ...jsontext.Options) (*Value, error) {
 	dec := jsontext.NewDecoder(r, opts...)
 	v, err := DecodeValue(dec)
@@ -450,7 +518,7 @@ func ReadJSON(r io.Reader, opts ...jsontext.Options) (*Value, error) {
 	}
 	if _, err := dec.ReadToken(); err != io.EOF {
 		if err == nil {
-			err = errors.New("jsonpath: unexpected data after top-level JSON value")
+			err = ErrTrailingData
 		}
 		return nil, err
 	}
