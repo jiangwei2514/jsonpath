@@ -103,7 +103,7 @@ func TestCustomFunction(t *testing.T) {
 		Result: ValueType,
 		Call: func(args []any) any {
 			v, _ := args[0].(*Value)
-			if v.Kind() != KindString {
+			if v.Kind() != jsontext.KindString {
 				return (*Value)(nil)
 			}
 			return String(strings.ToUpper(v.Text()))
@@ -206,7 +206,7 @@ func TestValueImmutable(t *testing.T) {
 	if err := Bool(true).UnmarshalJSON([]byte(`false`)); !errors.Is(err, ErrNotZeroValue) {
 		t.Errorf("UnmarshalJSON into Bool(true) error = %v", err)
 	}
-	if Null().Kind() != KindNull || !Bool(true).Bool() {
+	if Null().Kind() != jsontext.KindNull || !Bool(true).Bool() {
 		t.Fatal("shared constants were modified")
 	}
 
@@ -272,6 +272,96 @@ func TestValueAccessors(t *testing.T) {
 	}
 	if _, err := ParseJSON([]byte(`{"a":1,"a":2}`), jsontext.AllowDuplicateNames(true)); err != nil {
 		t.Errorf("ParseJSON with AllowDuplicateNames: %v", err)
+	}
+}
+
+func TestAs(t *testing.T) {
+	parse := func(src string) *Value {
+		t.Helper()
+		v, err := ParseJSON([]byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	check := func(name string, got any, ok bool, want any, wantOK bool) {
+		t.Helper()
+		if ok != wantOK || got != want {
+			t.Errorf("%s = %v, %v; want %v, %v", name, got, ok, want, wantOK)
+		}
+	}
+
+	b, ok := parse(`true`).As[bool]()
+	check("true.As[bool]", b, ok, true, true)
+	b, ok = parse(`false`).As[bool]()
+	check("false.As[bool]", b, ok, false, true)
+	b, ok = parse(`1`).As[bool]()
+	check("1.As[bool]", b, ok, false, false)
+
+	s, ok := parse(`"a\"b"`).As[string]()
+	check(`"a\"b".As[string]`, s, ok, `a"b`, true)
+	s, ok = parse(`12`).As[string]()
+	check("12.As[string]", s, ok, "", false)
+
+	f, ok := parse(`1.5`).As[float64]()
+	check("1.5.As[float64]", f, ok, 1.5, true)
+	f, ok = parse(`1e400`).As[float64]()
+	check("1e400.As[float64]", f, ok, 0.0, false)
+	f32, ok := parse(`1e39`).As[float32]()
+	check("1e39.As[float32]", f32, ok, float32(0), false)
+	f32, ok = parse(`0.5`).As[float32]()
+	check("0.5.As[float32]", f32, ok, float32(0.5), true)
+
+	i, ok := parse(`2.0`).As[int]()
+	check("2.0.As[int]", i, ok, 2, true)
+	i, ok = parse(`1.5`).As[int]()
+	check("1.5.As[int]", i, ok, 0, false)
+	i8, ok := parse(`-128`).As[int8]()
+	check("-128.As[int8]", i8, ok, int8(-128), true)
+	i8, ok = parse(`128`).As[int8]()
+	check("128.As[int8]", i8, ok, int8(0), false)
+	u8, ok := parse(`-1`).As[uint8]()
+	check("-1.As[uint8]", u8, ok, uint8(0), false)
+	u8, ok = parse(`255`).As[uint8]()
+	check("255.As[uint8]", u8, ok, uint8(255), true)
+	u64, ok := parse(`18446744073709551615`).As[uint64]()
+	check("max.As[uint64]", u64, ok, uint64(18446744073709551615), true)
+	u64, ok = parse(`18446744073709551616`).As[uint64]()
+	check("(max+1).As[uint64]", u64, ok, uint64(0), false)
+	u64, ok = parse(`-0`).As[uint64]()
+	check("-0.As[uint64]", u64, ok, uint64(0), true)
+
+	arr := parse(`[1,2]`)
+	if elems, ok := arr.As[[]*Value](); !ok || len(elems) != 2 {
+		t.Errorf("[1,2].As[[]*Value] = %v, %v", elems, ok)
+	}
+	if elems, ok := parse(`{}`).As[[]*Value](); ok || elems != nil {
+		t.Errorf("{}.As[[]*Value] = %v, %v", elems, ok)
+	}
+	if ms, ok := parse(`{"a":1}`).As[[]Member](); !ok || len(ms) != 1 || ms[0].Name != "a" {
+		t.Errorf(`{"a":1}.As[[]Member] = %v, %v`, ms, ok)
+	}
+	if ms, ok := arr.As[[]Member](); ok || ms != nil {
+		t.Errorf("[1,2].As[[]Member] = %v, %v", ms, ok)
+	}
+	if x, ok := arr.As[*Value](); !ok || x != arr {
+		t.Errorf("As[*Value] = %v, %v", x, ok)
+	}
+
+	// Missing members yield a nil *Value; As must handle nil receivers.
+	if f, ok := parse(`{}`).Get("price").As[float64](); ok || f != 0 {
+		t.Errorf("missing.As[float64] = %v, %v", f, ok)
+	}
+	for _, v := range []*Value{nil, new(Value)} {
+		if _, ok := v.As[*Value](); ok != (v != nil) {
+			t.Errorf("(%#v).As[*Value] ok = %v", v, ok)
+		}
+		if _, ok := v.As[bool](); ok {
+			t.Errorf("(%#v).As[bool] ok = true", v)
+		}
+		if _, ok := v.As[int](); ok {
+			t.Errorf("(%#v).As[int] ok = true", v)
+		}
 	}
 }
 

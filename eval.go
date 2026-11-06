@@ -1,5 +1,7 @@
 package jsonpath
 
+import "encoding/json/jsontext"
+
 // This file contains the compiled representation of a JSONPath query and its
 // evaluation semantics (RFC 9535 Section 2).
 
@@ -96,11 +98,11 @@ func (s *segment) selectAll(ctx *evalCtx, n Node, out NodeList) NodeList {
 func (s *segment) descend(ctx *evalCtx, n Node, out NodeList) NodeList {
 	out = s.selectAll(ctx, n, out)
 	switch v := n.Value; v.kind {
-	case KindArray:
+	case jsontext.KindBeginArray:
 		for i, e := range v.elems {
 			out = s.descend(ctx, Node{Value: e, loc: n.loc.elem(i)}, out)
 		}
-	case KindObject:
+	case jsontext.KindBeginObject:
 		for _, m := range v.members {
 			out = s.descend(ctx, Node{Value: m.Value, loc: n.loc.child(m.Name)}, out)
 		}
@@ -125,11 +127,11 @@ type wildcardSelector struct{}
 
 func (wildcardSelector) apply(_ *evalCtx, n Node, out NodeList) NodeList {
 	switch v := n.Value; v.kind {
-	case KindArray:
+	case jsontext.KindBeginArray:
 		for i, e := range v.elems {
 			out = append(out, Node{Value: e, loc: n.loc.elem(i)})
 		}
-	case KindObject:
+	case jsontext.KindBeginObject:
 		for _, m := range v.members {
 			out = append(out, Node{Value: m.Value, loc: n.loc.child(m.Name)})
 		}
@@ -140,7 +142,7 @@ func (wildcardSelector) apply(_ *evalCtx, n Node, out NodeList) NodeList {
 type indexSelector struct{ index int64 }
 
 func (s *indexSelector) normalize(v *Value) (int, bool) {
-	if v.Kind() != KindArray {
+	if v.Kind() != jsontext.KindBeginArray {
 		return 0, false
 	}
 	i, n := s.index, int64(len(v.elems))
@@ -175,7 +177,7 @@ type sliceSelector struct {
 // apply implements RFC 9535 Section 2.3.4.2.2.
 func (s *sliceSelector) apply(_ *evalCtx, n Node, out NodeList) NodeList {
 	v := n.Value
-	if v.kind != KindArray || s.step == 0 {
+	if v.kind != jsontext.KindBeginArray || s.step == 0 {
 		return out
 	}
 	length := int64(len(v.elems))
@@ -218,13 +220,13 @@ type filterSelector struct{ expr logicalExpr }
 
 func (s *filterSelector) apply(ctx *evalCtx, n Node, out NodeList) NodeList {
 	switch v := n.Value; v.kind {
-	case KindArray:
+	case jsontext.KindBeginArray:
 		for i, e := range v.elems {
 			if s.expr.test(ctx, e) {
 				out = append(out, Node{Value: e, loc: n.loc.elem(i)})
 			}
 		}
-	case KindObject:
+	case jsontext.KindBeginObject:
 		for _, m := range v.members {
 			if s.expr.test(ctx, m.Value) {
 				out = append(out, Node{Value: m.Value, loc: n.loc.child(m.Name)})
@@ -334,9 +336,9 @@ func less(a, b *Value) bool {
 		return false
 	}
 	switch a.kind {
-	case KindNumber:
+	case jsontext.KindNumber:
 		return a.n < b.n
-	case KindString:
+	case jsontext.KindString:
 		// Byte-wise comparison of UTF-8 equals comparison of Unicode scalar values.
 		return a.s < b.s
 	}

@@ -9,14 +9,30 @@
 ## 用法
 
 ```go
+data := []byte(`{"store":{"book":[
+  {"author":"Nigel Rees","title":"Sayings of the Century","price":8.95},
+  {"author":"Evelyn Waugh","title":"Sword of Honour","price":12.99},
+  {"author":"Herman Melville","title":"Moby Dick","price":8.99},
+  {"author":"J. R. R. Tolkien","title":"The Lord of the Rings","price":22.99}
+]}}`)
+
 p, err := jsonpath.Parse(`$.store.book[?@.price < 10 && match(@.author, '.*Rees')].title`)
 if err != nil { /* *jsonpath.SyntaxError */ }
 
 nodes, err := p.QueryJSON(data)           // 也可以先 jsonpath.ParseJSON(data)，再调用 p.Query(v)
+if err != nil { /* JSON 解析错误 */ }
 for _, n := range nodes {
     fmt.Println(n.Path(), n.Pointer(), n.Value) // 规范化路径、JSON Pointer、值
 }
 ```
+
+输出：
+
+```text
+$['store']['book'][0]['title'] /store/book/0/title "Sayings of the Century"
+```
+
+`Moby Dick` 的价格也低于 10，但作者不匹配 `.*Rees`，所以没有被选中。
 
 自定义函数扩展：
 
@@ -26,12 +42,25 @@ p.Register(&jsonpath.Function{
     Name: "upper", Params: []jsonpath.Type{jsonpath.ValueType}, Result: jsonpath.ValueType,
     Call: func(args []any) any {
         v, _ := args[0].(*jsonpath.Value)
-        if v.Kind() != jsonpath.KindString { return nil } // Nothing
+        if v.Kind() != jsontext.KindString { return nil } // Nothing
         return jsonpath.String(strings.ToUpper(v.Text()))
     },
 })
 path, _ := p.Parse(`$[?upper(@.name) == 'BOB']`)
+
+nodes, _ := path.QueryJSON([]byte(`[{"name":"alice"},{"name":"bob"},{"name":42}]`))
+for _, n := range nodes {
+    fmt.Println(n.Path(), n.Value)
+}
 ```
+
+输出：
+
+```text
+$[1] {"name":"bob"}
+```
+
+`{"name":42}` 的 `name` 不是字符串，`upper()` 返回 Nothing，比较结果为假，所以既不会报错，也不会被选中。
 
 `Register` 会复制传入的 `Function`。`Call` 的返回值必须与 `Result` 声明的类型一致（`ValueType` 返回 `*Value`，`LogicalType` 返回 `bool`，`NodesType` 返回 `NodeList`；`ValueType` 和 `NodesType` 也可以直接返回 `nil`），否则会 panic 并给出明确信息。
 
@@ -41,18 +70,46 @@ path, _ := p.Parse(`$[?upper(@.name) == 'BOB']`)
 
 `Stream` 和 `StreamDecoder` 直接在 `jsontext` 的 token 流上执行查询，边读边输出结果。结果的值、顺序、路径与 `Query` 完全一致。
 
+单个 JSON 文档（例如大文件）。这里沿用上面「用法」中的 `p` 和 `data`，实际使用时可以直接传入 `*os.File`：
+
 ```go
-// 单个 JSON 文档（例如大文件）
-for n, err := range p.Stream(file) {
+for n, err := range p.Stream(bytes.NewReader(data)) {
     if err != nil { return err }   // 前面可能已经输出过部分结果，错误放在最后返回
     fmt.Println(n.Path(), n.Value)
 }
+fmt.Println(p.StreamPrefix())
+```
 
-// 多个连续文档（NDJSON），或用 Decoder 定位到的某个子值
+输出（与 `QueryJSON` 的结果一致；`4 4` 表示 4 个段全部流式执行）：
+
+```text
+$['store']['book'][0]['title'] "Sayings of the Century"
+4 4
+```
+
+多个连续文档（NDJSON），或用 Decoder 定位到的某个子值：
+
+```go
+p := jsonpath.MustParse(`$.user.name`)
+r := strings.NewReader(`{"user":{"name":"alice"}}
+{"user":{"name":"bob"}}
+{"other":1}
+`)
+
 dec := jsontext.NewDecoder(r)
 for dec.PeekKind() != jsontext.KindInvalid {
-    for n, err := range p.StreamDecoder(dec) { ... }  // 提前 break 也会把当前值读完，dec 可以继续使用
+    for n, err := range p.StreamDecoder(dec) { // 提前 break 也会把当前值读完，dec 可以继续使用
+        if err != nil { return err }
+        fmt.Println(n.Path(), n.Value)
+    }
 }
+```
+
+输出（路径相对于每个文档；第三行没有 `user`，不产生结果）：
+
+```text
+$['user']['name'] "alice"
+$['user']['name'] "bob"
 ```
 
 哪些部分是流式执行的：

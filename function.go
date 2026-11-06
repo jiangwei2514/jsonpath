@@ -1,6 +1,7 @@
 package jsonpath
 
 import (
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"regexp"
@@ -121,9 +122,9 @@ func builtinFunctions() []*Function {
 			Call: func(args []any) any {
 				v := argValue(args[0])
 				switch v.Kind() {
-				case KindString:
+				case jsontext.KindString:
 					return Int(int64(utf8.RuneCountInString(v.s)))
-				case KindArray, KindObject:
+				case jsontext.KindBeginArray, jsontext.KindBeginObject:
 					return Int(int64(v.Len()))
 				}
 				return (*Value)(nil)
@@ -162,7 +163,7 @@ func builtinFunctions() []*Function {
 
 func regexpCall(args []any, full bool) bool {
 	s, pat := argValue(args[0]), argValue(args[1])
-	if s.Kind() != KindString || pat.Kind() != KindString {
+	if s.Kind() != jsontext.KindString || pat.Kind() != jsontext.KindString {
 		return false
 	}
 	re := cachedIRegexp(pat.s, full)
