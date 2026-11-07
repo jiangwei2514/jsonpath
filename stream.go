@@ -1,6 +1,7 @@
 package jsonpath
 
 import (
+	"bytes"
 	"encoding/json/jsontext"
 	"io"
 	"iter"
@@ -31,9 +32,15 @@ import (
 // Negative indexes work the same way: only the last elements of the array,
 // the ones a negative index can reach, are kept while it is read.
 //
-// A value that is kept, whether for its turn in selector order or in a
-// window, is decoded in full, and the segments after it are evaluated on it in
-// memory. It therefore costs its whole size even if the rest of the query
+// The window of a negative index or slice start keeps the raw JSON text of
+// its elements, and decodes only the ones that are selected once the length
+// of the array is known. The window of a negative slice end keeps its
+// elements decoded, since most of them are results, and skips the elements
+// that are not on the step.
+//
+// A value that is kept for its turn in selector order, or selected from a
+// window, is decoded in full, and the segments after it are evaluated on it
+// in memory. It therefore costs its whole size even if the rest of the query
 // selects only a small part of it.
 //
 // Descendant segments, negative-step slices and segments that mix a wildcard,
@@ -157,14 +164,16 @@ func streamPrefix(q *query, absRef bool) (int, []streamPlan) {
 //
 // If streamed equals total, the document is never materialized as a whole,
 // but memory is not bounded by the results alone. A streamed segment also
-// decodes and keeps, until it can emit them:
+// keeps, until it can emit them:
 //
 //   - the value of a selector that matches before an earlier selector of the
 //     same segment, such as the member "big" of $['z','big'] when it comes
-//     before "z" in the document; the whole value is kept, however little of
-//     it the following segments select
+//     before "z" in the document; the whole value is decoded and kept,
+//     however little of it the following segments select
 //   - the trailing array elements that a negative index or slice bound can
-//     reach, such as the last element for $[-1]
+//     reach, such as the last element for $[-1]; for a negative index or
+//     slice start they are kept as raw JSON text, and only the selected ones
+//     are decoded
 //
 // The segments after such a value are evaluated on it in memory.
 func (p *Path) StreamPrefix() (streamed, total int) {
@@ -285,22 +294,34 @@ type streamer struct {
 	stopped    bool      // the consumer stopped the iteration
 	err        error
 	bufs       []streamBuf // per streamed segment, allocated on demand
+	// rawDec decodes the elements kept as raw text in a window, see
+	// decodeRaw. It is allocated on first use.
+	rawDec *jsontext.Decoder
+	rawR   bytes.Reader
 }
 
 // streamBuf holds what a streamed segment must keep while it cannot emit it
 // yet: the values of selectors whose turn has not come in selector order, and
 // the trailing elements of an array that a negative index or bound reaches.
+//
+// The trailing elements are kept either decoded, in ring, when most of them
+// are results (a negative slice end), or as raw JSON text, in raw, when only
+// a few of them will be selected once the length of the array is known (a
+// negative index or slice start). Raw text is cheap to copy and is decoded
+// only for the elements that are finally selected.
 type streamBuf struct {
 	pending []*Value    // per selector: its value, once matched
 	locs    []*location // per selector: the location of the value
 	done    []bool      // per selector: matched, or known to select nothing
 	next    int         // first selector whose turn has not come
-	ring    []*Value    // trailing array elements, see ringPush
+	ring    []*Value    // trailing decoded elements, see ringPush
+	raw     [][]byte    // trailing raw elements, see rawPush
 	maxRing int64
 }
 
-// reset prepares b for a new container with n selectors.
-func (b *streamBuf) reset(n int) {
+// reset prepares b for a new container with n selectors and a window of hold
+// trailing elements.
+func (b *streamBuf) reset(n int, hold int64) {
 	if cap(b.pending) < n {
 		b.pending = make([]*Value, n)
 		b.locs = make([]*location, n)
@@ -314,6 +335,10 @@ func (b *streamBuf) reset(n int) {
 	b.next = 0
 	clear(b.ring)
 	b.ring = b.ring[:0]
+	// The raw buffers are kept, so that the slots of the next array reuse
+	// them; they hold no reference to any Value.
+	b.raw = b.raw[:0]
+	b.maxRing = hold
 }
 
 // ringPush stores v, the array element at index j, in the trailing window and
@@ -321,7 +346,7 @@ func (b *streamBuf) reset(n int) {
 //
 // Elements are appended until the window holds maxRing of them and are then
 // overwritten in place, so the window always holds the last min(j+1, maxRing)
-// elements and an index that is still in it can be read with ringAt.
+// elements.
 func (b *streamBuf) ringPush(j int64, v *Value) (*Value, int64) {
 	if int64(len(b.ring)) < b.maxRing {
 		b.ring = append(b.ring, v)
@@ -333,9 +358,56 @@ func (b *streamBuf) ringPush(j int64, v *Value) (*Value, int64) {
 	return old, j - b.maxRing
 }
 
-// ringAt returns the element at index j, which must still be in the window.
-func (b *streamBuf) ringAt(j int64) *Value {
-	return b.ring[j%int64(len(b.ring))]
+// rawPush is like ringPush for the raw window: it copies raw, the text of the
+// element at index j, into its slot and returns the copy. The slot's buffer is
+// reused, so the window allocates only while its elements grow. An index that
+// is still in the window can be read with rawAt.
+func (b *streamBuf) rawPush(j int64, raw []byte) []byte {
+	var slot *[]byte
+	if n := len(b.raw); int64(n) < b.maxRing {
+		if n < cap(b.raw) {
+			b.raw = b.raw[:n+1]
+		} else {
+			b.raw = append(b.raw, nil)
+		}
+		slot = &b.raw[n]
+	} else {
+		slot = &b.raw[j%b.maxRing]
+	}
+	*slot = append((*slot)[:0], raw...)
+	return *slot
+}
+
+// rawAt returns the text of the element at index j, which must still be in
+// the raw window.
+func (b *streamBuf) rawAt(j int64) []byte {
+	return b.raw[j%int64(len(b.raw))]
+}
+
+// matchKey returns the first selector, from b.next on, that has not matched
+// yet and selects key, and the number of such selectors.
+func matchKey[K comparable](keys []K, b *streamBuf, key K) (first, n int) {
+	first = -1
+	for k := b.next; k < len(keys); k++ {
+		if !b.done[k] && keys[k] == key {
+			if first < 0 {
+				first = k
+			}
+			n++
+		}
+	}
+	return first, n
+}
+
+// keepKey records v, located at loc, as the value of every selector from
+// first on that has not matched yet and selects key. The value is shared when
+// several selectors select the same child.
+func keepKey[K comparable](keys []K, b *streamBuf, key K, first int, v *Value, loc *location) {
+	for k := first; k < len(keys); k++ {
+		if !b.done[k] && keys[k] == key {
+			b.pending[k], b.locs[k], b.done[k] = v, loc, true
+		}
+	}
 }
 
 func (p *Path) newStreamer(dec *jsontext.Decoder, yield func(Node, error) bool, yieldValue func(*Value, error) bool) *streamer {
@@ -438,6 +510,30 @@ func (s *streamer) emitPending(i int, b *streamBuf) bool {
 		b.next++
 	}
 	return true
+}
+
+// rawPush reads the next value of the decoder as raw text and keeps it in the
+// raw window of b as the element at index j. The returned text is valid until
+// the slot is reused.
+func (s *streamer) rawPush(b *streamBuf, j int64) ([]byte, error) {
+	raw, err := s.dec.ReadValue()
+	if err != nil {
+		return nil, err
+	}
+	return b.rawPush(j, raw), nil
+}
+
+// decodeRaw decodes an element kept as raw text. The text has already been
+// validated by the decoder it was read from, and is decoded with the same
+// options, so the result is the value s.vd.decode would have returned.
+func (s *streamer) decodeRaw(raw []byte) (*Value, error) {
+	s.rawR.Reset(raw)
+	if s.rawDec == nil {
+		s.rawDec = jsontext.NewDecoder(&s.rawR, s.dec.Options())
+	} else {
+		s.rawDec.Reset(&s.rawR, s.dec.Options())
+	}
+	return s.vd.decode(s.rawDec)
 }
 
 // value processes the next value of the decoder, located at loc, as input
@@ -581,7 +677,7 @@ func (s *streamer) objectNames(i int, p *streamPlan, loc *location) bool {
 		return s.objectName(i, p.names[0], loc)
 	}
 	b := s.buf(i)
-	b.reset(len(p.names))
+	b.reset(len(p.names), 0)
 	if _, err := s.dec.ReadToken(); err != nil {
 		return s.fail(err)
 	}
@@ -599,15 +695,7 @@ func (s *streamer) objectNames(i int, p *streamPlan, loc *location) bool {
 			continue
 		}
 		name := tok.String()
-		first, n := -1, 0
-		for k := b.next; k < len(p.names); k++ {
-			if !b.done[k] && p.names[k] == name {
-				if first < 0 {
-					first = k
-				}
-				n++
-			}
-		}
+		first, n := matchKey(p.names, b, name)
 		switch {
 		case n == 0:
 			if !s.skip() {
@@ -629,12 +717,7 @@ func (s *streamer) objectNames(i int, p *streamPlan, loc *location) bool {
 			if err != nil {
 				return s.fail(err)
 			}
-			cl := loc.child(name)
-			for k := first; k < len(p.names); k++ {
-				if !b.done[k] && p.names[k] == name {
-					b.pending[k], b.locs[k], b.done[k] = v, cl, true
-				}
-			}
+			keepKey(p.names, b, name, first, v, loc.child(name))
 		}
 		if !s.emitPending(i, b) {
 			return false
@@ -680,59 +763,52 @@ func (s *streamer) objectName(i int, name string, loc *location) bool {
 
 // arrayIndexes applies the index selectors of segment i to an array, in
 // selector order. A negative index needs the length of the array, so the last
-// elements are kept in a window until it ends.
+// elements are kept as raw text in a window until it ends, and only the ones
+// that are selected are decoded.
 func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
 	if len(p.indexes) == 1 && p.hold == 0 {
 		return s.arrayIndex(i, p.indexes[0], loc)
 	}
 	b := s.buf(i)
-	b.reset(len(p.indexes))
-	b.maxRing = p.hold
+	b.reset(len(p.indexes), p.hold)
 	if _, err := s.dec.ReadToken(); err != nil {
 		return s.fail(err)
 	}
 	var j int64
 	for s.dec.PeekKind() != jsontext.KindEndArray {
-		first, n := -1, 0
-		if b.next < len(p.indexes) {
-			for k := b.next; k < len(p.indexes); k++ {
-				if !b.done[k] && p.indexes[k] == j {
-					if first < 0 {
-						first = k
-					}
-					n++
-				}
-			}
-		}
+		first, n := matchKey(p.indexes, b, j)
 		switch {
-		case n == 1 && first == b.next && p.hold == 0:
+		case p.hold > 0:
+			// The element may be one of the last ones that a negative index
+			// reaches, so its text is kept whether or not a selector matched.
+			raw, err := s.rawPush(b, j)
+			if err != nil {
+				return s.fail(err)
+			}
+			if n > 0 {
+				v, err := s.decodeRaw(raw)
+				if err != nil {
+					return s.fail(err)
+				}
+				keepKey(p.indexes, b, j, first, v, loc.elem(int(j)))
+			}
+		case n == 0:
+			if !s.skip() {
+				return false
+			}
+		case n == 1 && first == b.next:
 			if !s.value(i+1, loc.elem(int(j))) {
 				return false
 			}
 			b.done[first] = true
 			b.next++
-		case n > 0 || p.hold > 0:
-			// Either a later selector matched, or the element may be one of
-			// the last ones that a negative index reaches.
-			v, err := s.vd.decodeShared(s.dec)
+		default:
+			// A later selector matched before an earlier one.
+			v, err := s.vd.decode(s.dec)
 			if err != nil {
 				return s.fail(err)
 			}
-			if p.hold > 0 {
-				b.ringPush(j, v)
-			}
-			if n > 0 {
-				cl := loc.elem(int(j))
-				for k := first; k < len(p.indexes); k++ {
-					if !b.done[k] && p.indexes[k] == j {
-						b.pending[k], b.locs[k], b.done[k] = v, cl, true
-					}
-				}
-			}
-		default:
-			if !s.skip() {
-				return false
-			}
+			keepKey(p.indexes, b, j, first, v, loc.elem(int(j)))
 		}
 		j++
 		if !s.emitPending(i, b) {
@@ -747,7 +823,11 @@ func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
 		if !b.done[k] {
 			if idx := p.indexes[k]; idx < 0 {
 				if at := j + idx; at >= 0 {
-					b.pending[k], b.locs[k] = b.ringAt(at), loc.elem(int(at))
+					v, err := s.decodeRaw(b.rawAt(at))
+					if err != nil {
+						return s.fail(err)
+					}
+					b.pending[k], b.locs[k] = v, loc.elem(int(at))
 				}
 			}
 			b.done[k] = true
@@ -801,20 +881,49 @@ func (s *streamer) arraySlice(i int, p *streamPlan, loc *location) bool {
 		return true
 	}
 	b := s.buf(i)
-	b.reset(0)
-	b.maxRing = p.hold
+	b.reset(0, p.hold)
 	if _, err := s.dec.ReadToken(); err != nil {
 		return s.fail(err)
 	}
 	var j int64
-	for ; s.dec.PeekKind() != jsontext.KindEndArray; j++ {
-		v, err := s.vd.decodeShared(s.dec)
-		if err != nil {
+	if p.resolveAtEnd {
+		// A negative start: the selected elements are among the last ones,
+		// and which of them depends on the length of the array. Their text is
+		// kept, and only the selected ones are decoded once the array ends.
+		for ; s.dec.PeekKind() != jsontext.KindEndArray; j++ {
+			if _, err := s.rawPush(b, j); err != nil {
+				return s.fail(err)
+			}
+		}
+		if _, err := s.dec.ReadToken(); err != nil {
 			return s.fail(err)
 		}
-		if old, ej := b.ringPush(j, v); old != nil && !p.resolveAtEnd && inSliceFrom(p.slice, ej) {
-			// A negative end: enough elements follow this one for it to be
-			// selected whatever the rest of the array holds.
+		lower, upper := p.slice.bounds(j)
+		for k := lower; k < upper; k += p.slice.step {
+			v, err := s.decodeRaw(b.rawAt(k))
+			if err != nil {
+				return s.fail(err)
+			}
+			if !s.emit(v, loc.elem(int(k)), i+1) {
+				return false
+			}
+		}
+		return true
+	}
+	// A negative end: an element on the step is selected once enough elements
+	// follow it, so most of the window are results and it is kept decoded.
+	// Elements off the step are skipped and leave an empty slot.
+	for ; s.dec.PeekKind() != jsontext.KindEndArray; j++ {
+		var v *Value
+		if inSliceFrom(p.slice, j) {
+			var err error
+			if v, err = s.vd.decodeShared(s.dec); err != nil {
+				return s.fail(err)
+			}
+		} else if !s.skip() {
+			return false
+		}
+		if old, ej := b.ringPush(j, v); old != nil {
 			if !s.emit(old, loc.elem(int(ej)), i+1) {
 				return false
 			}
@@ -823,18 +932,8 @@ func (s *streamer) arraySlice(i int, p *streamPlan, loc *location) bool {
 	if _, err := s.dec.ReadToken(); err != nil {
 		return s.fail(err)
 	}
-	if !p.resolveAtEnd {
-		// The elements still in the window are the last ones of the array and
-		// are excluded by the negative end.
-		return true
-	}
-	// A negative start: resolve the window against the length of the array.
-	lower, upper := p.slice.bounds(j)
-	for k := lower; k < upper; k += p.slice.step {
-		if !s.emit(b.ringAt(k), loc.elem(int(k)), i+1) {
-			return false
-		}
-	}
+	// The elements still in the window are the last ones of the array and
+	// are excluded by the negative end.
 	return true
 }
 

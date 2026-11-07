@@ -43,7 +43,9 @@
 // $[0,1], $['b','a'] or $[-1]), wildcards, filters that do not refer to the
 // root, and slices with a positive step are all streamed. Negative indexes and
 // negative slice bounds need the length of the array, so only a window of its
-// last elements is kept instead of the whole array. When a selector matches
+// last elements is kept instead of the whole array; for a negative index or
+// slice start the window holds raw JSON text, and only the selected elements
+// are decoded. When a selector matches
 // before an earlier selector of the same segment, as in $['b','a'] on a
 // document where "a" comes first, its value is kept until its turn comes.
 // Kept values are decoded in full, so they cost their whole size.

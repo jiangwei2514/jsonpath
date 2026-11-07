@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"strings"
@@ -486,6 +487,320 @@ func TestStreamSelectorsIncremental(t *testing.T) {
 		}
 		if r.n > 1<<16 {
 			t.Errorf("Stream(%q) read %d bytes before the first result, want far less", selector, r.n)
+		}
+	}
+}
+
+// TestStreamWindowAllocs checks that the window of a negative index or slice
+// start keeps raw text instead of decoding the elements it does not select:
+// the allocations must not grow with the length of the array. A negative end
+// decodes only the elements on its step.
+func TestStreamWindowAllocs(t *testing.T) {
+	allocs := func(selector string, n int) float64 {
+		data := largeDocument(n)
+		p := MustParse(selector)
+		return testing.AllocsPerRun(5, func() {
+			for _, err := range p.Stream(bytes.NewReader(data)) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+	for _, selector := range []string{`$.items[-1]`, `$.items[-1].id`, `$.items[-3:]`, `$.items[-1,0].id`, `$.items[-2:-1]`} {
+		small, large := allocs(selector, 200), allocs(selector, 20000)
+		if large > small+20 {
+			t.Errorf("%s: %v allocs for 200 elements, %v for 20000; want about the same", selector, small, large)
+		}
+	}
+	if stepped, all := allocs(`$.items[:-1:1000]`, 20000), allocs(`$.items[:-1]`, 20000); stepped*50 > all {
+		t.Errorf("$.items[:-1:1000]: %v allocs, $.items[:-1]: %v; want the elements off the step skipped", stepped, all)
+	}
+}
+
+// TestStreamDuplicateNames checks that, with duplicate names allowed, several
+// name selectors select the first member with each name, like Value.Get.
+func TestStreamDuplicateNames(t *testing.T) {
+	const doc = `{"a":{"v":1},"b":2,"a":{"v":3},"c":[4],"b":5}`
+	opts := jsontext.AllowDuplicateNames(true)
+	v, err := DecodeValue(jsontext.NewDecoder(strings.NewReader(doc), opts))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, selector := range []string{`$['b','a']`, `$['a','b']`, `$['a','a'].v`, `$['c','b','a']`, `$['b','x','b']`} {
+		p := MustParse(selector)
+		want := p.Query(v)
+		got, err := collect(t, p.Stream(strings.NewReader(doc), opts))
+		if err != nil {
+			t.Fatalf("Stream(%q): %v", selector, err)
+		}
+		if !Array(got.Values()...).Equal(Array(want.Values()...)) || !slices.Equal(got.NormalizedPaths(), want.NormalizedPaths()) {
+			t.Errorf("Stream(%q)\n got: %v %q\nwant: %v %q", selector,
+				Array(got.Values()...), got.NormalizedPaths(), Array(want.Values()...), want.NormalizedPaths())
+		}
+	}
+}
+
+// TestStreamDecoderStopWhilePending stops the iteration while a segment still
+// keeps values for later selectors or a window, and checks that the decoder
+// is positioned after the value.
+func TestStreamDecoderStopWhilePending(t *testing.T) {
+	const doc = `{"a":{"x":[1,2]},"b":[{"v":1},{"v":2},{"v":3}],"c":3}`
+	for _, tt := range []struct {
+		selector string
+		stopAt   int
+	}{
+		{`$['c','a','b']`, 1},
+		{`$['c','a','b']`, 2},
+		{`$['b','a'][0]`, 1},
+		{`$.b[2,0,-1].v`, 1},
+		{`$.b[2,0,-1].v`, 2},
+		{`$.b[-2:].v`, 1},
+		{`$.b[:-1].v`, 1},
+	} {
+		dec := jsontext.NewDecoder(strings.NewReader(doc + ` {"next":true}`))
+		n := 0
+		for _, err := range MustParse(tt.selector).StreamDecoder(dec) {
+			if err != nil {
+				t.Fatalf("%s: %v", tt.selector, err)
+			}
+			if n++; n == tt.stopAt {
+				break
+			}
+		}
+		if n != tt.stopAt {
+			t.Fatalf("%s: got %d results, want at least %d", tt.selector, n, tt.stopAt)
+		}
+		if next, err := dec.ReadValue(); err != nil || string(next) != `{"next":true}` {
+			t.Errorf("%s, stopped after %d: next value = %s, %v", tt.selector, tt.stopAt, next, err)
+		}
+	}
+}
+
+// streamGen generates random documents and queries for
+// TestStreamDifferential. The documents are small and use few names and
+// indexes, so that the queries select something often.
+type streamGen struct {
+	r   *rand.Rand
+	dup bool // generate objects with duplicate names
+}
+
+var streamGenNames = []string{"a", "b", "c", "d"}
+
+func (g streamGen) doc(depth int) string {
+	k := g.r.IntN(10)
+	if depth >= 3 || depth >= 1 && g.r.IntN(2) == 0 {
+		k = 6 + g.r.IntN(4)
+	}
+	if depth <= 0 && k >= 6 {
+		k = g.r.IntN(6)
+	}
+	var b strings.Builder
+	switch {
+	case k == 0:
+		return "null"
+	case k == 1:
+		return "true"
+	case k <= 3:
+		return fmt.Sprint(g.r.IntN(9))
+	case k <= 5:
+		return fmt.Sprintf("%q", string(rune('w'+g.r.IntN(3))))
+	case k <= 7:
+		b.WriteByte('[')
+		for i := range g.r.IntN(8) {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(g.doc(depth - 1))
+		}
+		b.WriteByte(']')
+		return b.String()
+	}
+	var names []string
+	if g.dup {
+		for range g.r.IntN(6) {
+			names = append(names, streamGenNames[g.r.IntN(len(streamGenNames))])
+		}
+	} else {
+		names = slices.Clone(streamGenNames)
+		g.r.Shuffle(len(names), func(i, j int) { names[i], names[j] = names[j], names[i] })
+		names = names[:g.r.IntN(len(names)+1)]
+	}
+	b.WriteByte('{')
+	for i, name := range names {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%q:%s", name, g.doc(depth-1))
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+func (g streamGen) index() int64 {
+	switch g.r.IntN(20) {
+	case 0:
+		return 1<<53 - 1
+	case 1:
+		return -(1<<53 - 1)
+	}
+	return int64(g.r.IntN(13) - 6)
+}
+
+func (g streamGen) name() string {
+	return fmt.Sprintf("'%s'", streamGenNames[g.r.IntN(len(streamGenNames))])
+}
+
+func (g streamGen) selector() string {
+	switch g.r.IntN(8) {
+	case 0, 1, 2:
+		return g.name()
+	case 3, 4:
+		return fmt.Sprint(g.index())
+	case 5:
+		var s string
+		if g.r.IntN(3) > 0 {
+			s = fmt.Sprint(g.index())
+		}
+		s += ":"
+		if g.r.IntN(3) > 0 {
+			s += fmt.Sprint(g.index())
+		}
+		if g.r.IntN(2) > 0 {
+			s += ":" + fmt.Sprint(g.r.IntN(5)-1)
+		}
+		return s
+	case 6:
+		return "*"
+	}
+	filters := []string{`?@.a`, `?@.a > 1`, `?@.b == 'x'`, `?length(@) > 1`, `?@`, `?@[0]`, `?@.a.b`}
+	return filters[g.r.IntN(len(filters))]
+}
+
+func (g streamGen) query() string {
+	var b strings.Builder
+	b.WriteByte('$')
+	for range 1 + g.r.IntN(4) {
+		if g.r.IntN(8) == 0 {
+			b.WriteString("..")
+		}
+		b.WriteByte('[')
+		n := 1
+		if g.r.IntN(2) == 0 {
+			n += 1 + g.r.IntN(3)
+		}
+		// Segments with several selectors are mostly names and indexes, which
+		// are streamed; the others are evaluated in memory.
+		mixed := g.r.IntN(4) == 0
+		for i := range n {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			switch {
+			case n == 1 || mixed:
+				b.WriteString(g.selector())
+			case g.r.IntN(2) == 0:
+				b.WriteString(g.name())
+			default:
+				fmt.Fprint(&b, g.index())
+			}
+		}
+		b.WriteByte(']')
+	}
+	return b.String()
+}
+
+// TestStreamDifferential compares streaming with in-memory evaluation on
+// random documents and queries: the full result, the results before stopping
+// early (and the position of the decoder after it), and the results before a
+// syntax error in truncated input.
+func TestStreamDifferential(t *testing.T) {
+	iters := 30000
+	if testing.Short() {
+		iters = 3000
+	}
+	r := rand.New(rand.NewPCG(2026, 11))
+	same := func(a, b NodeList) bool {
+		return Array(a.Values()...).Equal(Array(b.Values()...)) && slices.Equal(a.NormalizedPaths(), b.NormalizedPaths())
+	}
+	failures := 0
+	fail := func(format string, args ...any) {
+		t.Helper()
+		if failures++; failures <= 10 {
+			t.Errorf(format, args...)
+		}
+	}
+	for it := range iters {
+		g := streamGen{r: r, dup: it%5 == 0}
+		selector := g.query()
+		p, err := Parse(selector)
+		if err != nil {
+			continue
+		}
+		doc := g.doc(4)
+		var opts []jsontext.Options
+		if g.dup {
+			opts = append(opts, jsontext.AllowDuplicateNames(true))
+		}
+		v, err := DecodeValue(jsontext.NewDecoder(strings.NewReader(doc), opts...))
+		if err != nil {
+			t.Fatalf("document %s: %v", doc, err)
+		}
+		want := p.Query(v)
+
+		got, err := collect(t, p.Stream(strings.NewReader(doc), opts...))
+		if err != nil || !same(got, want) {
+			fail("Stream(%s) on %s\n got: %v %q, %v\nwant: %v %q", selector, doc,
+				Array(got.Values()...), got.NormalizedPaths(), err, Array(want.Values()...), want.NormalizedPaths())
+			continue
+		}
+		var vals []*Value
+		for v, err := range p.StreamValues(strings.NewReader(doc), opts...) {
+			if err != nil {
+				fail("StreamValues(%s) on %s: %v", selector, doc, err)
+			}
+			vals = append(vals, v)
+		}
+		if !Array(vals...).Equal(Array(want.Values()...)) {
+			fail("StreamValues(%s) on %s\n got: %v\nwant: %v", selector, doc, Array(vals...), Array(want.Values()...))
+		}
+
+		if len(want) > 0 {
+			stop := 1 + r.IntN(len(want))
+			dec := jsontext.NewDecoder(strings.NewReader(doc+` {"next":1}`), opts...)
+			var part NodeList
+			for n, err := range p.StreamDecoder(dec) {
+				if err != nil {
+					fail("StreamDecoder(%s) on %s: %v", selector, doc, err)
+					break
+				}
+				if part = append(part, n); len(part) == stop {
+					break
+				}
+			}
+			if !same(part, want[:stop]) {
+				fail("StreamDecoder(%s) on %s, stopped after %d: got %v", selector, doc, stop, Array(part.Values()...))
+			}
+			if next, err := dec.ReadValue(); err != nil || string(next) != `{"next":1}` {
+				fail("StreamDecoder(%s) on %s, stopped after %d: next value = %s, %v", selector, doc, stop, next, err)
+			}
+		}
+
+		if doc[0] == '{' || doc[0] == '[' {
+			cut := doc[:r.IntN(len(doc))]
+			var part NodeList
+			var last error
+			for n, err := range p.Stream(strings.NewReader(cut), opts...) {
+				if err != nil {
+					last = err
+					break
+				}
+				part = append(part, n)
+			}
+			if last == nil || len(part) > len(want) || !same(part, want[:len(part)]) {
+				fail("Stream(%s) on truncated %s: got %v %q, %v; want a prefix of %v and an error", selector, cut,
+					Array(part.Values()...), part.NormalizedPaths(), last, Array(want.Values()...))
+			}
 		}
 	}
 }
