@@ -250,7 +250,7 @@ func (p *Path) streamJSON(data []byte, opts ...jsontext.Options) (NodeList, erro
 		nodes = append(nodes, n)
 		return true
 	}, nil)
-	s.shareLeaves = true
+	s.buffered = true
 	if !s.run() {
 		return nil, s.err
 	}
@@ -329,16 +329,25 @@ type streamer struct {
 	// nil, so no location is ever allocated.
 	yieldValue func(*Value, error) bool
 	start      *location // rootLocation, or nil when paths are not tracked
-	// shareLeaves makes the values decoded from dec share leaf slabs, see
-	// [valueDecoder.decodeShared]. It suits a consumer that keeps the results
-	// together: a yielded one cannot outlive the others, and decoding many
-	// small values one by one would otherwise allocate a slab for each.
-	shareLeaves bool
-	stopped     bool // the consumer stopped the iteration
-	err         error
-	bufs        []streamBuf // per streamed segment, allocated on demand
+	// buffered reports that dec reads from a byte slice that outlives the
+	// stream, as in streamJSON.
+	//
+	// The values decoded from it then share leaf slabs, see
+	// [valueDecoder.decodeShared]: that suits a consumer that keeps the results
+	// together, since a yielded one cannot outlive the others, whereas
+	// decoding many small values one by one would allocate a slab for each.
+	//
+	// A skipped value is also read with [jsontext.Decoder.ReadValue], which
+	// validates it with a byte scan and aliases that slice, instead of the
+	// token loop of [jsontext.Decoder.SkipValue]. Neither holds for a stream
+	// over an io.Reader: a yielded value must not keep a slab of its siblings
+	// alive, and ReadValue would have to hold each skipped value in memory.
+	buffered bool
+	stopped  bool // the consumer stopped the iteration
+	err      error
+	bufs     []streamBuf // per streamed segment, allocated on demand
 	// rawDec decodes the elements kept as raw text in a window, see
-	// decodeRaw. It is allocated on first use.
+	// decodeRaw. It is allocated on first use, like rawR.
 	rawDec *jsontext.Decoder
 	rawR   bytes.Reader
 }
@@ -527,8 +536,23 @@ func (s *streamer) fail(err error) bool {
 	return false
 }
 
+// skipValue consumes the next value of dec without keeping it.
+//
+// With a buffered decoder, ReadValue validates the value with a byte scan and
+// aliases the input, which is faster than the token loop of SkipValue, whose
+// per-token bookkeeping costs about 40% more. On a stream, ReadValue would
+// have to hold the whole value in memory instead of reading past it, so
+// SkipValue is used.
+func skipValue(dec *jsontext.Decoder, buffered bool) error {
+	if buffered {
+		_, err := dec.ReadValue()
+		return err
+	}
+	return dec.SkipValue()
+}
+
 func (s *streamer) skip() bool {
-	if err := s.dec.SkipValue(); err != nil {
+	if err := skipValue(s.dec, s.buffered); err != nil {
 		return s.fail(err)
 	}
 	return true
@@ -558,7 +582,7 @@ func (s *streamer) emitPending(i int, b *streamBuf) bool {
 
 // decode reads the next value of the decoder, which goes on to be evaluated.
 func (s *streamer) decode() (*Value, error) {
-	if s.shareLeaves {
+	if s.buffered {
 		return s.vd.decodeShared(s.dec)
 	}
 	return s.vd.decode(s.dec)
@@ -725,7 +749,7 @@ func (s *streamer) arrayFilter(i int, p *streamPlan, loc *location) bool {
 // decoded; see projectableNames.
 func (s *streamer) candidate(p *streamPlan) (*Value, error) {
 	if p.proj != nil && s.dec.PeekKind() == jsontext.KindBeginObject {
-		return s.vd.decodeObject(s.dec, p.proj)
+		return s.vd.decodeObject(s.dec, p.proj, s.buffered)
 	}
 	return s.decode()
 }

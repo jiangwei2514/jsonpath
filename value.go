@@ -946,7 +946,7 @@ func (d *valueDecoder) value(dec *jsontext.Decoder) (*Value, error) {
 // calls, so successive filter candidates share slabs instead of restarting the
 // doubling every time. A kept result can therefore retain one slab of other
 // leaves, which is the same tradeoff a whole-document parse makes.
-func (d *valueDecoder) decodeObject(dec *jsontext.Decoder, names map[string]struct{}) (*Value, error) {
+func (d *valueDecoder) decodeObject(dec *jsontext.Decoder, names map[string]struct{}, buffered bool) (*Value, error) {
 	if _, err := dec.ReadToken(); err != nil {
 		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
@@ -961,7 +961,7 @@ func (d *valueDecoder) decodeObject(dec *jsontext.Decoder, names map[string]stru
 		}
 		key := name.String()
 		if _, keep := names[key]; !keep {
-			if err := dec.SkipValue(); err != nil {
+			if err := skipValue(dec, buffered); err != nil {
 				return nil, err
 			}
 			continue
