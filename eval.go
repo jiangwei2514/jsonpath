@@ -172,7 +172,8 @@ func (s *segment) apply(w *walker, i int, n Node) bool {
 	return s.selectAll(w, i, n)
 }
 
-// selectAll applies the selectors of segment i (s) to n in order.
+// selectAll applies the selectors of segment i (s) to n in order, so that the
+// nodes are produced in selector order (RFC 9535 Section 2.5.1.2).
 //
 // Selectors are dispatched with a type switch rather than an interface call
 // so that escape analysis can keep the walker on the stack: passing it to an

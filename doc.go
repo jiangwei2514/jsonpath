@@ -35,9 +35,13 @@
 //
 // [Path.Stream] and [Path.StreamDecoder] evaluate a query directly on a
 // jsontext token stream and yield nodes as soon as they are found, in the same
-// order as [Path.Query]. Parts of the input that cannot match are skipped
-// without being materialized; see [Path.StreamPrefix] for which parts of a
-// query are streamed.
+// order as [Path.Query]. That order is one of the orders RFC 9535 allows: the
+// results of a segment are concatenated in selector order (Section 2.5.1.2),
+// and the children of an object are visited in document order, as Sections
+// 2.3.2.2 and 2.3.5.2 permit, since the order of the members of an object is
+// not stipulated. Parts of the input that cannot match are skipped without
+// being materialized; see [Path.StreamPrefix] for which parts of a query are
+// streamed.
 //
 // Name and index selectors (including several in one segment, such as
 // $[0,1], $['b','a'] or $[-1]), wildcards, filters that do not refer to the

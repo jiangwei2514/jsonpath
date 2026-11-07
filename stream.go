@@ -38,6 +38,18 @@ import (
 // elements decoded, since most of them are results, and skips the elements
 // that are not on the step.
 //
+// The results are in RFC 9535 order: the results of a child segment are those
+// of its selectors concatenated in selector order (Section 2.5.1.2), and the
+// results of a segment are concatenated in input nodelist order (Section
+// 2.1.2). Selector order is the order of the children in the document only
+// when the selectors happen to name them in that order, so a child that a
+// later selector matches before an earlier one has to be kept until its turn
+// comes. The children of an object are visited in document order, which is one
+// of the orders that Sections 2.3.2.2 and 2.3.5.2 allow for wildcard and
+// filter selectors, since the order of the members of an object is not
+// stipulated; the children of an array are visited in array order, as those
+// sections require.
+//
 // A value that is kept for its turn in selector order, or selected from a
 // window, is decoded in full, and the segments after it are evaluated on it
 // in memory. It therefore costs its whole size even if the rest of the query
@@ -529,7 +541,8 @@ func (s *streamer) emit(v *Value, loc *location, i int) bool {
 }
 
 // emitPending emits the values kept for segment i whose turn has come in
-// selector order; the ones that a later selector matched stay in memory.
+// selector order (RFC 9535 Section 2.5.1.2); the ones that a later selector
+// matched stay in memory.
 func (s *streamer) emitPending(i int, b *streamBuf) bool {
 	for b.next < len(b.done) && b.done[b.next] {
 		if v := b.pending[b.next]; v != nil {
@@ -618,7 +631,10 @@ func (s *streamer) value(i int, loc *location) bool {
 	return s.skip()
 }
 
-// objectEach applies the wildcard selector of segment i to an object.
+// objectEach applies the wildcard selector of segment i to an object. Members
+// are visited in document order, which is one of the orders RFC 9535 Section
+// 2.3.2.2 allows, since the order of the children of an object is not
+// stipulated.
 func (s *streamer) objectEach(i int, loc *location) bool {
 	if _, err := s.dec.ReadToken(); err != nil {
 		return s.fail(err)
@@ -638,7 +654,8 @@ func (s *streamer) objectEach(i int, loc *location) bool {
 	return true
 }
 
-// arrayEach applies the wildcard selector of segment i to an array.
+// arrayEach applies the wildcard selector of segment i to an array. Elements
+// are visited in array order, as RFC 9535 Section 2.3.2.2 requires.
 func (s *streamer) arrayEach(i int, loc *location) bool {
 	if _, err := s.dec.ReadToken(); err != nil {
 		return s.fail(err)
@@ -654,7 +671,10 @@ func (s *streamer) arrayEach(i int, loc *location) bool {
 	return true
 }
 
-// objectFilter applies the filter selector of segment i to an object.
+// objectFilter applies the filter selector of segment i to an object. Members
+// are visited in document order, which is one of the orders RFC 9535 Section
+// 2.3.5.2 allows, since the order of the children of an object is not
+// stipulated.
 func (s *streamer) objectFilter(i int, p *streamPlan, loc *location) bool {
 	if _, err := s.dec.ReadToken(); err != nil {
 		return s.fail(err)
@@ -679,7 +699,8 @@ func (s *streamer) objectFilter(i int, p *streamPlan, loc *location) bool {
 	return true
 }
 
-// arrayFilter applies the filter selector of segment i to an array.
+// arrayFilter applies the filter selector of segment i to an array. Elements
+// are visited in array order, as RFC 9535 Section 2.3.5.2 requires.
 func (s *streamer) arrayFilter(i int, p *streamPlan, loc *location) bool {
 	if _, err := s.dec.ReadToken(); err != nil {
 		return s.fail(err)
@@ -711,6 +732,11 @@ func (s *streamer) candidate(p *streamPlan) (*Value, error) {
 
 // objectNames applies the name selectors of segment i to an object. The first
 // member with a given name is selected, like Value.Get.
+//
+// The results are those of the selectors in selector order, not in the order
+// the members appear in the object (RFC 9535 Section 2.5.1.2): a member that a
+// later selector matches before an earlier one is kept in b until the
+// selectors before it are resolved, see emitPending.
 func (s *streamer) objectNames(i int, p *streamPlan, loc *location) bool {
 	if len(p.names) == 1 {
 		return s.objectName(i, p.names[0], loc)
@@ -801,7 +827,8 @@ func (s *streamer) objectName(i int, name string, loc *location) bool {
 }
 
 // arrayIndexes applies the index selectors of segment i to an array, in
-// selector order. A negative index needs the length of the array, so the last
+// selector order (RFC 9535 Section 2.5.1.2). A negative index needs the length
+// of the array, so the last
 // elements are kept as raw text in a window until it ends, and only the ones
 // that are selected are decoded.
 func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
