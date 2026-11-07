@@ -78,7 +78,7 @@ func (p *Path) StreamPrefix() (streamed, total int) {
 func (p *Path) Stream(r io.Reader, opts ...jsontext.Options) iter.Seq2[Node, error] {
 	return func(yield func(Node, error) bool) {
 		dec := jsontext.NewDecoder(r, opts...)
-		s := p.newStreamer(dec, yield)
+		s := p.newStreamer(dec, yield, nil)
 		if !s.run() {
 			return
 		}
@@ -87,6 +87,29 @@ func (p *Path) Stream(r io.Reader, opts ...jsontext.Options) iter.Seq2[Node, err
 				err = ErrTrailingData
 			}
 			yield(Node{}, err)
+		}
+	}
+}
+
+// StreamValues is like [Path.Stream] but yields only the values of the nodes,
+// in the same order as [Path.QueryValues]. No location is tracked, so it
+// allocates about half as much as Stream on queries that return many nodes,
+// and it is slightly faster; use it when the Normalized Path or the JSON
+// Pointer of a node is not needed.
+//
+// Apart from whitespace, r must contain nothing but the JSON value.
+func (p *Path) StreamValues(r io.Reader, opts ...jsontext.Options) iter.Seq2[*Value, error] {
+	return func(yield func(*Value, error) bool) {
+		dec := jsontext.NewDecoder(r, opts...)
+		s := p.newStreamer(dec, nil, yield)
+		if !s.run() {
+			return
+		}
+		if _, err := dec.ReadToken(); err != io.EOF {
+			if err == nil {
+				err = ErrTrailingData
+			}
+			yield(nil, err)
 		}
 	}
 }
@@ -105,42 +128,71 @@ func (p *Path) Stream(r io.Reader, opts ...jsontext.Options) iter.Seq2[Node, err
 func (p *Path) StreamDecoder(dec *jsontext.Decoder) iter.Seq2[Node, error] {
 	return func(yield func(Node, error) bool) {
 		depth := dec.StackDepth()
-		s := p.newStreamer(dec, yield)
+		s := p.newStreamer(dec, yield, nil)
 		if s.run() || !s.stopped {
 			return
 		}
-		for dec.StackDepth() > depth {
-			var err error
-			switch dec.PeekKind() {
-			case jsontext.KindEndObject, jsontext.KindEndArray:
-				_, err = dec.ReadToken()
-			default:
-				err = dec.SkipValue()
-			}
-			if err != nil {
-				return
-			}
+		skipToDepth(dec, depth)
+	}
+}
+
+// StreamDecoderValues is like [Path.StreamDecoder] but yields only the values
+// of the nodes; see [Path.StreamValues]. The value may be a top-level value or
+// a value nested inside a document the caller is navigating with dec.
+func (p *Path) StreamDecoderValues(dec *jsontext.Decoder) iter.Seq2[*Value, error] {
+	return func(yield func(*Value, error) bool) {
+		depth := dec.StackDepth()
+		s := p.newStreamer(dec, nil, yield)
+		if s.run() || !s.stopped {
+			return
+		}
+		skipToDepth(dec, depth)
+	}
+}
+
+// skipToDepth consumes the rest of the current value, after the consumer
+// stopped the iteration early, so that dec is positioned after it.
+func skipToDepth(dec *jsontext.Decoder, depth int) {
+	for dec.StackDepth() > depth {
+		var err error
+		switch dec.PeekKind() {
+		case jsontext.KindEndObject, jsontext.KindEndArray:
+			_, err = dec.ReadToken()
+		default:
+			err = dec.SkipValue()
+		}
+		if err != nil {
+			return
 		}
 	}
 }
 
 type streamer struct {
-	dec     *jsontext.Decoder
-	vd      valueDecoder // reused for every value materialized from dec
-	segs    []*segment
-	prefix  int
-	rest    walker // evaluates the segments after the prefix in memory
-	yield   func(Node, error) bool
-	stopped bool // the consumer stopped the iteration
-	err     error
+	dec    *jsontext.Decoder
+	vd     valueDecoder // reused for every value materialized from dec
+	segs   []*segment
+	prefix int
+	rest   walker // evaluates the segments after the prefix in memory
+	yield  func(Node, error) bool
+	// yieldValue is set instead of yield by the values-only entry points. It
+	// also disables location tracking: with a nil root, child and elem return
+	// nil, so no location is ever allocated.
+	yieldValue func(*Value, error) bool
+	start      *location // rootLocation, or nil when paths are not tracked
+	stopped    bool      // the consumer stopped the iteration
+	err        error
 	// proj maps a segment index to the members a filter candidate must keep,
 	// or nil when the candidate has to be decoded in full. See projectableNames.
 	proj []map[string]struct{}
 }
 
-func (p *Path) newStreamer(dec *jsontext.Decoder, yield func(Node, error) bool) *streamer {
-	s := &streamer{dec: dec, segs: p.q.segments, prefix: p.streamPrefix, yield: yield}
+func (p *Path) newStreamer(dec *jsontext.Decoder, yield func(Node, error) bool, yieldValue func(*Value, error) bool) *streamer {
+	s := &streamer{dec: dec, segs: p.q.segments, prefix: p.streamPrefix, yield: yield, yieldValue: yieldValue}
 	s.rest = walker{segs: s.segs, yield: s.yieldNode}
+	s.start = rootLocation
+	if yieldValue != nil {
+		s.start = nil
+	}
 	s.proj = make([]map[string]struct{}, s.prefix)
 	for i, seg := range s.segs[:s.prefix] {
 		if len(seg.selectors) == 1 {
@@ -154,11 +206,26 @@ func (p *Path) newStreamer(dec *jsontext.Decoder, yield func(Node, error) bool) 
 
 // yieldNode passes a result node to the consumer.
 func (s *streamer) yieldNode(n Node) bool {
-	if !s.yield(n, nil) {
+	var ok bool
+	if s.yieldValue != nil {
+		ok = s.yieldValue(n.Value, nil)
+	} else {
+		ok = s.yield(n, nil)
+	}
+	if !ok {
 		s.stopped = true
 		return false
 	}
 	return true
+}
+
+// yieldErr passes an error to the consumer. Every error is yielded last.
+func (s *streamer) yieldErr(err error) {
+	if s.yieldValue != nil {
+		s.yieldValue(nil, err)
+	} else {
+		s.yield(Node{}, err)
+	}
 }
 
 // run evaluates the query on the next value of the decoder. It reports
@@ -172,10 +239,10 @@ func (s *streamer) run() bool {
 			s.err = err
 		}
 	} else {
-		s.value(0, rootLocation)
+		s.value(0, s.start)
 	}
 	if s.err != nil {
-		s.yield(Node{}, s.err)
+		s.yieldErr(s.err)
 		return false
 	}
 	return !s.stopped

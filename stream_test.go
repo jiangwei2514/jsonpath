@@ -279,6 +279,93 @@ func TestStreamFilterProjection(t *testing.T) {
 	}
 }
 
+// TestStreamValues checks that the values-only entry points yield the same
+// values as the node-based ones, and that errors are still reported last.
+func TestStreamValues(t *testing.T) {
+	doc := `{"store":{"book":[{"author":"a","price":1},{"author":"b","price":9},{"author":"c","price":20}]}}`
+	for _, selector := range []string{
+		`$.store.book[*].author`,
+		`$.store.book[?@.price < 10].author`,
+		`$.store.book[?@.price < 10]`,
+		`$..author`,
+		`$.store.book[0].author`,
+		`$.nope`,
+	} {
+		p := MustParse(selector)
+		want := p.QueryValues(mustParseJSON(t, []byte(doc)))
+		var got []*Value
+		for v, err := range p.StreamValues(strings.NewReader(doc)) {
+			if err != nil {
+				t.Fatalf("StreamValues(%q): %v", selector, err)
+			}
+			got = append(got, v)
+		}
+		if !Array(got...).Equal(Array(want...)) {
+			t.Errorf("StreamValues(%q)\n got: %v\nwant: %v", selector, Array(got...), Array(want...))
+		}
+	}
+
+	for _, doc := range []string{`{"a":}`, `{"a":1} {}`, ``} {
+		p := MustParse(`$.a`)
+		var last error
+		for _, err := range p.StreamValues(strings.NewReader(doc)) {
+			last = err
+		}
+		if last == nil {
+			t.Errorf("StreamValues(%q): no error", doc)
+		}
+	}
+}
+
+// TestStreamDecoderValues checks the decoder-based values-only entry point,
+// including that stopping early leaves dec positioned after the value.
+func TestStreamDecoderValues(t *testing.T) {
+	p := MustParse(`$.user.name`)
+	in := "{\"user\":{\"name\":\"alice\"}}\n{\"user\":{\"name\":\"bob\"}}\n{\"other\":1}\n"
+	dec := jsontext.NewDecoder(strings.NewReader(in))
+	var names []string
+	for dec.PeekKind() != jsontext.KindInvalid {
+		for v, err := range p.StreamDecoderValues(dec) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			names = append(names, v.Text())
+		}
+	}
+	if !slices.Equal(names, []string{"alice", "bob"}) {
+		t.Errorf("names = %v, want [alice bob]", names)
+	}
+
+	dec = jsontext.NewDecoder(strings.NewReader(`{"a":1,"b":2} {"c":3}`))
+	for range p.StreamDecoderValues(dec) {
+		break
+	}
+	if kind := dec.PeekKind(); kind != jsontext.KindBeginObject {
+		t.Fatalf("after early stop: next kind = %v, want %v", kind, jsontext.KindBeginObject)
+	}
+	if _, err := dec.ReadValue(); err != nil {
+		t.Fatalf("second value: %v", err)
+	}
+}
+
+// TestStreamValuesAllocs checks that not tracking locations halves the
+// allocations of a query with many results.
+func TestStreamValuesAllocs(t *testing.T) {
+	data := largeDocument(2000)
+	p := MustParse(`$.items[*].price`)
+	nodeAllocs := testing.AllocsPerRun(5, func() {
+		for range p.Stream(bytes.NewReader(data)) {
+		}
+	})
+	valueAllocs := testing.AllocsPerRun(5, func() {
+		for range p.StreamValues(bytes.NewReader(data)) {
+		}
+	})
+	if valueAllocs*2 > nodeAllocs {
+		t.Errorf("StreamValues allocs = %v, Stream allocs = %v", valueAllocs, nodeAllocs)
+	}
+}
+
 func BenchmarkParseJSON(b *testing.B) {
 	data := largeDocument(20000)
 	b.SetBytes(int64(len(data)))

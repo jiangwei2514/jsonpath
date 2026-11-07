@@ -80,6 +80,7 @@ $[1] {"name":"bob"}
 | 只需要一个结果 | `p.QueryOne(v)` / `p.QueryFirst(v)` | 找到就停，不会遍历整个文档 |
 | 需要 NormalizedPath / JSON Pointer | `p.Query(v)` | 每个结果多一次 `location` 分配，这是路径的代价 |
 | 大文档，只关心其中少量字段 | `p.Stream(r)` | 不构建整棵 `Value` 树，内存与文档大小无关；其他实现都做不到 |
+| 大文档，且不需要路径 | `p.StreamValues(r)` | 不追踪 location，分配再少一半（见「流式查询」） |
 | 同一文档想查询多次 | 先 `ParseJSON`，再反复 `QueryValues` | 解码只做一次；此时 `Stream` 反而更慢 |
 
 实测（2.25 MiB、20000 个对象；只算查询，文档已解析；`go test -bench`，见 `bench_test.go`）：
@@ -92,7 +93,7 @@ $.items[*].id   Query 2.3 ms / 40022 allocs / 3.5 MB  →  QueryValues 0.8 ms / 
 
 ## 流式查询（本库独有）
 
-`Stream` 和 `StreamDecoder` 直接在 `jsontext` 的 token 流上执行查询，边读边输出结果。结果的值、顺序、路径与 `Query` 完全一致。
+`Stream` 和 `StreamDecoder` 直接在 `jsontext` 的 token 流上执行查询，边读边输出结果。结果的值、顺序、路径与 `Query` 完全一致。只要值、不需要路径时用 `StreamValues` / `StreamDecoderValues`：它们不追踪 location，分配少一半、快 4~20%（`$..a` 这类结果多且路径深的查询收益最大）。
 
 这不是「先把文档读进来，再惰性取值」，而是「读到哪、查到哪」：不需要语法树，也不需要整份文档。`*os.File`、`http.Response.Body`、`io.Pipe` 都能直接用，比内存还大的文档同样能查：
 
@@ -102,7 +103,7 @@ $.items[*].id   Query 2.3 ms / 40022 allocs / 3.5 MB  →  QueryValues 0.8 ms / 
 | 额外内存 | O(命中的结果) | O(1)（结果别名原 buffer） | O(整份文档) |
 | 能处理超过内存的文档 | 能 | 不能 | 不能 |
 | 完整 RFC 9535 语法 | 是 | 否（自有语法，没有 `$..`） | 是 |
-| 每条结果带 NormalizedPath / Pointer | 是 | 否（只有字节偏移 `Index`） | 不全是 |
+| 每条结果带 NormalizedPath / Pointer | 是（`StreamValues` 可关掉，省一半分配） | 否（只有字节偏移 `Index`） | 不全是 |
 | 提前结束并停止读取 | 是 | 是（但文档已在内存） | 否（文档已读完） |
 
 **实测收益**（`BenchmarkFilter`，2.25 MiB、20000 个对象，取 `$.items[?@.price == 99].id`）：`QueryJSON` 需要 22 ms / 10.9 MB，`Stream` 只要 14 ms / 4.3 MB，而且差距随文档变大继续拉大。如果同一个文档还要查询多次，则应该先 `ParseJSON` 再反复查询，`Stream` 会重新读一遍。
@@ -122,6 +123,15 @@ fmt.Println(p.StreamPrefix())
 ```text
 $['store']['book'][0]['title'] "Sayings of the Century"
 4 4
+```
+
+只要值、不需要路径时换成 `StreamValues`，其余完全一致，只是不再为每条结果建 `location`：
+
+```go
+for v, err := range p.StreamValues(f) {
+    if err != nil { return err }
+    fmt.Println(v) // v 是 *jsonpath.Value
+}
 ```
 
 多个连续文档（NDJSON），或用 Decoder 定位到的某个子值：
