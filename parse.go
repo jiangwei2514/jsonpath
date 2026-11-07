@@ -701,12 +701,22 @@ func (p *parser) parseFunction(name string, start int) (expr, error) {
 		}
 		call.args[i] = fa
 	}
-	if call.kind == builtinMatch || call.kind == builtinSearch {
+	switch call.kind {
+	case builtinMatch, builtinSearch:
 		// The pattern is nearly always a string literal; compile it once here
 		// instead of on every call in the filter.
 		if pat := args[1]; pat.kind == exprLiteral && pat.lit.Kind() == jsontext.KindString {
 			call.reLiteral = true
 			call.re, _ = compileIRegexp(pat.lit.str(), call.kind == builtinMatch)
+		}
+	case builtinValue:
+		// The argument is nearly always a query; resolve it once here so
+		// invoke() never has to build a nodelist for it. isSingular is cheap
+		// but the query structure never changes, so there is no reason to
+		// recompute it on every call in the filter either.
+		if a := args[0]; a.kind == exprQuery {
+			call.valueQuery = a.query
+			call.valueQuerySingular = a.query.isSingular()
 		}
 	}
 	return expr{kind: exprFunc, call: call}, nil

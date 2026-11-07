@@ -532,6 +532,14 @@ type funcCall struct {
 	// is not a valid I-Regexp (in which case the call never matches).
 	re        *regexp.Regexp
 	reLiteral bool
+	// valueQuery is the argument of a value() call whose argument is a
+	// query, resolved once by the parser so invoke can evaluate it directly
+	// instead of through the NodesType argument machinery. It is nil if the
+	// argument is not a query (e.g. a nested function call).
+	valueQuery *query
+	// valueQuerySingular reports whether valueQuery is a singular query,
+	// letting invoke use evalSingular, which never builds a nodelist.
+	valueQuerySingular bool
 }
 
 func (c *funcCall) invoke(root, cur *Value) any {
@@ -549,6 +557,21 @@ func (c *funcCall) invoke(root, cur *Value) any {
 	case builtinMatch, builtinSearch:
 		return c.match(root, cur)
 	case builtinValue:
+		if q := c.valueQuery; q != nil {
+			// A singular query selects at most one node by construction, so
+			// its value (or Nothing) can be read directly, with no nodelist
+			// and no allocation at all.
+			if c.valueQuerySingular {
+				return q.evalSingular(root, cur)
+			}
+			// Otherwise value() only cares whether there is a second node,
+			// so evaluation can stop as soon as one is found, without ever
+			// building a full nodelist.
+			if vals := q.collectValues(root, cur, 2); len(vals) == 1 {
+				return vals[0]
+			}
+			return (*Value)(nil)
+		}
 		return soleValue(c.args[0].nodes.nodes(root, cur))
 	}
 	args := make([]any, len(c.args))
