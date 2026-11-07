@@ -14,57 +14,159 @@ import (
 // has been consumed, the selected value is decoded into a *Value and the
 // remainder is evaluated in memory.
 //
-// A segment is streamable if it is a child segment with exactly one selector
-// whose results are in document order and do not depend on the size of the
-// input:
+// A child segment is streamable if all of its selectors are
 //
-//   - name selectors ($.a, $['a'])
-//   - wildcard selectors ($.*, $[*])
-//   - non-negative index selectors ($[3])
-//   - slice selectors with a positive step and non-negative bounds ($[1:10:2])
-//   - filter selectors ($[?@.price < 10]); each candidate child is
-//     materialized on its own to evaluate the filter, keeping only the
-//     members that the filter and the following segment can observe (see
-//     projectableNames)
+//   - name selectors ($.a, $['a']) or index selectors ($[3], $[0,1], $[-1]);
+//     they are evaluated in selector order, so a value that a later selector
+//     matches before an earlier one is kept until its turn comes
+//   - a wildcard selector ($.*, $[*]), or a filter selector
+//     ($[?@.price < 10]) that does not refer to the root; each filter candidate
+//     is materialized on its own, keeping only the members that the filter and
+//     the following segment can observe (see projectableNames)
+//   - a slice selector with a positive step ($[1:10:2], $[-3:], $[:-1]);
+//     negative bounds are resolved against the length of the array, so each
+//     element is either emitted as soon as it is known to be selected, or
+//     kept in a window of the size the bound needs
 //
-// Descendant segments, negative indexes, negative-step or negative-bound
-// slices and segments with several selectors are evaluated in memory on the
-// subtree they apply to. If a filter refers to the root ($), the whole
-// document is materialized.
+// Negative indexes work the same way: only the last elements of the array,
+// the ones a negative index can reach, are kept while it is read.
+//
+// A value that is kept, whether for its turn in selector order or in a
+// window, is decoded in full, and the segments after it are evaluated on it in
+// memory. It therefore costs its whole size even if the rest of the query
+// selects only a small part of it.
+//
+// Descendant segments, negative-step slices and segments that mix a wildcard,
+// slice or filter with other selectors are evaluated in memory on the subtree
+// they apply to. If a filter refers to the root ($), the whole document is
+// materialized.
 
-// streamPrefix returns the number of leading segments of q that can be
-// evaluated on a token stream.
-func streamPrefix(q *query, absRef bool) int {
-	if absRef {
-		return 0
-	}
-	for i, s := range q.segments {
-		if !streamableSegment(s) {
-			return i
-		}
-	}
-	return len(q.segments)
+// streamMode is how a streamed segment selects children from the token stream.
+type streamMode uint8
+
+const (
+	// streamNames selects object members by name and array elements by index.
+	streamNames streamMode = iota
+	// streamWildcard selects every child.
+	streamWildcard
+	// streamFilter selects the children that satisfy a filter expression.
+	streamFilter
+	// streamSlice selects array elements by a slice with a positive step.
+	streamSlice
+)
+
+// streamPlan is the compiled form of a segment that [Path.Stream] evaluates
+// directly on the token stream.
+type streamPlan struct {
+	mode    streamMode
+	names   []string // streamNames: the name selectors, in selector order
+	indexes []int64  // streamNames: the index selectors, in selector order
+	// hold is the number of trailing array elements that must be kept before
+	// the length of the array is known: the largest -index over the index
+	// selectors, or the window a negative slice bound needs.
+	hold int64
+	// resolveAtEnd is set for a slice whose start is negative: its first
+	// selected index depends on the length of the array, so the window is
+	// resolved when the array ends.
+	resolveAtEnd bool
+	slice        *sliceSelector
+	filter       *filterSelector
+	proj         map[string]struct{} // streamFilter: see projectableNames
 }
 
-func streamableSegment(s *segment) bool {
-	if s.descendant || len(s.selectors) != 1 {
-		return false
+// planFor returns the plan that evaluates s on the token stream, and reports
+// whether s can be streamed at all.
+func planFor(s *segment, segs []*segment, i int) (streamPlan, bool) {
+	if s.descendant {
+		return streamPlan{}, false
+	}
+	if len(s.selectors) > 1 {
+		// A wildcard, slice or filter would be able to select a child that
+		// another selector selects too, and the copy would have to be kept to
+		// be emitted again in selector order.
+		p := streamPlan{mode: streamNames}
+		for _, sel := range s.selectors {
+			switch sel := sel.(type) {
+			case *nameSelector:
+				p.names = append(p.names, sel.name)
+			case *indexSelector:
+				p.indexes = append(p.indexes, sel.index)
+				if sel.index < 0 && -sel.index > p.hold {
+					p.hold = -sel.index
+				}
+			default:
+				return streamPlan{}, false
+			}
+		}
+		return p, true
 	}
 	switch sel := s.selectors[0].(type) {
-	case *nameSelector, wildcardSelector, *filterSelector:
-		return true
+	case *nameSelector:
+		return streamPlan{mode: streamNames, names: []string{sel.name}}, true
 	case *indexSelector:
-		return sel.index >= 0
+		p := streamPlan{mode: streamNames, indexes: []int64{sel.index}}
+		if sel.index < 0 {
+			p.hold = -sel.index
+		}
+		return p, true
+	case wildcardSelector:
+		return streamPlan{mode: streamWildcard}, true
+	case *filterSelector:
+		return streamPlan{mode: streamFilter, filter: sel, proj: projectableNames(sel, segs, i)}, true
 	case *sliceSelector:
-		return sel.step > 0 && (!sel.hasStart || sel.start >= 0) && (!sel.hasEnd || sel.end >= 0)
+		if sel.step <= 0 {
+			return streamPlan{}, false
+		}
+		p := streamPlan{mode: streamSlice, slice: sel}
+		switch {
+		case sel.hasStart && sel.start < 0:
+			// The first selected index depends on the array length.
+			p.hold = -sel.start
+			p.resolveAtEnd = true
+		case sel.hasEnd && sel.end < 0:
+			// The last selected index depends on the array length: an
+			// element can be emitted once enough elements follow it.
+			p.hold = -sel.end
+		}
+		return p, true
 	}
-	return false
+	return streamPlan{}, false
+}
+
+// streamPrefix returns the number of leading segments of q that can be
+// evaluated on a token stream, together with their plans.
+func streamPrefix(q *query, absRef bool) (int, []streamPlan) {
+	if absRef {
+		return 0, nil
+	}
+	var plans []streamPlan
+	for i, s := range q.segments {
+		p, ok := planFor(s, q.segments, i)
+		if !ok {
+			return i, plans
+		}
+		plans = append(plans, p)
+	}
+	return len(q.segments), plans
 }
 
 // StreamPrefix reports how many leading segments of the query are evaluated
 // directly on the token stream by [Path.Stream] and [Path.StreamDecoder].
-// If it equals the number of segments, only the selected values (or, for
-// filters, the individual candidates) are ever held in memory.
+// The segments after them are evaluated in memory on each value the prefix
+// selects.
+//
+// If streamed equals total, the document is never materialized as a whole,
+// but memory is not bounded by the results alone. A streamed segment also
+// decodes and keeps, until it can emit them:
+//
+//   - the value of a selector that matches before an earlier selector of the
+//     same segment, such as the member "big" of $['z','big'] when it comes
+//     before "z" in the document; the whole value is kept, however little of
+//     it the following segments select
+//   - the trailing array elements that a negative index or slice bound can
+//     reach, such as the last element for $[-1]
+//
+// The segments after such a value are evaluated on it in memory.
 func (p *Path) StreamPrefix() (streamed, total int) {
 	return p.streamPrefix, len(p.q.segments)
 }
@@ -171,6 +273,7 @@ type streamer struct {
 	dec    *jsontext.Decoder
 	vd     valueDecoder // reused for every value materialized from dec
 	segs   []*segment
+	plans  []streamPlan
 	prefix int
 	rest   walker // evaluates the segments after the prefix in memory
 	yield  func(Node, error) bool
@@ -181,27 +284,83 @@ type streamer struct {
 	start      *location // rootLocation, or nil when paths are not tracked
 	stopped    bool      // the consumer stopped the iteration
 	err        error
-	// proj maps a segment index to the members a filter candidate must keep,
-	// or nil when the candidate has to be decoded in full. See projectableNames.
-	proj []map[string]struct{}
+	bufs       []streamBuf // per streamed segment, allocated on demand
+}
+
+// streamBuf holds what a streamed segment must keep while it cannot emit it
+// yet: the values of selectors whose turn has not come in selector order, and
+// the trailing elements of an array that a negative index or bound reaches.
+type streamBuf struct {
+	pending []*Value    // per selector: its value, once matched
+	locs    []*location // per selector: the location of the value
+	done    []bool      // per selector: matched, or known to select nothing
+	next    int         // first selector whose turn has not come
+	ring    []*Value    // trailing array elements, see ringPush
+	maxRing int64
+}
+
+// reset prepares b for a new container with n selectors.
+func (b *streamBuf) reset(n int) {
+	if cap(b.pending) < n {
+		b.pending = make([]*Value, n)
+		b.locs = make([]*location, n)
+		b.done = make([]bool, n)
+	} else {
+		b.pending, b.locs, b.done = b.pending[:n], b.locs[:n], b.done[:n]
+		clear(b.pending)
+		clear(b.locs)
+		clear(b.done)
+	}
+	b.next = 0
+	clear(b.ring)
+	b.ring = b.ring[:0]
+}
+
+// ringPush stores v, the array element at index j, in the trailing window and
+// returns the element that leaves the window, together with its index.
+//
+// Elements are appended until the window holds maxRing of them and are then
+// overwritten in place, so the window always holds the last min(j+1, maxRing)
+// elements and an index that is still in it can be read with ringAt.
+func (b *streamBuf) ringPush(j int64, v *Value) (*Value, int64) {
+	if int64(len(b.ring)) < b.maxRing {
+		b.ring = append(b.ring, v)
+		return nil, 0
+	}
+	slot := j % b.maxRing
+	old := b.ring[slot]
+	b.ring[slot] = v
+	return old, j - b.maxRing
+}
+
+// ringAt returns the element at index j, which must still be in the window.
+func (b *streamBuf) ringAt(j int64) *Value {
+	return b.ring[j%int64(len(b.ring))]
 }
 
 func (p *Path) newStreamer(dec *jsontext.Decoder, yield func(Node, error) bool, yieldValue func(*Value, error) bool) *streamer {
-	s := &streamer{dec: dec, segs: p.q.segments, prefix: p.streamPrefix, yield: yield, yieldValue: yieldValue}
+	s := &streamer{
+		dec:        dec,
+		segs:       p.q.segments,
+		plans:      p.streamPlans,
+		prefix:     p.streamPrefix,
+		yield:      yield,
+		yieldValue: yieldValue,
+	}
 	s.rest = walker{segs: s.segs, yield: s.yieldNode}
 	s.start = rootLocation
 	if yieldValue != nil {
 		s.start = nil
 	}
-	s.proj = make([]map[string]struct{}, s.prefix)
-	for i, seg := range s.segs[:s.prefix] {
-		if len(seg.selectors) == 1 {
-			if f, ok := seg.selectors[0].(*filterSelector); ok {
-				s.proj[i] = projectableNames(f, s.segs, i)
-			}
-		}
-	}
 	return s
+}
+
+// buf returns the scratch buffers of segment i, allocating them on first use.
+func (s *streamer) buf(i int) *streamBuf {
+	if s.bufs == nil {
+		s.bufs = make([]streamBuf, len(s.plans))
+	}
+	return &s.bufs[i]
 }
 
 // yieldNode passes a result node to the consumer.
@@ -266,6 +425,21 @@ func (s *streamer) emit(v *Value, loc *location, i int) bool {
 	return s.rest.walk(i, Node{Value: v, loc: loc})
 }
 
+// emitPending emits the values kept for segment i whose turn has come in
+// selector order; the ones that a later selector matched stay in memory.
+func (s *streamer) emitPending(i int, b *streamBuf) bool {
+	for b.next < len(b.done) && b.done[b.next] {
+		if v := b.pending[b.next]; v != nil {
+			b.pending[b.next] = nil
+			if !s.emit(v, b.locs[b.next], i+1) {
+				return false
+			}
+		}
+		b.next++
+	}
+	return true
+}
+
 // value processes the next value of the decoder, located at loc, as input
 // of segment i. It returns false if processing must stop.
 func (s *streamer) value(i int, loc *location) bool {
@@ -279,52 +453,208 @@ func (s *streamer) value(i int, loc *location) bool {
 		}
 		return s.emit(v, loc, i)
 	}
-	sel := s.segs[i].selectors[0]
+	p := &s.plans[i]
 	switch s.dec.PeekKind() {
 	case jsontext.KindBeginObject:
-		switch sel.(type) {
-		case *nameSelector, wildcardSelector, *filterSelector:
-			return s.object(i, sel, loc)
+		switch p.mode {
+		case streamNames:
+			if len(p.names) > 0 {
+				return s.objectNames(i, p, loc)
+			}
+		case streamWildcard:
+			return s.objectEach(i, loc)
+		case streamFilter:
+			return s.objectFilter(i, p, loc)
 		}
 	case jsontext.KindBeginArray:
-		switch sel.(type) {
-		case *indexSelector, *sliceSelector, wildcardSelector, *filterSelector:
-			return s.array(i, sel, loc)
+		switch p.mode {
+		case streamNames:
+			if len(p.indexes) > 0 {
+				return s.arrayIndexes(i, p, loc)
+			}
+		case streamWildcard:
+			return s.arrayEach(i, loc)
+		case streamFilter:
+			return s.arrayFilter(i, p, loc)
+		case streamSlice:
+			return s.arraySlice(i, p, loc)
 		}
 	}
 	return s.skip()
 }
 
-// child processes a selected child value, located at loc, of the current
-// node for selector sel of segment i. Filter candidates are materialized and
-// tested; the remaining segments are then evaluated in memory.
-func (s *streamer) child(i int, sel selector, loc *location) bool {
-	if f, ok := sel.(*filterSelector); ok {
-		var v *Value
-		var err error
-		// Candidates are object members in practice, and only the members the
-		// query can still observe need to be decoded; see projectableNames.
-		if names := s.proj[i]; names != nil && s.dec.PeekKind() == jsontext.KindBeginObject {
-			v, err = s.vd.decodeObject(s.dec, names)
-		} else {
-			v, err = s.vd.decode(s.dec)
-		}
-		if err != nil {
-			return s.fail(err)
-		}
-		if !f.expr.test(s.rest.root, v) {
-			return true
-		}
-		return s.emit(v, loc, i+1)
-	}
-	return s.value(i+1, loc)
-}
-
-func (s *streamer) object(i int, sel selector, loc *location) bool {
+// objectEach applies the wildcard selector of segment i to an object.
+func (s *streamer) objectEach(i int, loc *location) bool {
 	if _, err := s.dec.ReadToken(); err != nil {
 		return s.fail(err)
 	}
-	ns, isName := sel.(*nameSelector)
+	for s.dec.PeekKind() != jsontext.KindEndObject {
+		tok, err := s.dec.ReadToken()
+		if err != nil {
+			return s.fail(err)
+		}
+		if !s.value(i+1, loc.child(tok.String())) {
+			return false
+		}
+	}
+	if _, err := s.dec.ReadToken(); err != nil {
+		return s.fail(err)
+	}
+	return true
+}
+
+// arrayEach applies the wildcard selector of segment i to an array.
+func (s *streamer) arrayEach(i int, loc *location) bool {
+	if _, err := s.dec.ReadToken(); err != nil {
+		return s.fail(err)
+	}
+	for j := 0; s.dec.PeekKind() != jsontext.KindEndArray; j++ {
+		if !s.value(i+1, loc.elem(j)) {
+			return false
+		}
+	}
+	if _, err := s.dec.ReadToken(); err != nil {
+		return s.fail(err)
+	}
+	return true
+}
+
+// objectFilter applies the filter selector of segment i to an object.
+func (s *streamer) objectFilter(i int, p *streamPlan, loc *location) bool {
+	if _, err := s.dec.ReadToken(); err != nil {
+		return s.fail(err)
+	}
+	for s.dec.PeekKind() != jsontext.KindEndObject {
+		tok, err := s.dec.ReadToken()
+		if err != nil {
+			return s.fail(err)
+		}
+		name := tok.String()
+		v, err := s.candidate(p)
+		if err != nil {
+			return s.fail(err)
+		}
+		if p.filter.expr.test(s.rest.root, v) && !s.emit(v, loc.child(name), i+1) {
+			return false
+		}
+	}
+	if _, err := s.dec.ReadToken(); err != nil {
+		return s.fail(err)
+	}
+	return true
+}
+
+// arrayFilter applies the filter selector of segment i to an array.
+func (s *streamer) arrayFilter(i int, p *streamPlan, loc *location) bool {
+	if _, err := s.dec.ReadToken(); err != nil {
+		return s.fail(err)
+	}
+	for j := 0; s.dec.PeekKind() != jsontext.KindEndArray; j++ {
+		v, err := s.candidate(p)
+		if err != nil {
+			return s.fail(err)
+		}
+		if p.filter.expr.test(s.rest.root, v) && !s.emit(v, loc.elem(j), i+1) {
+			return false
+		}
+	}
+	if _, err := s.dec.ReadToken(); err != nil {
+		return s.fail(err)
+	}
+	return true
+}
+
+// candidate reads the next filter candidate. Candidates are objects in
+// practice, and only the members the query can still observe need to be
+// decoded; see projectableNames.
+func (s *streamer) candidate(p *streamPlan) (*Value, error) {
+	if p.proj != nil && s.dec.PeekKind() == jsontext.KindBeginObject {
+		return s.vd.decodeObject(s.dec, p.proj)
+	}
+	return s.vd.decode(s.dec)
+}
+
+// objectNames applies the name selectors of segment i to an object. The first
+// member with a given name is selected, like Value.Get.
+func (s *streamer) objectNames(i int, p *streamPlan, loc *location) bool {
+	if len(p.names) == 1 {
+		return s.objectName(i, p.names[0], loc)
+	}
+	b := s.buf(i)
+	b.reset(len(p.names))
+	if _, err := s.dec.ReadToken(); err != nil {
+		return s.fail(err)
+	}
+	for s.dec.PeekKind() != jsontext.KindEndObject {
+		tok, err := s.dec.ReadToken()
+		if err != nil {
+			return s.fail(err)
+		}
+		if b.next == len(p.names) {
+			// Every selector is resolved: nothing left in the object can be
+			// observed.
+			if !s.skip() {
+				return false
+			}
+			continue
+		}
+		name := tok.String()
+		first, n := -1, 0
+		for k := b.next; k < len(p.names); k++ {
+			if !b.done[k] && p.names[k] == name {
+				if first < 0 {
+					first = k
+				}
+				n++
+			}
+		}
+		switch {
+		case n == 0:
+			if !s.skip() {
+				return false
+			}
+		case n == 1 && first == b.next:
+			// This member is the next result in selector order, so it goes
+			// through the rest of the query straight from the token stream.
+			if !s.value(i+1, loc.child(name)) {
+				return false
+			}
+			b.done[first] = true
+			b.next++
+		default:
+			// A later selector matched before an earlier one, so the value is
+			// kept until its turn comes. The member is decoded once even when
+			// several selectors name it.
+			v, err := s.vd.decode(s.dec)
+			if err != nil {
+				return s.fail(err)
+			}
+			cl := loc.child(name)
+			for k := first; k < len(p.names); k++ {
+				if !b.done[k] && p.names[k] == name {
+					b.pending[k], b.locs[k], b.done[k] = v, cl, true
+				}
+			}
+		}
+		if !s.emitPending(i, b) {
+			return false
+		}
+	}
+	if _, err := s.dec.ReadToken(); err != nil {
+		return s.fail(err)
+	}
+	// The selectors that have not matched select nothing.
+	for k := b.next; k < len(b.done); k++ {
+		b.done[k] = true
+	}
+	return s.emitPending(i, b)
+}
+
+// objectName applies a single name selector, which is by far the common case.
+func (s *streamer) objectName(i int, name string, loc *location) bool {
+	if _, err := s.dec.ReadToken(); err != nil {
+		return s.fail(err)
+	}
 	matched := false
 	for s.dec.PeekKind() != jsontext.KindEndObject {
 		tok, err := s.dec.ReadToken()
@@ -332,16 +662,11 @@ func (s *streamer) object(i int, sel selector, loc *location) bool {
 			return s.fail(err)
 		}
 		var ok bool
-		if isName {
-			// With duplicate names allowed, select the first member like Value.Get.
-			if !matched && tok.String() == ns.name {
-				matched = true
-				ok = s.value(i+1, loc.child(ns.name))
-			} else {
-				ok = s.skip()
-			}
+		if !matched && tok.String() == name {
+			matched = true
+			ok = s.value(i+1, loc.child(name))
 		} else {
-			ok = s.child(i, sel, loc.child(tok.String()))
+			ok = s.skip()
 		}
 		if !ok {
 			return false
@@ -353,21 +678,93 @@ func (s *streamer) object(i int, sel selector, loc *location) bool {
 	return true
 }
 
-func (s *streamer) array(i int, sel selector, loc *location) bool {
+// arrayIndexes applies the index selectors of segment i to an array, in
+// selector order. A negative index needs the length of the array, so the last
+// elements are kept in a window until it ends.
+func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
+	if len(p.indexes) == 1 && p.hold == 0 {
+		return s.arrayIndex(i, p.indexes[0], loc)
+	}
+	b := s.buf(i)
+	b.reset(len(p.indexes))
+	b.maxRing = p.hold
 	if _, err := s.dec.ReadToken(); err != nil {
 		return s.fail(err)
 	}
-	for j := 0; s.dec.PeekKind() != jsontext.KindEndArray; j++ {
-		selected := true
-		switch sel := sel.(type) {
-		case *indexSelector:
-			selected = int64(j) == sel.index
-		case *sliceSelector:
-			selected = inSlice(sel, int64(j))
+	var j int64
+	for s.dec.PeekKind() != jsontext.KindEndArray {
+		first, n := -1, 0
+		if b.next < len(p.indexes) {
+			for k := b.next; k < len(p.indexes); k++ {
+				if !b.done[k] && p.indexes[k] == j {
+					if first < 0 {
+						first = k
+					}
+					n++
+				}
+			}
 		}
+		switch {
+		case n == 1 && first == b.next && p.hold == 0:
+			if !s.value(i+1, loc.elem(int(j))) {
+				return false
+			}
+			b.done[first] = true
+			b.next++
+		case n > 0 || p.hold > 0:
+			// Either a later selector matched, or the element may be one of
+			// the last ones that a negative index reaches.
+			v, err := s.vd.decodeShared(s.dec)
+			if err != nil {
+				return s.fail(err)
+			}
+			if p.hold > 0 {
+				b.ringPush(j, v)
+			}
+			if n > 0 {
+				cl := loc.elem(int(j))
+				for k := first; k < len(p.indexes); k++ {
+					if !b.done[k] && p.indexes[k] == j {
+						b.pending[k], b.locs[k], b.done[k] = v, cl, true
+					}
+				}
+			}
+		default:
+			if !s.skip() {
+				return false
+			}
+		}
+		j++
+		if !s.emitPending(i, b) {
+			return false
+		}
+	}
+	if _, err := s.dec.ReadToken(); err != nil {
+		return s.fail(err)
+	}
+	// Resolve the negative indexes against the length of the array.
+	for k := b.next; k < len(p.indexes); k++ {
+		if !b.done[k] {
+			if idx := p.indexes[k]; idx < 0 {
+				if at := j + idx; at >= 0 {
+					b.pending[k], b.locs[k] = b.ringAt(at), loc.elem(int(at))
+				}
+			}
+			b.done[k] = true
+		}
+	}
+	return s.emitPending(i, b)
+}
+
+// arrayIndex applies a single non-negative index selector.
+func (s *streamer) arrayIndex(i int, idx int64, loc *location) bool {
+	if _, err := s.dec.ReadToken(); err != nil {
+		return s.fail(err)
+	}
+	for j := int64(0); s.dec.PeekKind() != jsontext.KindEndArray; j++ {
 		var ok bool
-		if selected {
-			ok = s.child(i, sel, loc.elem(j))
+		if j == idx {
+			ok = s.value(i+1, loc.elem(int(j)))
 		} else {
 			ok = s.skip()
 		}
@@ -377,6 +774,66 @@ func (s *streamer) array(i int, sel selector, loc *location) bool {
 	}
 	if _, err := s.dec.ReadToken(); err != nil {
 		return s.fail(err)
+	}
+	return true
+}
+
+// arraySlice applies the slice selector of segment i to an array.
+func (s *streamer) arraySlice(i int, p *streamPlan, loc *location) bool {
+	if p.hold == 0 {
+		if _, err := s.dec.ReadToken(); err != nil {
+			return s.fail(err)
+		}
+		for j := int64(0); s.dec.PeekKind() != jsontext.KindEndArray; j++ {
+			var ok bool
+			if inSlice(p.slice, j) {
+				ok = s.value(i+1, loc.elem(int(j)))
+			} else {
+				ok = s.skip()
+			}
+			if !ok {
+				return false
+			}
+		}
+		if _, err := s.dec.ReadToken(); err != nil {
+			return s.fail(err)
+		}
+		return true
+	}
+	b := s.buf(i)
+	b.reset(0)
+	b.maxRing = p.hold
+	if _, err := s.dec.ReadToken(); err != nil {
+		return s.fail(err)
+	}
+	var j int64
+	for ; s.dec.PeekKind() != jsontext.KindEndArray; j++ {
+		v, err := s.vd.decodeShared(s.dec)
+		if err != nil {
+			return s.fail(err)
+		}
+		if old, ej := b.ringPush(j, v); old != nil && !p.resolveAtEnd && inSliceFrom(p.slice, ej) {
+			// A negative end: enough elements follow this one for it to be
+			// selected whatever the rest of the array holds.
+			if !s.emit(old, loc.elem(int(ej)), i+1) {
+				return false
+			}
+		}
+	}
+	if _, err := s.dec.ReadToken(); err != nil {
+		return s.fail(err)
+	}
+	if !p.resolveAtEnd {
+		// The elements still in the window are the last ones of the array and
+		// are excluded by the negative end.
+		return true
+	}
+	// A negative start: resolve the window against the length of the array.
+	lower, upper := p.slice.bounds(j)
+	for k := lower; k < upper; k += p.slice.step {
+		if !s.emit(b.ringAt(k), loc.elem(int(k)), i+1) {
+			return false
+		}
 	}
 	return true
 }
@@ -392,6 +849,17 @@ func inSlice(s *sliceSelector, j int64) bool {
 		return false
 	}
 	return (j-start)%s.step == 0
+}
+
+// inSliceFrom reports whether index j is selected by a slice with a positive
+// step whose end is negative, i.e. one that selects every j that has enough
+// elements after it.
+func inSliceFrom(s *sliceSelector, j int64) bool {
+	var start int64
+	if s.hasStart {
+		start = s.start
+	}
+	return j >= start && (j-start)%s.step == 0
 }
 
 // projectableNames returns the members of a filter candidate at segment i that

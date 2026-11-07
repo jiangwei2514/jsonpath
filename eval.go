@@ -305,18 +305,22 @@ func (s *sliceSelector) apply(w *walker, i int, n Node) bool {
 	}
 	elems := v.arr()
 	length := int64(len(elems))
+	if s.step > 0 {
+		lower, upper := s.bounds(length)
+		for j := lower; j < upper; j += s.step {
+			if !w.walk(i+1, Node{Value: elems[j], loc: n.loc.elem(int(j))}) {
+				return false
+			}
+		}
+		return true
+	}
 	normalize := func(i int64) int64 {
 		if i >= 0 {
 			return i
 		}
 		return length + i
 	}
-	var start, end int64
-	if s.step > 0 {
-		start, end = 0, length
-	} else {
-		start, end = length-1, -length-1
-	}
+	start, end := length-1, -length-1
 	if s.hasStart {
 		start = s.start
 	}
@@ -324,24 +328,33 @@ func (s *sliceSelector) apply(w *walker, i int, n Node) bool {
 		end = s.end
 	}
 	nStart, nEnd := normalize(start), normalize(end)
-	if s.step > 0 {
-		lower := min(max(nStart, 0), length)
-		upper := min(max(nEnd, 0), length)
-		for j := lower; j < upper; j += s.step {
-			if !w.walk(i+1, Node{Value: elems[j], loc: n.loc.elem(int(j))}) {
-				return false
-			}
-		}
-	} else {
-		upper := min(max(nStart, -1), length-1)
-		lower := min(max(nEnd, -1), length-1)
-		for j := upper; lower < j; j += s.step {
-			if !w.walk(i+1, Node{Value: elems[j], loc: n.loc.elem(int(j))}) {
-				return false
-			}
+	upper := min(max(nStart, -1), length-1)
+	lower := min(max(nEnd, -1), length-1)
+	for j := upper; lower < j; j += s.step {
+		if !w.walk(i+1, Node{Value: elems[j], loc: n.loc.elem(int(j))}) {
+			return false
 		}
 	}
 	return true
+}
+
+// bounds returns the first index a slice with a positive step selects from an
+// array of the given length, and one past the last one.
+func (s *sliceSelector) bounds(length int64) (lower, upper int64) {
+	start, end := int64(0), length
+	if s.hasStart {
+		start = s.start
+	}
+	if s.hasEnd {
+		end = s.end
+	}
+	if start < 0 {
+		start += length
+	}
+	if end < 0 {
+		end += length
+	}
+	return min(max(start, 0), length), min(max(end, 0), length)
 }
 
 type filterSelector struct{ expr logicalExpr }

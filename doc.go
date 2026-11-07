@@ -38,4 +38,13 @@
 // order as [Path.Query]. Parts of the input that cannot match are skipped
 // without being materialized; see [Path.StreamPrefix] for which parts of a
 // query are streamed.
+//
+// Name and index selectors (including several in one segment, such as
+// $[0,1], $['b','a'] or $[-1]), wildcards, filters that do not refer to the
+// root, and slices with a positive step are all streamed. Negative indexes and
+// negative slice bounds need the length of the array, so only a window of its
+// last elements is kept instead of the whole array. When a selector matches
+// before an earlier selector of the same segment, as in $['b','a'] on a
+// document where "a" comes first, its value is kept until its turn comes.
+// Kept values are decoded in full, so they cost their whole size.
 package jsonpath

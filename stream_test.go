@@ -66,11 +66,27 @@ func TestStreamPrefix(t *testing.T) {
 		{`$`, 0, 0},
 		{`$.a.b[0][1:5:2].*`, 5, 5},
 		{`$.items[?@.price > 10].name`, 3, 3},
-		{`$.a[-1].b`, 1, 3},
+		// Negative indexes and bounds are resolved against the array length
+		// with a window, so the segment is still streamed.
+		{`$.a[-1].b`, 3, 3},
+		{`$.a[-3:-1]`, 2, 2},
+		{`$.a[:-1]`, 2, 2},
 		{`$.a[::-1]`, 1, 2},
-		{`$.a[0,1]`, 1, 2},
+		// Segments with several selectors are streamed when all of them are
+		// names or indexes.
+		{`$.a[0,1]`, 2, 2},
+		{`$['b','a'].c`, 2, 2},
+		{`$[0,'a',-1]`, 1, 1},
+		{`$.a[0,1:2]`, 1, 2},
+		{`$.a[0,'x'][0]`, 3, 3},
+		{`$.a[*,'x']`, 1, 2},
+		{`$.a[?@.b,0]`, 1, 2},
+		// Descendant segments, negative steps and filters on the root are
+		// evaluated in memory.
 		{`$.a..b`, 1, 2},
 		{`$.a[?@.x == $.y]`, 0, 2},
+		{`$.a.b[?@.x == $.y]`, 0, 3},
+		{`$..a[?@.x == $.y]`, 0, 2},
 	}
 	for _, tt := range tests {
 		s, n := MustParse(tt.query).StreamPrefix()
@@ -363,6 +379,114 @@ func TestStreamValuesAllocs(t *testing.T) {
 	})
 	if valueAllocs*2 > nodeAllocs {
 		t.Errorf("StreamValues allocs = %v, Stream allocs = %v", valueAllocs, nodeAllocs)
+	}
+}
+
+// TestStreamSelectors checks the segments that select children by several
+// names or indexes, or by a negative index or bound, against in-memory
+// evaluation. All of these segments are streamed, so StreamPrefix covers the
+// whole query, but the segments after a value they keep run on it in memory.
+func TestStreamSelectors(t *testing.T) {
+	const doc = `{
+	  "a": [0,1,2,3,4,5,6,7,8,9],
+	  "o": {"x":{"v":1},"y":{"v":2},"z":{"v":3}},
+	  "n": [{"v":10},{"v":11},{"v":12}]
+	}`
+	selectors := []string{
+		`$.a[0,2,4]`,
+		`$.a[4,2,0]`,
+		`$.a[1,1]`,
+		`$.a[-1]`,
+		`$.a[-11]`,
+		`$.a[-3:-1]`,
+		`$.a[-30:3]`,
+		`$.a[-30:-28]`,
+		`$.a[-30:]`,
+		`$.a[-3:]`,
+		`$.a[:-2]`,
+		`$.a[:-30]`,
+		`$.a[:-1:3]`,
+		`$.a[-5::2]`,
+		`$.a[-5:-1:2]`,
+		`$.a[1:-1]`,
+		`$.a[1:8:3]`,
+		`$.a[::2]`,
+		`$.a[0,2,-1]`,
+		`$.a[-1,0]`,
+		`$.a[0,-1]`,
+		`$.n[-1,0].v`,
+		`$.o['z','x']`,
+		`$.o['x','z']`,
+		`$.o['x','x']`,
+		`$.o['z']`,
+		`$.n[0,2].v`,
+		`$.n[2,0].v`,
+		`$.n[-1].v`,
+		`$.n[-2:].v`,
+		`$['o','n']['x','y']`,
+		`$.a[0]['nope']`,
+	}
+	for _, selector := range selectors {
+		p := MustParse(selector)
+		if streamed, total := p.StreamPrefix(); streamed != total {
+			t.Errorf("%q: StreamPrefix() = %d, %d; want the whole query streamed", selector, streamed, total)
+		}
+		want := p.Query(mustParseJSON(t, []byte(doc)))
+		got, err := collect(t, p.Stream(strings.NewReader(doc)))
+		if err != nil {
+			t.Fatalf("Stream(%q): %v", selector, err)
+		}
+		if !Array(got.Values()...).Equal(Array(want.Values()...)) || !slices.Equal(got.NormalizedPaths(), want.NormalizedPaths()) {
+			t.Errorf("Stream(%q)\n got: %v %q\nwant: %v %q", selector,
+				Array(got.Values()...), got.NormalizedPaths(), Array(want.Values()...), want.NormalizedPaths())
+		}
+		var vals []*Value
+		for v, err := range p.StreamValues(strings.NewReader(doc)) {
+			if err != nil {
+				t.Fatalf("StreamValues(%q): %v", selector, err)
+			}
+			vals = append(vals, v)
+		}
+		if !Array(vals...).Equal(Array(want.Values()...)) {
+			t.Errorf("StreamValues(%q)\n got: %v\nwant: %v", selector, Array(vals...), Array(want.Values()...))
+		}
+	}
+}
+
+// countingReader counts the bytes read through it.
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+// TestStreamSelectorsIncremental checks that a selector which is already in
+// document order emits its results before the rest of the document is read,
+// so that stopping the iteration early also stops reading.
+func TestStreamSelectorsIncremental(t *testing.T) {
+	doc := `{"a":[{"v":1},{"v":2}],"pad":"` + strings.Repeat("x", 1<<20) + `"}`
+	for _, selector := range []string{`$.a[0,1].v`, `$.a[:-1].v`, `$.a[-1:].v`, `$['a'][0].v`} {
+		p := MustParse(selector)
+		r := &countingReader{r: strings.NewReader(doc)}
+		var first *Value
+		for n, err := range p.Stream(r) {
+			if err != nil {
+				t.Fatalf("Stream(%q): %v", selector, err)
+			}
+			first = n.Value
+			break
+		}
+		if first == nil {
+			t.Fatalf("Stream(%q): no result", selector)
+		}
+		if r.n > 1<<16 {
+			t.Errorf("Stream(%q) read %d bytes before the first result, want far less", selector, r.n)
+		}
 	}
 }
 

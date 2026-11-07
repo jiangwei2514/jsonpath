@@ -59,7 +59,8 @@ func (p *Parser) Parse(query string) (*Path, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Path{src: query, q: q, streamPrefix: streamPrefix(q, ps.absRef)}, nil
+	prefix, plans := streamPrefix(q, ps.absRef)
+	return &Path{src: query, q: q, streamPrefix: prefix, streamPlans: plans}, nil
 }
 
 // MustParse is like [Parser.Parse] but panics if the query is invalid.
@@ -88,8 +89,10 @@ type Path struct {
 	src string
 	q   *query
 	// streamPrefix is the number of leading segments that can be evaluated
-	// directly on a token stream (see stream.go).
+	// directly on a token stream, and streamPlans holds how each of them
+	// selects children (see stream.go).
 	streamPrefix int
+	streamPlans  []streamPlan
 }
 
 // String returns the source text of the query.

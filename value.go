@@ -833,6 +833,15 @@ func (d *valueDecoder) decode(dec *jsontext.Decoder) (*Value, error) {
 	return d.value(dec)
 }
 
+// decodeShared is like decode but keeps using the current leaf slab, like
+// decodeObject. It is meant for streams of small values that are decoded one
+// at a time, such as the elements of an array kept in a window: restarting the
+// slab for each of them would allocate almost every leaf on its own. A kept
+// result can therefore retain one slab of other leaves.
+func (d *valueDecoder) decodeShared(dec *jsontext.Decoder) (*Value, error) {
+	return d.value(dec)
+}
+
 func (d *valueDecoder) leaf() *Value {
 	if len(d.leaves) == 0 {
 		d.slab = min(max(2*d.slab, 2), maxLeafSlab)
