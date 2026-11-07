@@ -79,6 +79,7 @@ $[1] {"name":"bob"}
 | 只需要值，不需要路径 | `p.QueryValues(v)` | 不追踪 location，比 `Query` 快 2~4×，分配少两个数量级 |
 | 只需要一个结果 | `p.QueryOne(v)` / `p.QueryFirst(v)` | 找到就停，不会遍历整个文档 |
 | 需要 NormalizedPath / JSON Pointer | `p.Query(v)` | 每个结果多一次 `location` 分配，这是路径的代价 |
+| 文档已在 `[]byte` 中，只查一次 | `p.QueryJSON(data)` | 自动选择实现：首段能流式执行时不构建整棵树（`StreamPrefix` 的 `streamed > 0`），否则先解析；结果与错误都和先 `ParseJSON` 再 `Query` 一致 |
 | 大文档，只关心其中少量字段 | `p.Stream(r)` | 不构建整棵 `Value` 树，内存与文档大小无关；其他实现都做不到 |
 | 大文档，且不需要路径 | `p.StreamValues(r)` | 不追踪 location，分配再少一半（见「流式查询」） |
 | 同一文档想查询多次 | 先 `ParseJSON`，再反复 `QueryValues` | 解码只做一次；此时 `Stream` 反而更慢 |
@@ -106,7 +107,7 @@ $.items[*].id   Query 2.3 ms / 40022 allocs / 3.5 MB  →  QueryValues 0.8 ms / 
 | 每条结果带 NormalizedPath / Pointer | 是（`StreamValues` 可关掉，省一半分配） | 否（只有字节偏移 `Index`） | 不全是 |
 | 提前结束并停止读取 | 是 | 是（但文档已在内存） | 否（文档已读完） |
 
-**实测收益**（`BenchmarkFilter`，2.25 MiB、20000 个对象，取 `$.items[?@.price == 99].id`）：`QueryJSON` 需要 22 ms / 10.9 MB，`Stream` 只要 14 ms / 4.3 MB，而且差距随文档变大继续拉大。如果同一个文档还要查询多次，则应该先 `ParseJSON` 再反复查询，`Stream` 会重新读一遍。
+**实测收益**（`BenchmarkFilter`，2.25 MiB、20000 个对象，取 `$.items[?@.price == 99].id`）：先 `ParseJSON` 再 `Query` 需要 22 ms / 10.9 MB，`Stream` 只要 13 ms / 3.5 MB，而且差距随文档变大继续拉大。`QueryJSON` 会自动走同样的流式路径，开销相同，但要求文档已全部在内存中，并且要等整份文档校验完才返回结果。如果同一个文档还要查询多次，则应该先 `ParseJSON` 再反复查询，`Stream` 会重新读一遍。
 
 单个 JSON 文档（例如大文件）。这里沿用上面「用法」中的 `p` 和 `data`，实际使用时可以直接传入 `*os.File`：
 

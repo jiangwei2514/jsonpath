@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -209,13 +210,80 @@ func TestStreamSkipsUnselected(t *testing.T) {
 			}
 		}
 	})
+	parseAllocs := testing.AllocsPerRun(5, func() {
+		root, err := ParseJSON(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Query(root)
+	})
+	if streamAllocs > 100 || streamAllocs*50 > parseAllocs {
+		t.Errorf("Stream allocs = %v, ParseJSON and Query allocs = %v", streamAllocs, parseAllocs)
+	}
 	queryAllocs := testing.AllocsPerRun(5, func() {
 		if _, err := p.QueryJSON(data); err != nil {
 			t.Fatal(err)
 		}
 	})
-	if streamAllocs > 100 || streamAllocs*50 > queryAllocs {
-		t.Errorf("Stream allocs = %v, QueryJSON allocs = %v", streamAllocs, queryAllocs)
+	if queryAllocs > 100 || queryAllocs*50 > parseAllocs {
+		t.Errorf("QueryJSON allocs = %v, ParseJSON and Query allocs = %v", queryAllocs, parseAllocs)
+	}
+}
+
+// TestQueryJSONStrategies checks which queries QueryJSON streams, and that
+// both strategies report the same errors, wrapped, and return no partial
+// result.
+func TestQueryJSONStrategies(t *testing.T) {
+	for _, tt := range []struct {
+		query    string
+		streamed bool
+	}{
+		{`$.a`, true},
+		{`$.a..b`, true},
+		{`$`, false},
+		{`$..a`, false},
+		{`$.a[?@.x == $.y]`, false},
+	} {
+		s, _ := MustParse(tt.query).StreamPrefix()
+		if got := s > 0; got != tt.streamed {
+			t.Errorf("%s: streamed = %v, want %v", tt.query, got, tt.streamed)
+		}
+		p := MustParse(tt.query)
+		for _, bad := range []struct {
+			doc  string
+			want error
+		}{
+			{`{"a":1} {}`, ErrTrailingData},
+			{``, io.ErrUnexpectedEOF},
+			{`  `, io.ErrUnexpectedEOF},
+			{`{"a":1,"b":{"c":1,"c":2}}`, jsontext.ErrDuplicateName},
+		} {
+			nodes, err := p.QueryJSON([]byte(bad.doc))
+			if nodes != nil || !errors.Is(err, bad.want) || !strings.HasPrefix(err.Error(), "jsonpath: invalid JSON document: ") {
+				t.Errorf("%s on %q: nodes = %v, err = %v; want no nodes and %v", tt.query, bad.doc, nodes.Values(), err, bad.want)
+			}
+		}
+		if nodes, err := p.QueryJSON([]byte(`{"a":1,"b":}`)); nodes != nil || err == nil {
+			t.Errorf("%s: syntax error after match: nodes = %v, err = %v", tt.query, nodes.Values(), err)
+		}
+	}
+}
+
+// TestQueryJSONDoesNotModifyInput checks that data, which jsontext decodes in
+// place, is left as it was and that the results do not alias it.
+func TestQueryJSONDoesNotModifyInput(t *testing.T) {
+	const doc = `{"a":[{"b":"x"},{"b":"y"}],"c":"z"}`
+	data := []byte(doc)
+	nodes, err := MustParse(`$.a[*].b`).QueryJSON(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != doc {
+		t.Errorf("data = %s", data)
+	}
+	clear(data)
+	if got := Array(nodes.Values()...).String(); got != `["x","y"]` {
+		t.Errorf("results after clearing data = %s", got)
 	}
 }
 
@@ -748,6 +816,11 @@ func TestStreamDifferential(t *testing.T) {
 		}
 		want := p.Query(v)
 
+		if got, err := p.QueryJSON([]byte(doc), opts...); err != nil || !same(got, want) {
+			fail("QueryJSON(%s) on %s\n got: %v %q, %v\nwant: %v %q", selector, doc,
+				Array(got.Values()...), got.NormalizedPaths(), err, Array(want.Values()...), want.NormalizedPaths())
+		}
+
 		got, err := collect(t, p.Stream(strings.NewReader(doc), opts...))
 		if err != nil || !same(got, want) {
 			fail("Stream(%s) on %s\n got: %v %q, %v\nwant: %v %q", selector, doc,
@@ -788,6 +861,9 @@ func TestStreamDifferential(t *testing.T) {
 
 		if doc[0] == '{' || doc[0] == '[' {
 			cut := doc[:r.IntN(len(doc))]
+			if nodes, err := p.QueryJSON([]byte(cut), opts...); err == nil || nodes != nil {
+				fail("QueryJSON(%s) on truncated %s: nodes = %v, err = %v", selector, cut, Array(nodes.Values()...), err)
+			}
 			var part NodeList
 			var last error
 			for n, err := range p.Stream(strings.NewReader(cut), opts...) {
@@ -819,6 +895,17 @@ func BenchmarkParseJSON(b *testing.B) {
 func BenchmarkFilter(b *testing.B) {
 	data := largeDocument(20000)
 	p := MustParse(`$.items[?@.price == 99].id`)
+	b.Run("ParseJSON", func(b *testing.B) {
+		b.SetBytes(int64(len(data)))
+		b.ReportAllocs()
+		for b.Loop() {
+			root, err := ParseJSON(data)
+			if err != nil {
+				b.Fatal(err)
+			}
+			p.Query(root)
+		}
+	})
 	b.Run("QueryJSON", func(b *testing.B) {
 		b.SetBytes(int64(len(data)))
 		b.ReportAllocs()

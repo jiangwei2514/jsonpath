@@ -126,14 +126,28 @@ func (p *Path) collectValues(root *Value, limit int) []*Value {
 	return p.q.collectValues(root, root, limit)
 }
 
-// QueryJSON parses data as JSON (see [ParseJSON]) and applies the query to
-// it.
+// QueryJSON applies the query to data, which must be a valid JSON text as
+// defined by [ParseJSON]. The result is that of parsing data and calling
+// [Path.Query], and the whole of data is validated either way.
+//
+// If at least the first segment of the query can be streamed (see
+// [Path.StreamPrefix]), the query is evaluated on the token stream, so values
+// that cannot match are never materialized. Otherwise data is parsed first.
 func (p *Path) QueryJSON(data []byte, opts ...jsontext.Options) (NodeList, error) {
-	root, err := ParseJSON(data, opts...)
+	var nodes NodeList
+	var err error
+	if p.streamPrefix > 0 {
+		nodes, err = p.streamJSON(data, opts...)
+	} else {
+		var root *Value
+		if root, err = ParseJSON(data, opts...); err == nil {
+			nodes = p.Query(root)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("jsonpath: invalid JSON document: %w", err)
 	}
-	return p.Query(root), nil
+	return nodes, nil
 }
 
 // ErrNoMatch is returned by [Path.QueryOne] when the query selects no node.

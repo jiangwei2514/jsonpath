@@ -225,6 +225,32 @@ func (p *Path) StreamValues(r io.Reader, opts ...jsontext.Options) iter.Seq2[*Va
 	}
 }
 
+// streamJSON evaluates the query on the token stream of data and collects the
+// resulting nodes. Unlike [Path.Stream], it returns no node if data is invalid.
+func (p *Path) streamJSON(data []byte, opts ...jsontext.Options) (NodeList, error) {
+	// A *bytes.Buffer lets jsontext decode straight out of data, see ParseJSON.
+	dec := jsontext.NewDecoder(bytes.NewBuffer(data), opts...)
+	var nodes NodeList
+	s := p.newStreamer(dec, func(n Node, err error) bool {
+		if err != nil {
+			return false
+		}
+		nodes = append(nodes, n)
+		return true
+	}, nil)
+	s.shareLeaves = true
+	if !s.run() {
+		return nil, s.err
+	}
+	if _, err := dec.ReadToken(); err != io.EOF {
+		if err == nil {
+			err = ErrTrailingData
+		}
+		return nil, err
+	}
+	return nodes, nil
+}
+
 // StreamDecoder reads the next JSON value from dec and yields the resulting
 // nodes as they are found, in the same order as [Path.Query]. The value may be
 // a top-level value or a value nested inside a document the caller is
@@ -291,9 +317,14 @@ type streamer struct {
 	// nil, so no location is ever allocated.
 	yieldValue func(*Value, error) bool
 	start      *location // rootLocation, or nil when paths are not tracked
-	stopped    bool      // the consumer stopped the iteration
-	err        error
-	bufs       []streamBuf // per streamed segment, allocated on demand
+	// shareLeaves makes the values decoded from dec share leaf slabs, see
+	// [valueDecoder.decodeShared]. It suits a consumer that keeps the results
+	// together: a yielded one cannot outlive the others, and decoding many
+	// small values one by one would otherwise allocate a slab for each.
+	shareLeaves bool
+	stopped     bool // the consumer stopped the iteration
+	err         error
+	bufs        []streamBuf // per streamed segment, allocated on demand
 	// rawDec decodes the elements kept as raw text in a window, see
 	// decodeRaw. It is allocated on first use.
 	rawDec *jsontext.Decoder
@@ -512,6 +543,14 @@ func (s *streamer) emitPending(i int, b *streamBuf) bool {
 	return true
 }
 
+// decode reads the next value of the decoder, which goes on to be evaluated.
+func (s *streamer) decode() (*Value, error) {
+	if s.shareLeaves {
+		return s.vd.decodeShared(s.dec)
+	}
+	return s.vd.decode(s.dec)
+}
+
 // rawPush reads the next value of the decoder as raw text and keeps it in the
 // raw window of b as the element at index j. The returned text is valid until
 // the slot is reused.
@@ -540,7 +579,7 @@ func (s *streamer) decodeRaw(raw []byte) (*Value, error) {
 // of segment i. It returns false if processing must stop.
 func (s *streamer) value(i int, loc *location) bool {
 	if i == s.prefix {
-		v, err := s.vd.decode(s.dec)
+		v, err := s.decode()
 		if err != nil {
 			return s.fail(err)
 		}
@@ -667,7 +706,7 @@ func (s *streamer) candidate(p *streamPlan) (*Value, error) {
 	if p.proj != nil && s.dec.PeekKind() == jsontext.KindBeginObject {
 		return s.vd.decodeObject(s.dec, p.proj)
 	}
-	return s.vd.decode(s.dec)
+	return s.decode()
 }
 
 // objectNames applies the name selectors of segment i to an object. The first
