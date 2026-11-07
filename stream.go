@@ -215,10 +215,10 @@ func (p *Path) Stream(r io.Reader, opts ...jsontext.Options) iter.Seq2[Node, err
 }
 
 // StreamValues is like [Path.Stream] but yields only the values of the nodes,
-// in the same order as [Path.QueryValues]. No location is tracked, so it
-// allocates about half as much as Stream on queries that return many nodes,
-// and it is slightly faster; use it when the Normalized Path or the JSON
-// Pointer of a node is not needed.
+// in the same order as [Path.QueryValues]. No location is tracked, so it is a
+// little cheaper than Stream, which allocates the locations by chunk (see
+// locArena); use it when the Normalized Path or the JSON Pointer of a node is
+// not needed.
 //
 // Apart from whitespace, r must contain nothing but the JSON value.
 func (p *Path) StreamValues(r io.Reader, opts ...jsontext.Options) iter.Seq2[*Value, error] {
@@ -323,7 +323,10 @@ type streamer struct {
 	plans  []streamPlan
 	prefix int
 	rest   walker // evaluates the segments after the prefix in memory
-	yield  func(Node, error) bool
+	// locs allocates the locations of the nodes of the streamed prefix; rest
+	// has its own arena for the locations of the segments after it.
+	locs  locArena
+	yield func(Node, error) bool
 	// yieldValue is set instead of yield by the values-only entry points. It
 	// also disables location tracking: with a nil root, child and elem return
 	// nil, so no location is ever allocated.
@@ -471,7 +474,7 @@ func (p *Path) newStreamer(dec *jsontext.Decoder, yield func(Node, error) bool, 
 		yield:      yield,
 		yieldValue: yieldValue,
 	}
-	s.rest = walker{segs: s.segs, yield: s.yieldNode}
+	s.rest = walker{segs: s.segs, yield: s.yieldNode, lazy: p.q.lazy}
 	s.start = rootLocation
 	if yieldValue != nil {
 		s.start = nil
@@ -560,8 +563,13 @@ func (s *streamer) skip() bool {
 
 // emit passes v, located at loc, through the segments from index i on in
 // memory and yields the results as they are found.
+//
+// The location the streamed value was reached at is the start of the rest of
+// the path: the segments evaluated in memory then add their own steps, and only
+// for the nodes they emit.
 func (s *streamer) emit(v *Value, loc *location, i int) bool {
-	return s.rest.walk(i, Node{Value: v, loc: loc})
+	s.rest.start(loc)
+	return s.rest.walk(i, v)
 }
 
 // emitPending emits the values kept for segment i whose turn has come in
@@ -668,7 +676,7 @@ func (s *streamer) objectEach(i int, loc *location) bool {
 		if err != nil {
 			return s.fail(err)
 		}
-		if !s.value(i+1, loc.child(tok.String())) {
+		if !s.value(i+1, loc.child(&s.locs, tok.String())) {
 			return false
 		}
 	}
@@ -685,7 +693,7 @@ func (s *streamer) arrayEach(i int, loc *location) bool {
 		return s.fail(err)
 	}
 	for j := 0; s.dec.PeekKind() != jsontext.KindEndArray; j++ {
-		if !s.value(i+1, loc.elem(j)) {
+		if !s.value(i+1, loc.elem(&s.locs, j)) {
 			return false
 		}
 	}
@@ -713,7 +721,7 @@ func (s *streamer) objectFilter(i int, p *streamPlan, loc *location) bool {
 		if err != nil {
 			return s.fail(err)
 		}
-		if p.filter.expr.test(s.rest.root, v) && !s.emit(v, loc.child(name), i+1) {
+		if p.filter.expr.test(s.rest.root, v) && !s.emit(v, loc.child(&s.locs, name), i+1) {
 			return false
 		}
 	}
@@ -734,7 +742,7 @@ func (s *streamer) arrayFilter(i int, p *streamPlan, loc *location) bool {
 		if err != nil {
 			return s.fail(err)
 		}
-		if p.filter.expr.test(s.rest.root, v) && !s.emit(v, loc.elem(j), i+1) {
+		if p.filter.expr.test(s.rest.root, v) && !s.emit(v, loc.elem(&s.locs, j), i+1) {
 			return false
 		}
 	}
@@ -793,7 +801,7 @@ func (s *streamer) objectNames(i int, p *streamPlan, loc *location) bool {
 		case n == 1 && first == b.next:
 			// This member is the next result in selector order, so it goes
 			// through the rest of the query straight from the token stream.
-			if !s.value(i+1, loc.child(name)) {
+			if !s.value(i+1, loc.child(&s.locs, name)) {
 				return false
 			}
 			b.done[first] = true
@@ -806,7 +814,7 @@ func (s *streamer) objectNames(i int, p *streamPlan, loc *location) bool {
 			if err != nil {
 				return s.fail(err)
 			}
-			keepKey(p.names, b, name, first, v, loc.child(name))
+			keepKey(p.names, b, name, first, v, loc.child(&s.locs, name))
 		}
 		if !s.emitPending(i, b) {
 			return false
@@ -836,7 +844,7 @@ func (s *streamer) objectName(i int, name string, loc *location) bool {
 		var ok bool
 		if !matched && tok.String() == name {
 			matched = true
-			ok = s.value(i+1, loc.child(name))
+			ok = s.value(i+1, loc.child(&s.locs, name))
 		} else {
 			ok = s.skip()
 		}
@@ -880,14 +888,14 @@ func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
 				if err != nil {
 					return s.fail(err)
 				}
-				keepKey(p.indexes, b, j, first, v, loc.elem(int(j)))
+				keepKey(p.indexes, b, j, first, v, loc.elem(&s.locs, int(j)))
 			}
 		case n == 0:
 			if !s.skip() {
 				return false
 			}
 		case n == 1 && first == b.next:
-			if !s.value(i+1, loc.elem(int(j))) {
+			if !s.value(i+1, loc.elem(&s.locs, int(j))) {
 				return false
 			}
 			b.done[first] = true
@@ -898,7 +906,7 @@ func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
 			if err != nil {
 				return s.fail(err)
 			}
-			keepKey(p.indexes, b, j, first, v, loc.elem(int(j)))
+			keepKey(p.indexes, b, j, first, v, loc.elem(&s.locs, int(j)))
 		}
 		j++
 		if !s.emitPending(i, b) {
@@ -917,7 +925,7 @@ func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
 					if err != nil {
 						return s.fail(err)
 					}
-					b.pending[k], b.locs[k] = v, loc.elem(int(at))
+					b.pending[k], b.locs[k] = v, loc.elem(&s.locs, int(at))
 				}
 			}
 			b.done[k] = true
@@ -934,7 +942,7 @@ func (s *streamer) arrayIndex(i int, idx int64, loc *location) bool {
 	for j := int64(0); s.dec.PeekKind() != jsontext.KindEndArray; j++ {
 		var ok bool
 		if j == idx {
-			ok = s.value(i+1, loc.elem(int(j)))
+			ok = s.value(i+1, loc.elem(&s.locs, int(j)))
 		} else {
 			ok = s.skip()
 		}
@@ -957,7 +965,7 @@ func (s *streamer) arraySlice(i int, p *streamPlan, loc *location) bool {
 		for j := int64(0); s.dec.PeekKind() != jsontext.KindEndArray; j++ {
 			var ok bool
 			if inSlice(p.slice, j) {
-				ok = s.value(i+1, loc.elem(int(j)))
+				ok = s.value(i+1, loc.elem(&s.locs, int(j)))
 			} else {
 				ok = s.skip()
 			}
@@ -994,7 +1002,7 @@ func (s *streamer) arraySlice(i int, p *streamPlan, loc *location) bool {
 			if err != nil {
 				return s.fail(err)
 			}
-			if !s.emit(v, loc.elem(int(k)), i+1) {
+			if !s.emit(v, loc.elem(&s.locs, int(k)), i+1) {
 				return false
 			}
 		}
@@ -1014,7 +1022,7 @@ func (s *streamer) arraySlice(i int, p *streamPlan, loc *location) bool {
 			return false
 		}
 		if old, ej := b.ringPush(j, v); old != nil {
-			if !s.emit(old, loc.elem(int(ej)), i+1) {
+			if !s.emit(old, loc.elem(&s.locs, int(ej)), i+1) {
 				return false
 			}
 		}

@@ -72,29 +72,42 @@ $[1] {"name":"bob"}
 
 ## 性能与 API 选择
 
-解码几乎总是主要开销：2.25 MiB、20000 个对象的文档，`ParseJSON` 约 21 ms（338160 allocs），而一次查询只要 0.75~2.4 ms。所以先选对 API，再谈优化：
+解码几乎总是主要开销：2.25 MiB、20000 个对象的文档，`ParseJSON` 约 22 ms（338160 allocs），而一次查询只要 0.7~2.1 ms。所以先选对 API，再谈优化：
 
 | 场景 | 推荐用法 | 说明 |
 | --- | --- | --- |
-| 只需要值，不需要路径 | `p.QueryValues(v)` | 不追踪 location，比 `Query` 快 2~4×，分配少两个数量级 |
+| 只需要值，不需要路径 | `p.QueryValues(v)` | 不追踪 location：比 `Query` 快约 3×，分配从百余次降到二十余次 |
 | 只需要一个结果 | `p.QueryOne(v)` / `p.QueryFirst(v)` | 找到就停，不会遍历整个文档 |
-| 需要 NormalizedPath / JSON Pointer | `p.Query(v)` | 每个结果多一次 `location` 分配，这是路径的代价 |
+| 需要 NormalizedPath / JSON Pointer | `p.Query(v)` | location 按块分配，开销不随结果数线性增长 |
+| 路径只由名字和非负索引组成 | `p.Query(v)` | 例如 `$.store.book[0].title`：路径在解析期就算好，选中节点时一次 location 都不分配，只剩一次结果切片分配 |
+| 循环里反复查询同一文档 | `p.QueryInto(v, buf[:0])` | 复用 `NodeList` 缓冲，省掉结果的增长与复制（比 `Query` 快约 1/3、少 40% 内存） |
 | 文档已在 `[]byte` 中，只查一次 | `p.QueryJSON(data)` | 自动选择实现：首段能流式执行时不构建整棵树（`StreamPrefix` 的 `streamed > 0`），否则先解析；结果与错误都和先 `ParseJSON` 再 `Query` 一致 |
 | 大文档，只关心其中少量字段 | `p.Stream(r)` | 不构建整棵 `Value` 树，内存与文档大小无关；其他实现都做不到 |
-| 大文档，且不需要路径 | `p.StreamValues(r)` | 不追踪 location，分配再少一半（见「流式查询」） |
+| 大文档，且不需要路径 | `p.StreamValues(r)` | 不追踪 location，分配与耗时都略低（见「流式查询」） |
 | 同一文档想查询多次 | 先 `ParseJSON`，再反复 `QueryValues` | 解码只做一次；此时 `Stream` 反而更慢 |
 
 实测（2.25 MiB、20000 个对象；只算查询，文档已解析；`go test -bench`，见 `bench_test.go`）：
 
 ```text
-$.items[*].id   Query 2.3 ms / 40022 allocs / 3.5 MB  →  QueryValues 0.8 ms / 21 allocs / 761 KB
+$.items[*].id   Query 2.1 ms / 111 allocs / 3.7 MB  →  QueryValues 0.7 ms / 21 allocs / 761 KB
+                QueryInto（复用缓冲）1.35 ms / 90 allocs / 2.2 MB
 ```
 
-路径不是免费的：20000 个结果全部取 `NormalizedPath()` 要 2.4 ms / 20000 allocs，取 `Pointer()` 要 2.0 ms / 20000 allocs。
+路径不是免费的：20000 个结果全部取 `NormalizedPath()` 要 1.6 ms / 20000 allocs，取 `Pointer()` 要 1.5 ms / 20000 allocs（每条路径一次字符串分配，这是下限；名字不需要转义时走字节拷贝的快路径）。
+
+含下探段（`$..`）的查询只按**结果的路径**建 location，不按访问到的节点建——下探会访问整棵树，但绝大多数节点不产生结果：
+
+```text
+$..[?@.price == 99].id   200 个结果：Query 5.8 ms / 25 allocs / 35 KB   （QueryValues 4.6 ms / 9 allocs / 4.5 KB）
+$..id                    40000 个结果：Query 7.4 ms / 196 allocs / 7.7 MB（以前 15.1 MB）
+$..*                     180003 个结果：Query 17 ms / 514 allocs / 27 MB （以前 33.4 MB）
+```
+
+没有下探段的查询仍然按访问到的节点建 location，分配与耗时不受影响。
 
 ## 流式查询（本库独有）
 
-`Stream` 和 `StreamDecoder` 直接在 `jsontext` 的 token 流上执行查询，边读边输出结果。结果的值、顺序、路径与 `Query` 完全一致。只要值、不需要路径时用 `StreamValues` / `StreamDecoderValues`：它们不追踪 location，分配少一半、快 4~20%（`$..a` 这类结果多且路径深的查询收益最大）。
+`Stream` 和 `StreamDecoder` 直接在 `jsontext` 的 token 流上执行查询，边读边输出结果。结果的值、顺序、路径与 `Query` 完全一致。只要值、不需要路径时用 `StreamValues` / `StreamDecoderValues`：它们不追踪 location，分配与耗时都略低，结果越多、路径越深越明显。
 
 这不是「先把文档读进来，再惰性取值」，而是「读到哪、查到哪」：不需要语法树，也不需要整份文档。`*os.File`、`http.Response.Body`、`io.Pipe` 都能直接用，比内存还大的文档同样能查：
 
@@ -104,7 +117,7 @@ $.items[*].id   Query 2.3 ms / 40022 allocs / 3.5 MB  →  QueryValues 0.8 ms / 
 | 额外内存 | O(命中的结果 + 暂存的值)：多选择器顺序与文档顺序相反时暂存先读到的值，负索引/负边界暂存一个窗口（见下文） | O(1)（结果别名原 buffer） | O(整份文档) |
 | 能处理超过内存的文档 | 能 | 不能 | 不能 |
 | 完整 RFC 9535 语法 | 是 | 否（自有语法，没有 `$..`） | 是 |
-| 每条结果带 NormalizedPath / Pointer | 是（`StreamValues` 可关掉，省一半分配） | 否（只有字节偏移 `Index`） | 不全是 |
+| 每条结果带 NormalizedPath / Pointer | 是（`StreamValues` 可关掉） | 否（只有字节偏移 `Index`） | 不全是 |
 | 提前结束并停止读取 | 是 | 是（但文档已在内存） | 否（文档已读完） |
 
 **实测收益**（`BenchmarkFilter`，2.25 MiB、20000 个对象，取 `$.items[?@.price == 99].id`）：先 `ParseJSON` 再 `Query` 需要 22 ms / 10.9 MB，`Stream` 只要 13 ms / 3.5 MB，而且差距随文档变大继续拉大。`QueryJSON` 会自动走同样的流式路径，开销相同，但要求文档已全部在内存中，并且要等整份文档校验完才返回结果。如果同一个文档还要查询多次，则应该先 `ParseJSON` 再反复查询，`Stream` 会重新读一遍。
@@ -181,6 +194,7 @@ $['user']['name'] "bob"
 
 ```powershell
 go test ./...
+go test -race ./...   # 需要 cgo，见下
 ```
 
 `testdata/cts.json` 来自官方 [JSONPath Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite)，当前全部用例都能通过。

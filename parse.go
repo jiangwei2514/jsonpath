@@ -74,7 +74,18 @@ func (p *parser) parseQuery() (*query, error) {
 	if !p.eof() {
 		return nil, p.errorf(p.pos, "unexpected character %q", p.src[p.pos])
 	}
-	return &query{segments: segs}, nil
+	return &query{segments: segs, staticLoc: staticLoc(segs), lazy: hasDescendant(segs)}, nil
+}
+
+// hasDescendant reports whether one of segs is a descendant segment, which is
+// what makes a query visit many nodes that select nothing.
+func hasDescendant(segs []*segment) bool {
+	for _, s := range segs {
+		if s.descendant {
+			return true
+		}
+	}
+	return false
 }
 
 // segments = *( S segment )

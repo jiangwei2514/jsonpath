@@ -433,8 +433,10 @@ func TestStreamDecoderValues(t *testing.T) {
 	}
 }
 
-// TestStreamValuesAllocs checks that not tracking locations halves the
-// allocations of a query with many results.
+// TestStreamValuesAllocs checks that tracking the locations of the nodes does
+// not cost an allocation per node: they are allocated by chunk (see locArena),
+// so the difference between the two entry points stays small however many nodes
+// the query selects.
 func TestStreamValuesAllocs(t *testing.T) {
 	data := largeDocument(2000)
 	p := MustParse(`$.items[*].price`)
@@ -446,8 +448,12 @@ func TestStreamValuesAllocs(t *testing.T) {
 		for range p.StreamValues(bytes.NewReader(data)) {
 		}
 	})
-	if valueAllocs*2 > nodeAllocs {
-		t.Errorf("StreamValues allocs = %v, Stream allocs = %v", valueAllocs, nodeAllocs)
+	// Selecting 2000 items and their prices allocates 4000 locations. Allowing
+	// one allocation per 100 of them fails a per-node allocation, which would
+	// add 4000, while leaving room for the arena to tune its chunks.
+	if extra := nodeAllocs - valueAllocs; extra > 40 {
+		t.Errorf("Stream allocs = %v, StreamValues allocs = %v: want a few chunk allocations, not one per node",
+			nodeAllocs, valueAllocs)
 	}
 }
 

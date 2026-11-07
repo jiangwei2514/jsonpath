@@ -12,6 +12,15 @@ import (
 type query struct {
 	relative bool
 	segments []*segment
+	// staticLoc is the location of the node q selects when q is made only of
+	// name selectors and non-negative index selectors, whose path the parser
+	// builds once (see staticLoc). It is nil otherwise, and always nil for a
+	// rel-query, whose path depends on the node it is evaluated at.
+	staticLoc *location
+	// lazy reports that the locations of the nodes are created when a node is
+	// emitted instead of when it is visited; see walker.lazy. It is set when a
+	// segment of q is a descendant segment.
+	lazy bool
 }
 
 // isSingular reports whether q is a singular query (RFC 9535 Section 2.3.5.1).
@@ -39,11 +48,29 @@ func (q *query) start(root, cur *Value) *Value {
 
 // collect evaluates q and returns all the resulting nodes.
 func (q *query) collect(root, cur *Value, loc *location) NodeList {
+	return q.collectInto(root, cur, loc, nil)
+}
+
+// collectInto is like collect but appends the resulting nodes to dst, which
+// lets a caller reuse one buffer for every evaluation.
+func (q *query) collectInto(root, cur *Value, loc *location, dst NodeList) NodeList {
 	if len(q.segments) == 0 {
-		return NodeList{{Value: q.start(root, cur), loc: loc}}
+		return append(dst, Node{Value: q.start(root, cur), loc: loc})
 	}
-	w := walker{root: root, segs: q.segments}
-	w.walk(0, Node{Value: q.start(root, cur), loc: loc})
+	if q.staticLoc != nil && loc != nil {
+		// The path of the node is known at parse time, and q is singular, so
+		// evaluating it directly finds the node without a walker and without
+		// allocating a location per segment. loc is non-nil only when paths
+		// are tracked, and then an absolute query starts at the root, which is
+		// the node q.staticLoc is relative to.
+		if v := q.evalSingular(root, cur); v != nil {
+			return append(dst, Node{Value: v, loc: q.staticLoc})
+		}
+		return dst
+	}
+	w := walker{root: root, segs: q.segments, out: dst, lazy: q.lazy}
+	w.start(loc)
+	w.walk(0, q.start(root, cur))
 	return w.out
 }
 
@@ -54,7 +81,7 @@ func (q *query) collectValues(root, cur *Value, limit int) []*Value {
 		return []*Value{q.start(root, cur)}
 	}
 	w := walker{root: root, segs: q.segments, limit: limit, mode: collectValueNodes}
-	w.walk(0, Node{Value: q.start(root, cur)})
+	w.walk(0, q.start(root, cur))
 	return w.vals
 }
 
@@ -65,7 +92,7 @@ func (q *query) exists(root, cur *Value) bool {
 		return true
 	}
 	w := walker{root: root, segs: q.segments, mode: stopAtFirst}
-	w.walk(0, Node{Value: q.start(root, cur)})
+	w.walk(0, q.start(root, cur))
 	return w.found
 }
 
@@ -75,7 +102,7 @@ func (q *query) countNodes(root, cur *Value) int {
 		return 1
 	}
 	w := walker{root: root, segs: q.segments, mode: countOnly}
-	w.walk(0, Node{Value: q.start(root, cur)})
+	w.walk(0, q.start(root, cur))
 	return w.count
 }
 
@@ -87,9 +114,29 @@ func (q *query) countNodes(root, cur *Value) int {
 // same order as applying each segment to the whole output of the previous
 // one. It avoids materializing intermediate nodelists, and evaluation can
 // stop as soon as enough results are found.
+//
+// When the walk starts with a location (see start), the walker also builds the
+// paths of the nodes it emits: either a location per visited node, or, for a
+// query with a descendant segment, a location per step of the paths of the
+// results (see lazy).
 type walker struct {
 	root *Value // used by absolute queries inside filters
 	segs []*segment
+	// cur is the location of the node being visited when the locations are
+	// created as the nodes are visited, which is what a query without a
+	// descendant segment wants: every node it visits may be a result.
+	cur *location
+	// frames is the path from the start node down to the node being visited
+	// instead of cur when lazy is set (see frame). Both are nil when the
+	// locations are not tracked, i.e. everywhere but Path.Query and
+	// Path.Stream.
+	frames []frame
+	// lazy reports that the locations are created when a node is emitted
+	// instead of when it is visited. It is set for a query with a descendant
+	// segment, which visits far more nodes than it selects.
+	lazy bool
+	// locs allocates the locations of the nodes.
+	locs locArena
 	// yield receives the result nodes and returns false to stop. If yield is
 	// nil, the result nodes are collected according to mode.
 	yield func(Node) bool
@@ -99,6 +146,99 @@ type walker struct {
 	mode  walkMode
 	found bool // a result node was reached (stopAtFirst)
 	count int  // number of result nodes (countOnly)
+}
+
+// frame is one step of the path of the node being visited: the name of the
+// member, or the index of the element, that leads from the node of the previous
+// frame to the node of this one. The frames of a walker form a stack, from the
+// start node down to the node being visited.
+//
+// loc is created the first time the path of the frame's node is needed, and is
+// then shared by every result below it, so the locations a query allocates are
+// those of the paths of its results, not those of the nodes it visits.
+type frame struct {
+	loc    *location
+	name   string
+	index  int
+	isName bool
+}
+
+// start sets the node the walk starts at, whose location is loc. A nil location
+// means that the paths are not tracked, and then no frame is allocated at all.
+func (w *walker) start(loc *location) {
+	w.cur, w.frames = nil, nil
+	if loc == nil {
+		return
+	}
+	if w.lazy {
+		w.frames = append(w.frames[:0], frame{loc: loc})
+		return
+	}
+	w.cur = loc
+}
+
+// walkName walks v, the child of the node being visited that is named name,
+// through segments i, i+1, ...
+func (w *walker) walkName(i int, v *Value, name string) bool {
+	if w.frames != nil {
+		w.frames = append(w.frames, frame{name: name, isName: true})
+		ok := w.walk(i, v)
+		w.frames = w.frames[:len(w.frames)-1]
+		return ok
+	}
+	if w.cur == nil {
+		return w.walk(i, v)
+	}
+	prev := w.cur
+	w.cur = prev.child(&w.locs, name)
+	ok := w.walk(i, v)
+	w.cur = prev
+	return ok
+}
+
+// walkElem is like walkName for the element of an array at index.
+func (w *walker) walkElem(i int, v *Value, index int) bool {
+	if w.frames != nil {
+		w.frames = append(w.frames, frame{index: index})
+		ok := w.walk(i, v)
+		w.frames = w.frames[:len(w.frames)-1]
+		return ok
+	}
+	if w.cur == nil {
+		return w.walk(i, v)
+	}
+	prev := w.cur
+	w.cur = prev.elem(&w.locs, index)
+	ok := w.walk(i, v)
+	w.cur = prev
+	return ok
+}
+
+// loc returns the location of the node being visited. It returns nil when the
+// paths are not tracked, and, in lazy mode, creates the locations of the steps
+// that follow the nearest frame that already has one.
+func (w *walker) loc() *location {
+	if w.frames == nil {
+		return w.cur
+	}
+	k := len(w.frames) - 1
+	for k > 0 && w.frames[k].loc == nil {
+		k--
+	}
+	l := w.frames[k].loc
+	if l == nil {
+		return nil
+	}
+	for k++; k < len(w.frames); k++ {
+		f := &w.frames[k]
+		if f.isName {
+			l = l.child(&w.locs, f.name)
+		} else {
+			l = l.elem(&w.locs, f.index)
+		}
+		f.loc = l
+	}
+	return l
 }
 
 // walkMode selects what a walker does with the nodes it reaches. The zero
@@ -112,22 +252,22 @@ const (
 	countOnly                         // count the nodes
 )
 
-// walk passes n, a node selected by segment i-1 (or the start node if i is
-// 0), through segments i, i+1, ... It reports whether to continue.
+// walk visits v, the node at the top of the frame stack, through segments i,
+// i+1, ... It reports whether to continue.
 //
 // Result nodes are stored inline rather than in a helper: everything here runs
 // once per result node, and an extra call costs more than the switch on the
 // mode, which the compiler turns into a jump table.
-func (w *walker) walk(i int, n Node) bool {
+func (w *walker) walk(i int, v *Value) bool {
 	if i < len(w.segs) {
-		return w.segs[i].apply(w, i, n)
+		return w.segs[i].apply(w, i, v)
 	}
 	if w.yield != nil {
-		return w.yield(n)
+		return w.yield(Node{Value: v, loc: w.loc()})
 	}
 	switch w.mode {
 	case collectValueNodes:
-		w.vals = append(w.vals, n.Value)
+		w.vals = append(w.vals, v)
 		return w.limit == 0 || len(w.vals) < w.limit
 	case stopAtFirst:
 		w.found = true
@@ -136,7 +276,7 @@ func (w *walker) walk(i int, n Node) bool {
 		w.count++
 		return true
 	}
-	w.out = append(w.out, n)
+	w.out = append(w.out, Node{Value: v, loc: w.loc()})
 	return w.limit == 0 || len(w.out) < w.limit
 }
 
@@ -163,36 +303,36 @@ type segment struct {
 	selectors  []selector
 }
 
-// apply applies segment i (s) to n and passes each selected node on to
+// apply applies segment i (s) to v and passes each selected node on to
 // segment i+1. It reports whether to continue.
-func (s *segment) apply(w *walker, i int, n Node) bool {
+func (s *segment) apply(w *walker, i int, v *Value) bool {
 	if s.descendant {
-		return s.descend(w, i, n)
+		return s.descend(w, i, v)
 	}
-	return s.selectAll(w, i, n)
+	return s.selectAll(w, i, v)
 }
 
-// selectAll applies the selectors of segment i (s) to n in order, so that the
+// selectAll applies the selectors of segment i (s) to v in order, so that the
 // nodes are produced in selector order (RFC 9535 Section 2.5.1.2).
 //
 // Selectors are dispatched with a type switch rather than an interface call
 // so that escape analysis can keep the walker on the stack: passing it to an
 // interface method would move every walker, one per evaluated query, to the
 // heap. The switch must list every selector type.
-func (s *segment) selectAll(w *walker, i int, n Node) bool {
+func (s *segment) selectAll(w *walker, i int, v *Value) bool {
 	for _, sel := range s.selectors {
 		var ok bool
 		switch sel := sel.(type) {
 		case *nameSelector:
-			ok = sel.apply(w, i, n)
+			ok = sel.apply(w, i, v)
 		case wildcardSelector:
-			ok = sel.apply(w, i, n)
+			ok = sel.apply(w, i, v)
 		case *indexSelector:
-			ok = sel.apply(w, i, n)
+			ok = sel.apply(w, i, v)
 		case *sliceSelector:
-			ok = sel.apply(w, i, n)
+			ok = sel.apply(w, i, v)
 		case *filterSelector:
-			ok = sel.apply(w, i, n)
+			ok = sel.apply(w, i, v)
 		default:
 			panic("jsonpath: unknown selector type")
 		}
@@ -203,22 +343,22 @@ func (s *segment) selectAll(w *walker, i int, n Node) bool {
 	return true
 }
 
-// descend visits n and its descendants in document order, parents before
+// descend visits v and its descendants in document order, parents before
 // children (RFC 9535 Section 2.5.2.2).
-func (s *segment) descend(w *walker, i int, n Node) bool {
-	if !s.selectAll(w, i, n) {
+func (s *segment) descend(w *walker, i int, v *Value) bool {
+	if !s.selectAll(w, i, v) {
 		return false
 	}
-	switch v := n.Value; v.kind {
+	switch v.kind {
 	case jsontext.KindBeginArray:
 		for j, e := range v.arr() {
-			if !s.descend(w, i, Node{Value: e, loc: n.loc.elem(j)}) {
+			if !s.descendElem(w, i, e, j) {
 				return false
 			}
 		}
 	case jsontext.KindBeginObject:
 		for _, m := range v.obj().members {
-			if !s.descend(w, i, Node{Value: m.Value, loc: n.loc.child(m.Name)}) {
+			if !s.descendName(w, i, m.Value, m.Name) {
 				return false
 			}
 		}
@@ -226,36 +366,74 @@ func (s *segment) descend(w *walker, i int, n Node) bool {
 	return true
 }
 
-// selector is a selector of segment i. apply selects the children of n and
+// descendElem descends into v, the element of the node being visited at index.
+// The step only goes on the frame stack: a location is created if a result of
+// the descent needs one, not for every node the descent visits.
+func (s *segment) descendElem(w *walker, i int, v *Value, index int) bool {
+	if w.frames != nil {
+		w.frames = append(w.frames, frame{index: index})
+		ok := s.descend(w, i, v)
+		w.frames = w.frames[:len(w.frames)-1]
+		return ok
+	}
+	if w.cur == nil {
+		return s.descend(w, i, v)
+	}
+	prev := w.cur
+	w.cur = prev.elem(&w.locs, index)
+	ok := s.descend(w, i, v)
+	w.cur = prev
+	return ok
+}
+
+// descendName is like descendElem for a member named name.
+func (s *segment) descendName(w *walker, i int, v *Value, name string) bool {
+	if w.frames != nil {
+		w.frames = append(w.frames, frame{name: name, isName: true})
+		ok := s.descend(w, i, v)
+		w.frames = w.frames[:len(w.frames)-1]
+		return ok
+	}
+	if w.cur == nil {
+		return s.descend(w, i, v)
+	}
+	prev := w.cur
+	w.cur = prev.child(&w.locs, name)
+	ok := s.descend(w, i, v)
+	w.cur = prev
+	return ok
+}
+
+// selector is a selector of segment i. apply selects the children of v and
 // passes them, in order, to w.walk(i+1, ...). It reports whether to continue.
 // Selectors are called through segment.selectAll, which must list every
 // implementation.
 type selector interface {
-	apply(w *walker, i int, n Node) bool
+	apply(w *walker, i int, v *Value) bool
 }
 
 type nameSelector struct{ name string }
 
-func (s *nameSelector) apply(w *walker, i int, n Node) bool {
-	if v := n.Value.Get(s.name); v != nil {
-		return w.walk(i+1, Node{Value: v, loc: n.loc.child(s.name)})
+func (s *nameSelector) apply(w *walker, i int, v *Value) bool {
+	if c := v.Get(s.name); c != nil {
+		return w.walkName(i+1, c, s.name)
 	}
 	return true
 }
 
 type wildcardSelector struct{}
 
-func (wildcardSelector) apply(w *walker, i int, n Node) bool {
-	switch v := n.Value; v.kind {
+func (wildcardSelector) apply(w *walker, i int, v *Value) bool {
+	switch v.kind {
 	case jsontext.KindBeginArray:
 		for j, e := range v.arr() {
-			if !w.walk(i+1, Node{Value: e, loc: n.loc.elem(j)}) {
+			if !w.walkElem(i+1, e, j) {
 				return false
 			}
 		}
 	case jsontext.KindBeginObject:
 		for _, m := range v.obj().members {
-			if !w.walk(i+1, Node{Value: m.Value, loc: n.loc.child(m.Name)}) {
+			if !w.walkName(i+1, m.Value, m.Name) {
 				return false
 			}
 		}
@@ -286,9 +464,9 @@ func (s *indexSelector) lookup(v *Value) *Value {
 	return nil
 }
 
-func (s *indexSelector) apply(w *walker, i int, n Node) bool {
-	if j, ok := s.normalize(n.Value); ok {
-		return w.walk(i+1, Node{Value: n.Value.arr()[j], loc: n.loc.elem(j)})
+func (s *indexSelector) apply(w *walker, i int, v *Value) bool {
+	if j, ok := s.normalize(v); ok {
+		return w.walkElem(i+1, v.arr()[j], j)
 	}
 	return true
 }
@@ -299,8 +477,7 @@ type sliceSelector struct {
 }
 
 // apply implements RFC 9535 Section 2.3.4.2.2.
-func (s *sliceSelector) apply(w *walker, i int, n Node) bool {
-	v := n.Value
+func (s *sliceSelector) apply(w *walker, i int, v *Value) bool {
 	if v.kind != jsontext.KindBeginArray || s.step == 0 {
 		return true
 	}
@@ -309,7 +486,7 @@ func (s *sliceSelector) apply(w *walker, i int, n Node) bool {
 	if s.step > 0 {
 		lower, upper := s.bounds(length)
 		for j := lower; j < upper; j += s.step {
-			if !w.walk(i+1, Node{Value: elems[j], loc: n.loc.elem(int(j))}) {
+			if !w.walkElem(i+1, elems[j], int(j)) {
 				return false
 			}
 		}
@@ -332,7 +509,7 @@ func (s *sliceSelector) apply(w *walker, i int, n Node) bool {
 	upper := min(max(nStart, -1), length-1)
 	lower := min(max(nEnd, -1), length-1)
 	for j := upper; lower < j; j += s.step {
-		if !w.walk(i+1, Node{Value: elems[j], loc: n.loc.elem(int(j))}) {
+		if !w.walkElem(i+1, elems[j], int(j)) {
 			return false
 		}
 	}
@@ -360,17 +537,17 @@ func (s *sliceSelector) bounds(length int64) (lower, upper int64) {
 
 type filterSelector struct{ expr logicalExpr }
 
-func (s *filterSelector) apply(w *walker, i int, n Node) bool {
-	switch v := n.Value; v.kind {
+func (s *filterSelector) apply(w *walker, i int, v *Value) bool {
+	switch v.kind {
 	case jsontext.KindBeginArray:
 		for j, e := range v.arr() {
-			if s.expr.test(w.root, e) && !w.walk(i+1, Node{Value: e, loc: n.loc.elem(j)}) {
+			if s.expr.test(w.root, e) && !w.walkElem(i+1, e, j) {
 				return false
 			}
 		}
 	case jsontext.KindBeginObject:
 		for _, m := range v.obj().members {
-			if s.expr.test(w.root, m.Value) && !w.walk(i+1, Node{Value: m.Value, loc: n.loc.child(m.Name)}) {
+			if s.expr.test(w.root, m.Value) && !w.walkName(i+1, m.Value, m.Name) {
 				return false
 			}
 		}

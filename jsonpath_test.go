@@ -153,6 +153,151 @@ func TestPaths(t *testing.T) {
 			t.Errorf("Pointer = %q, want %q", got, want)
 		}
 	}
+
+	// The location of a node points into a chunk of locations (see locArena),
+	// and its parents may live in earlier chunks: the paths must be the same
+	// as the ones built from the chain.
+	elems := make([]*Value, 500)
+	for i := range elems {
+		elems[i] = Object(Member{"a", Array(Int(int64(i)), Object(Member{"b", Int(1)}))})
+	}
+	nodes := MustParse(`$[*].a[1].b`).Query(Array(elems...))
+	if len(nodes) != len(elems) {
+		t.Fatalf("got %d nodes, want %d", len(nodes), len(elems))
+	}
+	for _, n := range nodes {
+		if got, want := n.NormalizedPath(), referencePath(n.loc); got != want {
+			t.Errorf("NormalizedPath = %q, want %q", got, want)
+		}
+		if got, want := n.Pointer(), referencePointer(n.loc); got != want {
+			t.Errorf("Pointer = %q, want %q", got, want)
+		}
+	}
+
+	// A descendant segment creates the locations of its results only, when a
+	// node is emitted (see walker.lazy): a path must still be the same as the
+	// one of the same node selected without a descendant segment.
+	deep := mustParseJSON(t, []byte(`{"a":{"b":{"c":[1,2,{"d":3,"e":[{"d":4}]}]}}}`))
+	lazy := MustParse(`$..d`).Query(deep)
+	if len(lazy) != 2 {
+		t.Fatalf("$..d returned %d nodes, want 2", len(lazy))
+	}
+	for _, n := range lazy {
+		if got, want := n.NormalizedPath(), referencePath(n.loc); got != want {
+			t.Errorf("NormalizedPath = %q, want %q", got, want)
+		}
+		if got, want := n.Pointer(), referencePointer(n.loc); got != want {
+			t.Errorf("Pointer = %q, want %q", got, want)
+		}
+	}
+	eager := MustParse(`$.a.b.c[2].d`).Query(deep)
+	if len(eager) != 1 {
+		t.Fatalf("$.a.b.c[2].d returned %d nodes, want 1", len(eager))
+	}
+	if got, want := lazy[0].NormalizedPath(), eager[0].NormalizedPath(); got != want {
+		t.Errorf("descendant segment path = %q, want %q", got, want)
+	}
+}
+
+// TestStaticPaths checks the paths of the nodes selected by a query whose path
+// is built by the parser (only names and non-negative indexes), by comparing
+// them with the paths the evaluator builds for the same node when the query is
+// made non-singular by a descendant segment.
+func TestStaticPaths(t *testing.T) {
+	doc := mustParseJSON(t, []byte(`{"a":[{"x'\\y\u0001/~":[{"it's":[{"~/":1}]}]}]}`))
+	for _, tt := range []struct{ static, walked string }{
+		{`$.a[0]`, `$..a[0]`},
+		{`$.a[0]['x\'\\y\u0001/~']`, `$..a[0]['x\'\\y\u0001/~']`},
+		{
+			`$.a[0]['x\'\\y\u0001/~'][0]["it's"][0]['~/']`,
+			`$..a[0]['x\'\\y\u0001/~'][0]["it's"][0]['~/']`,
+		},
+	} {
+		static, walked := MustParse(tt.static).Query(doc), MustParse(tt.walked).Query(doc)
+		if len(static) != 1 || len(walked) != 1 {
+			t.Fatalf("%s: got %d and %d nodes", tt.static, len(static), len(walked))
+		}
+		if !static[0].Value.Equal(walked[0].Value) {
+			t.Errorf("%s: value = %v, want %v", tt.static, static[0].Value, walked[0].Value)
+		}
+		if got, want := static[0].NormalizedPath(), walked[0].NormalizedPath(); got != want {
+			t.Errorf("%s: NormalizedPath = %q, want %q", tt.static, got, want)
+		}
+		if got, want := static[0].Pointer(), walked[0].Pointer(); got != want {
+			t.Errorf("%s: Pointer = %q, want %q", tt.static, got, want)
+		}
+	}
+
+	// A negative index is resolved against the length of the array, so its path
+	// depends on the document and is not precomputed.
+	array := mustParseJSON(t, []byte(`{"a":[1,2,3]}`))
+	if got, want := MustParse(`$.a[-1]`).Query(array)[0].NormalizedPath(), `$['a'][2]`; got != want {
+		t.Errorf("negative index: NormalizedPath = %q, want %q", got, want)
+	}
+
+	// Selecting nothing is not an error, and yields no node.
+	if got := MustParse(`$.a[0].missing`).Query(doc); len(got) != 0 {
+		t.Errorf("got %d nodes, want 0", len(got))
+	}
+
+	// The path is built once, by the parser: evaluating the query allocates
+	// only the nodelist.
+	p := MustParse(`$.a[0]['x\'\\y\u0001/~'][0]["it's"][0]['~/']`)
+	if n := testing.AllocsPerRun(100, func() { p.Query(doc) }); n > 1 {
+		t.Errorf("Query allocated %v times, want at most 1", n)
+	}
+}
+
+// TestQueryInto checks that QueryInto appends to the given nodelist and that a
+// buffer reused across evaluations gives the same results as Query.
+func TestQueryInto(t *testing.T) {
+	doc := mustParseJSON(t, []byte(`{"a":[{"b":1},{"b":2}],"c":{"b":3}}`))
+	p := MustParse(`$..b`)
+	want := p.Query(doc)
+	if len(want) != 3 {
+		t.Fatalf("got %d nodes, want 3", len(want))
+	}
+
+	if got := p.QueryInto(doc, nil); len(got) != 3 {
+		t.Errorf("QueryInto(nil) returned %d nodes, want 3", len(got))
+	}
+	if got := p.QueryInto(doc, want); len(got) != 6 {
+		t.Errorf("QueryInto(dst) returned %d nodes, want the 3 results appended to the 3 in dst", len(got))
+	}
+
+	// Reusing a buffer overwrites the previous results with the same ones.
+	buf := make(NodeList, 0, len(want))
+	for range 2 {
+		buf = p.QueryInto(doc, buf[:0])
+		if len(buf) != len(want) {
+			t.Fatalf("QueryInto(dst[:0]) returned %d nodes, want %d", len(buf), len(want))
+		}
+		for i, n := range buf {
+			if n.Value != want[i].Value || n.NormalizedPath() != want[i].NormalizedPath() {
+				t.Fatalf("node %d = %v %q, want %v %q",
+					i, n.Value, n.NormalizedPath(), want[i].Value, want[i].NormalizedPath())
+			}
+		}
+	}
+
+	// A nil root selects nothing and leaves dst untouched.
+	if got := p.QueryInto(nil, buf); len(got) != len(buf) {
+		t.Errorf("QueryInto(nil root) returned %d nodes, want %d", len(got), len(buf))
+	}
+
+	// A buffer that is large enough is reused, so a singular query allocates
+	// nothing at all.
+	q := MustParse(`$.c.b`)
+	one := make(NodeList, 0, 1)
+	if n := testing.AllocsPerRun(100, func() { one = q.QueryInto(doc, one[:0]) }); n != 0 {
+		t.Errorf("QueryInto with a reusable buffer allocated %v times, want 0", n)
+	}
+	if len(one) != 1 {
+		t.Fatalf("got %d nodes, want 1", len(one))
+	}
+	if got, want := one[0].NormalizedPath(), `$['c']['b']`; got != want {
+		t.Errorf("NormalizedPath = %q, want %q", got, want)
+	}
 }
 
 func TestSyntaxErrors(t *testing.T) {

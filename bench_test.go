@@ -35,6 +35,81 @@ func BenchmarkQuery(b *testing.B) {
 	})
 }
 
+// BenchmarkDescendant compares the cost of tracking node locations (Query)
+// with collecting values only (QueryValues) on queries whose descendant segment
+// visits many nodes but selects few of them: those are the queries that a
+// lazily created path helps, since a location is then only created for the
+// nodes on the path of a result.
+func BenchmarkDescendant(b *testing.B) {
+	for _, tt := range []struct {
+		name, query string
+	}{
+		{"Filter", `$..[?@.price == 99].id`}, // few results out of every visited node
+		{"Name", `$..id`},                    // every visited node can have a result below it
+		{"Wildcard", `$..*`},                 // every visited node is a result
+	} {
+		p, doc := benchParsed(b, tt.query)
+		b.Run(tt.name+"/Query", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				p.Query(doc)
+			}
+		})
+		b.Run(tt.name+"/QueryValues", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				p.QueryValues(doc)
+			}
+		})
+	}
+}
+
+// BenchmarkQueryInto measures reusing one nodelist buffer, which removes the
+// growth of the nodelist from what a query that selects many nodes allocates.
+// The buffer is sized like the result, as a caller that runs the query in a
+// loop would end up with after the first evaluation.
+func BenchmarkQueryInto(b *testing.B) {
+	p, doc := benchParsed(b, `$.items[*].id`)
+	buf := make(NodeList, 0, 20000)
+	b.ReportAllocs()
+	for b.Loop() {
+		buf = p.QueryInto(doc, buf[:0])
+	}
+}
+
+// BenchmarkQueryFew measures a query that selects a few nodes, which is the
+// common case of a query with a limit or a narrow filter. It guards against the
+// path tracking reserving a whole chunk of locations (see locArena) for a
+// handful of nodes.
+func BenchmarkQueryFew(b *testing.B) {
+	p, doc := benchParsed(b, `$.items[0:10].id`)
+	b.ReportAllocs()
+	for b.Loop() {
+		p.Query(doc)
+	}
+}
+
+// BenchmarkQuerySingular measures a singular query of names and indexes, whose
+// path the parser builds once: no location is allocated per node.
+func BenchmarkQuerySingular(b *testing.B) {
+	p, doc := benchParsed(b, `$.items[1000].id`)
+	b.Run("Query", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			p.Query(doc)
+		}
+	})
+	b.Run("NormalizedPath", func(b *testing.B) {
+		nodes := p.Query(doc)
+		b.ReportAllocs()
+		for b.Loop() {
+			for _, n := range nodes {
+				_ = n.NormalizedPath()
+			}
+		}
+	})
+}
+
 // BenchmarkFilterExpr exercises the filter itself: a comparison, the built-in
 // match() with a literal pattern, a non-singular existence test and count().
 func BenchmarkFilterExpr(b *testing.B) {
