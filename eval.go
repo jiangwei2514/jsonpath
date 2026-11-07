@@ -5,10 +5,6 @@ import "encoding/json/jsontext"
 // This file contains the compiled representation of a JSONPath query and its
 // evaluation semantics (RFC 9535 Section 2).
 
-type evalCtx struct {
-	root *Value
-}
-
 // query is a jsonpath-query ($...) or a rel-query (@...).
 type query struct {
 	relative bool
@@ -31,21 +27,21 @@ func (q *query) isSingular() bool {
 }
 
 // start returns the value q is applied to: the root, or cur for a rel-query.
-func (q *query) start(ctx *evalCtx, cur *Value) *Value {
+func (q *query) start(root, cur *Value) *Value {
 	if q.relative {
 		return cur
 	}
-	return ctx.root
+	return root
 }
 
 // collect evaluates q and returns the first limit result nodes, or all of
 // them if limit is 0. Evaluation stops as soon as limit nodes are found.
-func (q *query) collect(ctx *evalCtx, cur *Value, loc *location, limit int) NodeList {
+func (q *query) collect(root, cur *Value, loc *location, limit int) NodeList {
 	if len(q.segments) == 0 {
-		return NodeList{{Value: q.start(ctx, cur), loc: loc}}
+		return NodeList{{Value: q.start(root, cur), loc: loc}}
 	}
-	w := walker{ctx: ctx, segs: q.segments, limit: limit}
-	w.walk(0, Node{Value: q.start(ctx, cur), loc: loc})
+	w := walker{root: root, segs: q.segments, limit: limit}
+	w.walk(0, Node{Value: q.start(root, cur), loc: loc})
 	return w.out
 }
 
@@ -58,7 +54,7 @@ func (q *query) collect(ctx *evalCtx, cur *Value, loc *location, limit int) Node
 // one. It avoids materializing intermediate nodelists, and evaluation can
 // stop as soon as enough results are found.
 type walker struct {
-	ctx  *evalCtx
+	root *Value // used by absolute queries inside filters
 	segs []*segment
 	// yield receives the result nodes and returns false to stop. If yield is
 	// nil, result nodes are appended to out until it holds limit nodes (0
@@ -82,8 +78,8 @@ func (w *walker) walk(i int, n Node) bool {
 }
 
 // evalSingular evaluates a singular query, returning nil for Nothing.
-func (q *query) evalSingular(ctx *evalCtx, cur *Value) *Value {
-	v := q.start(ctx, cur)
+func (q *query) evalSingular(root, cur *Value) *Value {
+	v := q.start(root, cur)
 	for _, seg := range q.segments {
 		switch s := seg.selectors[0].(type) {
 		case *nameSelector:
@@ -291,13 +287,13 @@ func (s *filterSelector) apply(w *walker, i int, n Node) bool {
 	switch v := n.Value; v.kind {
 	case jsontext.KindBeginArray:
 		for j, e := range v.arr() {
-			if s.expr.test(w.ctx, e) && !w.walk(i+1, Node{Value: e, loc: n.loc.elem(j)}) {
+			if s.expr.test(w.root, e) && !w.walk(i+1, Node{Value: e, loc: n.loc.elem(j)}) {
 				return false
 			}
 		}
 	case jsontext.KindBeginObject:
 		for _, m := range v.obj().members {
-			if s.expr.test(w.ctx, m.Value) && !w.walk(i+1, Node{Value: m.Value, loc: n.loc.child(m.Name)}) {
+			if s.expr.test(w.root, m.Value) && !w.walk(i+1, Node{Value: m.Value, loc: n.loc.child(m.Name)}) {
 				return false
 			}
 		}
@@ -307,14 +303,14 @@ func (s *filterSelector) apply(w *walker, i int, n Node) bool {
 
 // logicalExpr is an expression of LogicalType.
 type logicalExpr interface {
-	test(ctx *evalCtx, cur *Value) bool
+	test(root, cur *Value) bool
 }
 
 type orExpr []logicalExpr
 
-func (e orExpr) test(ctx *evalCtx, cur *Value) bool {
+func (e orExpr) test(root, cur *Value) bool {
 	for _, x := range e {
-		if x.test(ctx, cur) {
+		if x.test(root, cur) {
 			return true
 		}
 	}
@@ -323,9 +319,9 @@ func (e orExpr) test(ctx *evalCtx, cur *Value) bool {
 
 type andExpr []logicalExpr
 
-func (e andExpr) test(ctx *evalCtx, cur *Value) bool {
+func (e andExpr) test(root, cur *Value) bool {
 	for _, x := range e {
-		if !x.test(ctx, cur) {
+		if !x.test(root, cur) {
 			return false
 		}
 	}
@@ -334,7 +330,7 @@ func (e andExpr) test(ctx *evalCtx, cur *Value) bool {
 
 type notExpr struct{ x logicalExpr }
 
-func (e notExpr) test(ctx *evalCtx, cur *Value) bool { return !e.x.test(ctx, cur) }
+func (e notExpr) test(root, cur *Value) bool { return !e.x.test(root, cur) }
 
 // existsExpr is a test expression on a filter query: true iff the resulting
 // nodelist is non-empty. Evaluation stops at the first node.
@@ -343,24 +339,24 @@ type existsExpr struct {
 	singular bool
 }
 
-func (e existsExpr) test(ctx *evalCtx, cur *Value) bool {
+func (e existsExpr) test(root, cur *Value) bool {
 	if e.singular {
-		return e.q.evalSingular(ctx, cur) != nil
+		return e.q.evalSingular(root, cur) != nil
 	}
-	return len(e.q.collect(ctx, cur, nil, 1)) > 0
+	return len(e.q.collect(root, cur, nil, 1)) > 0
 }
 
 type funcLogicalExpr struct{ call *funcCall }
 
-func (e funcLogicalExpr) test(ctx *evalCtx, cur *Value) bool {
-	b, _ := e.call.invoke(ctx, cur).(bool)
+func (e funcLogicalExpr) test(root, cur *Value) bool {
+	b, _ := e.call.invoke(root, cur).(bool)
 	return b
 }
 
 type funcExistsExpr struct{ call *funcCall }
 
-func (e funcExistsExpr) test(ctx *evalCtx, cur *Value) bool {
-	l, _ := e.call.invoke(ctx, cur).(NodeList)
+func (e funcExistsExpr) test(root, cur *Value) bool {
+	l, _ := e.call.invoke(root, cur).(NodeList)
 	return len(l) > 0
 }
 
@@ -381,8 +377,8 @@ type compareExpr struct {
 }
 
 // test implements RFC 9535 Section 2.3.5.2.2.
-func (e compareExpr) test(ctx *evalCtx, cur *Value) bool {
-	l, r := e.left.value(ctx, cur), e.right.value(ctx, cur)
+func (e compareExpr) test(root, cur *Value) bool {
+	l, r := e.left.value(root, cur), e.right.value(root, cur)
 	switch e.op {
 	case opEq:
 		return l.Equal(r)
@@ -416,41 +412,41 @@ func less(a, b *Value) bool {
 
 // valueExpr is an expression of ValueType; nil denotes Nothing.
 type valueExpr interface {
-	value(ctx *evalCtx, cur *Value) *Value
+	value(root, cur *Value) *Value
 }
 
 type literalExpr struct{ v *Value }
 
-func (e literalExpr) value(*evalCtx, *Value) *Value { return e.v }
+func (e literalExpr) value(_, _ *Value) *Value { return e.v }
 
 type singularQueryExpr struct{ q *query }
 
-func (e singularQueryExpr) value(ctx *evalCtx, cur *Value) *Value {
-	return e.q.evalSingular(ctx, cur)
+func (e singularQueryExpr) value(root, cur *Value) *Value {
+	return e.q.evalSingular(root, cur)
 }
 
 type funcValueExpr struct{ call *funcCall }
 
-func (e funcValueExpr) value(ctx *evalCtx, cur *Value) *Value {
-	v, _ := e.call.invoke(ctx, cur).(*Value)
+func (e funcValueExpr) value(root, cur *Value) *Value {
+	v, _ := e.call.invoke(root, cur).(*Value)
 	return v
 }
 
 // nodesExpr is an expression of NodesType.
 type nodesExpr interface {
-	nodes(ctx *evalCtx, cur *Value) NodeList
+	nodes(root, cur *Value) NodeList
 }
 
 type queryNodesExpr struct{ q *query }
 
-func (e queryNodesExpr) nodes(ctx *evalCtx, cur *Value) NodeList {
-	return e.q.collect(ctx, cur, nil, 0)
+func (e queryNodesExpr) nodes(root, cur *Value) NodeList {
+	return e.q.collect(root, cur, nil, 0)
 }
 
 type funcNodesExpr struct{ call *funcCall }
 
-func (e funcNodesExpr) nodes(ctx *evalCtx, cur *Value) NodeList {
-	l, _ := e.call.invoke(ctx, cur).(NodeList)
+func (e funcNodesExpr) nodes(root, cur *Value) NodeList {
+	l, _ := e.call.invoke(root, cur).(NodeList)
 	return l
 }
 
@@ -467,16 +463,16 @@ type funcCall struct {
 	args []funcArg
 }
 
-func (c *funcCall) invoke(ctx *evalCtx, cur *Value) any {
+func (c *funcCall) invoke(root, cur *Value) any {
 	args := make([]any, len(c.args))
 	for i, a := range c.args {
 		switch a.typ {
 		case ValueType:
-			args[i] = a.value.value(ctx, cur)
+			args[i] = a.value.value(root, cur)
 		case LogicalType:
-			args[i] = a.logical.test(ctx, cur)
+			args[i] = a.logical.test(root, cur)
 		case NodesType:
-			args[i] = a.nodes.nodes(ctx, cur)
+			args[i] = a.nodes.nodes(root, cur)
 		}
 	}
 	return c.fn.checkResult(c.fn.Call(args))

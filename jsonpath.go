@@ -117,7 +117,7 @@ func (p *Path) collect(root *Value, loc *location, limit int) NodeList {
 	if root == nil {
 		return nil
 	}
-	return p.q.collect(&evalCtx{root: root}, root, loc, limit)
+	return p.q.collect(root, root, loc, limit)
 }
 
 // QueryJSON parses data as JSON (see [ParseJSON]) and applies the query to

@@ -127,7 +127,6 @@ type streamer struct {
 	vd      valueDecoder // reused for every value materialized from dec
 	segs    []*segment
 	prefix  int
-	ctx     evalCtx
 	rest    walker // evaluates the segments after the prefix in memory
 	yield   func(Node, error) bool
 	stopped bool // the consumer stopped the iteration
@@ -136,7 +135,7 @@ type streamer struct {
 
 func (p *Path) newStreamer(dec *jsontext.Decoder, yield func(Node, error) bool) *streamer {
 	s := &streamer{dec: dec, segs: p.q.segments, prefix: p.streamPrefix, yield: yield}
-	s.rest = walker{ctx: &s.ctx, segs: s.segs, yield: s.yieldNode}
+	s.rest = walker{segs: s.segs, yield: s.yieldNode}
 	return s
 }
 
@@ -196,7 +195,7 @@ func (s *streamer) value(i int, loc *location) bool {
 			return s.fail(err)
 		}
 		if i == 0 {
-			s.ctx.root = v
+			s.rest.root = v
 		}
 		return s.emit(v, loc, i)
 	}
@@ -225,7 +224,7 @@ func (s *streamer) child(i int, sel selector, loc *location) bool {
 		if err != nil {
 			return s.fail(err)
 		}
-		if !f.expr.test(&s.ctx, v) {
+		if !f.expr.test(s.rest.root, v) {
 			return true
 		}
 		return s.emit(v, loc, i+1)
