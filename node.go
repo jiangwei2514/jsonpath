@@ -2,7 +2,6 @@ package jsonpath
 
 import (
 	"encoding/json/jsontext"
-	"strconv"
 	"unicode/utf8"
 )
 
@@ -37,34 +36,40 @@ func (l *location) elem(i int) *location {
 	return &location{parent: l, index: i}
 }
 
-func (l *location) steps() []*location {
-	var s []*location
-	for ; l != nil && l.parent != nil; l = l.parent {
-		s = append(s, l)
-	}
-	for i, j := 0, len(s)-1; i < j; i, j = i+1, j-1 {
-		s[i], s[j] = s[j], s[i]
-	}
-	return s
-}
-
 // NormalizedPath returns the Normalized Path (RFC 9535 Section 2.7) of the
 // node, such as $['store']['book'][0]. It returns "" if the location of the
 // node is not tracked (nodes passed to function extensions).
+//
+// The path is written backwards into a buffer of the exact size: the steps
+// are stored from the node up to the root, so building it front to back would
+// need an intermediate slice of steps.
 func (n Node) NormalizedPath() string {
 	if n.loc == nil {
 		return ""
 	}
-	b := []byte{'$'}
-	for _, s := range n.loc.steps() {
-		if s.isName {
-			b = appendNormalizedName(b, s.name)
+	size := 1 // '$'
+	for l := n.loc; l != nil && l.parent != nil; l = l.parent {
+		if l.isName {
+			size += normalizedNameLen(l.name)
 		} else {
-			b = append(b, '[')
-			b = strconv.AppendInt(b, int64(s.index), 10)
-			b = append(b, ']')
+			size += 2 + intLen(l.index)
 		}
 	}
+	b := make([]byte, size)
+	for l, end := n.loc, size; l != nil && l.parent != nil; l = l.parent {
+		if l.isName {
+			start := end - normalizedNameLen(l.name)
+			appendNormalizedName(b[:start], l.name)
+			end = start
+		} else {
+			start := end - 2 - intLen(l.index)
+			b[start] = '['
+			writeInt(b[start+1:end-1], l.index)
+			b[end-1] = ']'
+			end = start
+		}
+	}
+	b[0] = '$'
 	return string(b)
 }
 
@@ -72,18 +77,103 @@ func (n Node) NormalizedPath() string {
 // It returns "" both for the root node and for untracked locations; use
 // [Node.NormalizedPath], which returns "$" for the root, to tell them apart.
 func (n Node) Pointer() jsontext.Pointer {
-	var p jsontext.Pointer
 	if n.loc == nil {
-		return p
+		return ""
 	}
-	for _, s := range n.loc.steps() {
-		if s.isName {
-			p = p.AppendToken(s.name)
+	size := 0
+	for l := n.loc; l != nil && l.parent != nil; l = l.parent {
+		if l.isName {
+			size += pointerTokenLen(l.name)
 		} else {
-			p = p.AppendToken(strconv.Itoa(s.index))
+			size += 1 + intLen(l.index)
 		}
 	}
-	return p
+	if size == 0 {
+		return ""
+	}
+	b := make([]byte, size)
+	for l, end := n.loc, size; l != nil && l.parent != nil; l = l.parent {
+		if l.isName {
+			start := end - pointerTokenLen(l.name)
+			appendPointerToken(b[:start], l.name)
+			end = start
+		} else {
+			start := end - 1 - intLen(l.index)
+			b[start] = '/'
+			writeInt(b[start+1:end], l.index)
+			end = start
+		}
+	}
+	return jsontext.Pointer(b)
+}
+
+// intLen returns the number of decimal digits of a non-negative index.
+func intLen(i int) int {
+	n := 1
+	for ; i >= 10; i /= 10 {
+		n++
+	}
+	return n
+}
+
+// writeInt writes the decimal digits of i into dst, which must have exactly
+// intLen(i) bytes, without allocating.
+func writeInt(dst []byte, i int) {
+	for j := len(dst) - 1; j >= 0; j-- {
+		dst[j] = byte('0' + i%10)
+		i /= 10
+	}
+}
+
+// normalizedNameLen returns the number of bytes appendNormalizedName writes
+// for name. The two functions must agree.
+func normalizedNameLen(name string) int {
+	n := 4 // [' ']
+	for i := 0; i < len(name); {
+		r, size := utf8.DecodeRuneInString(name[i:])
+		switch r {
+		case '\b', '\f', '\n', '\r', '\t', '\'', '\\':
+			n += 2
+		default:
+			if r < 0x20 {
+				n += 6 // \u00XX
+			} else {
+				n += size
+			}
+		}
+		i += size
+	}
+	return n
+}
+
+// pointerTokenLen returns the number of bytes appendPointerToken writes for
+// name: a leading '/' and the escapes of RFC 6901 Section 3.
+func pointerTokenLen(name string) int {
+	n := 1
+	for _, r := range name {
+		if r == '~' || r == '/' {
+			n += 2
+		} else {
+			n += utf8.RuneLen(r) // invalid UTF-8 decodes to RuneError, 3 bytes
+		}
+	}
+	return n
+}
+
+// appendPointerToken appends the JSON Pointer token of name, which is what
+// [jsontext.Pointer.AppendToken] does.
+func appendPointerToken(b []byte, name string) {
+	b = append(b, '/')
+	for _, r := range name {
+		switch r {
+		case '~':
+			b = append(b, '~', '0')
+		case '/':
+			b = append(b, '~', '1')
+		default:
+			b = utf8.AppendRune(b, r)
+		}
+	}
 }
 
 func appendNormalizedName(b []byte, name string) []byte {

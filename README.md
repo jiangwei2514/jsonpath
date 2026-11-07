@@ -72,7 +72,7 @@ $[1] {"name":"bob"}
 
 ## 性能与 API 选择
 
-解码几乎总是主要开销：236 KB、2000 个对象的文档，`ParseJSON` 约 3.3 ms，而一次查询只要 0.07~0.3 ms。所以先选对 API，再谈优化：
+解码几乎总是主要开销：2.25 MiB、20000 个对象的文档，`ParseJSON` 约 21 ms（338160 allocs），而一次查询只要 0.75~2.4 ms。所以先选对 API，再谈优化：
 
 | 场景 | 推荐用法 | 说明 |
 | --- | --- | --- |
@@ -82,15 +82,13 @@ $[1] {"name":"bob"}
 | 大文档，只关心其中少量字段 | `p.Stream(r)` | 不构建整棵 `Value` 树，内存与文档大小无关；其他实现都做不到 |
 | 同一文档想查询多次 | 先 `ParseJSON`，再反复 `QueryValues` | 解码只做一次；此时 `Stream` 反而更慢 |
 
-实测（236 KB、2000 个对象；只算查询，文档已解析；中位数）：
+实测（2.25 MiB、20000 个对象；只算查询，文档已解析；`go test -bench`，见 `bench_test.go`）：
 
 ```text
-$..author               Query 0.99 ms / 20020 allocs  →  QueryValues 0.26 ms / 15 allocs
-$.store.book[*].author  Query 0.30 ms /  4016 allocs  →  QueryValues 0.12 ms / 15 allocs
-$.store.book[0].title   Query 0.33 µs /     6 allocs  →  QueryValues 0.19 µs /  3 allocs
+$.items[*].id   Query 2.3 ms / 40022 allocs / 3.5 MB  →  QueryValues 0.8 ms / 21 allocs / 761 KB
 ```
 
-2.25 MiB（20000 个对象）取全部 author：`QueryJSON` 33.7 ms / 17.4 MB，`Stream` 14.2 ms / 2.65 MB。
+路径不是免费的：20000 个结果全部取 `NormalizedPath()` 要 2.4 ms / 20000 allocs，取 `Pointer()` 要 2.0 ms / 20000 allocs。
 
 ## 流式查询（本库独有）
 
@@ -107,7 +105,7 @@ $.store.book[0].title   Query 0.33 µs /     6 allocs  →  QueryValues 0.19 µs
 | 每条结果带 NormalizedPath / Pointer | 是 | 否（只有字节偏移 `Index`） | 不全是 |
 | 提前结束并停止读取 | 是 | 是（但文档已在内存） | 否（文档已读完） |
 
-**实测收益**：236 KB 的文档取 `.store.book[*].author`，`QueryJSON` 需要 3.95 ms / 1.7 MB，`Stream` 只要 1.34 ms / 274 KB；只取 `$.store.book[0].title` 则是 3.46 ms / 1.4 MB 对 0.75 ms / 10 KB。2.25 MiB 的文档取全部 author，`QueryJSON` 33.7 ms / 17.4 MB，`Stream` 14.2 ms / 2.65 MB，而且差距随文档变大继续拉大。如果同一个文档还要查询多次，则应该先 `ParseJSON` 再反复查询，`Stream` 会重新读一遍。
+**实测收益**（`BenchmarkFilter`，2.25 MiB、20000 个对象，取 `$.items[?@.price == 99].id`）：`QueryJSON` 需要 22 ms / 10.9 MB，`Stream` 只要 14 ms / 4.3 MB，而且差距随文档变大继续拉大。如果同一个文档还要查询多次，则应该先 `ParseJSON` 再反复查询，`Stream` 会重新读一遍。
 
 单个 JSON 文档（例如大文件）。这里沿用上面「用法」中的 `p` 和 `data`，实际使用时可以直接传入 `*os.File`：
 

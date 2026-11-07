@@ -86,6 +86,75 @@ func TestLocations(t *testing.T) {
 	}
 }
 
+// referencePath and referencePointer build the paths of a location the direct
+// way: collect the steps, then append them from the root down. They are the
+// reference for Node.NormalizedPath and Node.Pointer, which fill the buffer
+// backwards to avoid the intermediate slice of steps.
+func referencePath(l *location) string {
+	var steps []*location
+	for ; l != nil && l.parent != nil; l = l.parent {
+		steps = append(steps, l)
+	}
+	slices.Reverse(steps)
+	b := []byte{'$'}
+	for _, s := range steps {
+		if s.isName {
+			b = appendNormalizedName(b, s.name)
+		} else {
+			b = append(b, '[')
+			b = strconv.AppendInt(b, int64(s.index), 10)
+			b = append(b, ']')
+		}
+	}
+	return string(b)
+}
+
+func referencePointer(l *location) jsontext.Pointer {
+	var steps []*location
+	for ; l != nil && l.parent != nil; l = l.parent {
+		steps = append(steps, l)
+	}
+	slices.Reverse(steps)
+	var p jsontext.Pointer
+	for _, s := range steps {
+		if s.isName {
+			p = p.AppendToken(s.name)
+		} else {
+			p = p.AppendToken(strconv.Itoa(s.index))
+		}
+	}
+	return p
+}
+
+// TestPaths checks NormalizedPath and Pointer for names that need escaping and
+// for deeply nested nodes, against the direct construction of the same paths.
+func TestPaths(t *testing.T) {
+	names := []string{
+		"", "a", "a b", "it's", `a\b`, `a"b`, "a\tb", "a\nb", "a\rb", "a\bb", "a\fb",
+		"a\x00b", "a\x1fb", "~", "/", "~/", "a~b/c", "héllo", "日本語", "𝄞",
+		"\xff", "a\xffb", "\ufffd",
+	}
+	for _, name := range names {
+		n := MustParse(`$.*`).Query(Object(Member{name, Int(1)}))[0]
+		if got, want := n.NormalizedPath(), referencePath(n.loc); got != want {
+			t.Errorf("NormalizedPath(%q) = %q, want %q", name, got, want)
+		}
+		if got, want := n.Pointer(), referencePointer(n.loc); got != want {
+			t.Errorf("Pointer(%q) = %q, want %q", name, got, want)
+		}
+	}
+
+	doc := mustParseJSON(t, []byte(`{"a":[{"b~c":[{"d/e":1},{"it's":[[]]}]}],"\u0001x":{"\ud83d\ude00":true}}`))
+	for _, n := range MustParse(`$..*`).Query(doc) {
+		if got, want := n.NormalizedPath(), referencePath(n.loc); got != want {
+			t.Errorf("NormalizedPath = %q, want %q", got, want)
+		}
+		if got, want := n.Pointer(), referencePointer(n.loc); got != want {
+			t.Errorf("Pointer = %q, want %q", got, want)
+		}
+	}
+}
+
 func TestSyntaxErrors(t *testing.T) {
 	for _, q := range []string{
 		``, `@`, `$.`, `$..`, `$[`, `$[01]`, `$[-0]`, `$[9007199254740992]`,
@@ -134,6 +203,80 @@ func TestCustomFunction(t *testing.T) {
 	}
 	if _, err := Parse(`$[?upper(@.name)]`); err == nil {
 		t.Error("default parser accepted unknown function")
+	}
+}
+
+// TestFunctionNodesType covers function extensions with a NodesType result:
+// as a test expression, as an argument of count() and value(), and as the
+// source of the nodes passed to a function.
+func TestFunctionNodesType(t *testing.T) {
+	p := NewParser()
+	if err := p.Register(&Function{
+		Name:   "twice",
+		Params: []Type{NodesType},
+		Result: NodesType,
+		Call: func(args []any) any {
+			l, _ := args[0].(NodeList)
+			return append(l, l...) // every node twice
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	doc := mustParseJSON(t, []byte(`[10,20]`))
+	for _, tt := range []struct {
+		query string
+		want  int
+	}{
+		{`$[?twice(@)]`, 2},              // funcExistsExpr: non-empty nodelist
+		{`$[?count(twice(@)) == 2]`, 2},  // NodesType result as count() argument
+		{`$[?count(twice(@)) == 4]`, 0},  //
+		{`$[?value(@) == 10]`, 1},        // query as value() argument: one node
+		{`$[?value(twice(@)) == 10]`, 0}, // two nodes: Nothing
+	} {
+		if got := len(p.MustParse(tt.query).QueryValues(doc)); got != tt.want {
+			t.Errorf("%s selected %d nodes, want %d", tt.query, got, tt.want)
+		}
+	}
+}
+
+// TestMatchPattern covers match() and search() with a literal pattern, which
+// is compiled at parse time, and with a pattern computed at run time.
+func TestMatchPattern(t *testing.T) {
+	doc := mustParseJSON(t, []byte(`["abc","a.c","x"]`))
+	for _, tt := range []struct {
+		query string
+		want  string
+	}{
+		{`$[?match(@, 'a.c')]`, `["abc","a.c"]`},
+		{`$[?search(@, 'b')]`, `["abc"]`},
+		{`$[?match(@, '(')]`, `[]`}, // invalid I-Regexp never matches
+		{`$[?search(@, '\\d')]`, `[]`},
+	} {
+		if got := Array(MustParse(tt.query).QueryValues(doc)...).String(); got != tt.want {
+			t.Errorf("%s = %s, want %s", tt.query, got, tt.want)
+		}
+	}
+	// A pattern that is not a literal goes through the regular expression
+	// cache on every evaluation.
+	rows := mustParseJSON(t, []byte(`[{"s":"abc","p":"a.c"},{"s":"xyz","p":"a.c"}]`))
+	if got := Array(MustParse(`$[?match(@.s, @.p)]`).QueryValues(rows)...).String(); got != `[{"s":"abc","p":"a.c"}]` {
+		t.Errorf("dynamic pattern = %s", got)
+	}
+	if got := Array(MustParse(`$[?search(@.s, @.p)]`).QueryValues(rows)...).String(); got != `[{"s":"abc","p":"a.c"}]` {
+		t.Errorf("dynamic search pattern = %s", got)
+	}
+
+	// Replacing a built-in function with a function extension turns the
+	// specialized evaluation off.
+	p := NewParser()
+	if err := p.Register(&Function{
+		Name: "match", Params: []Type{ValueType, ValueType}, Result: LogicalType,
+		Call: func([]any) any { return true },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(p.MustParse(`$[?match(@, 'a.c')]`).QueryValues(doc)); got != 3 {
+		t.Errorf("registered match() selected %d nodes, want 3", got)
 	}
 }
 
@@ -510,15 +653,23 @@ func FuzzValue(f *testing.F) {
 	})
 }
 
-// TestObjectLazyIndex checks that the name index of large objects is built on
+// TestObjectLazyIndex checks that the name index of wide objects is built on
 // the second lookup only, and that lookups agree before and after.
 func TestObjectLazyIndex(t *testing.T) {
-	small := mustParseJSON(t, []byte(`{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8}`))
-	var ms []Member
-	for i, name := range strings.Split("a b c d e f g h i a", " ") {
-		ms = append(ms, Member{name, Int(int64(i + 1))})
+	// small has exactly indexThreshold members and is never indexed.
+	var smallMembers []Member
+	for i := range indexThreshold {
+		smallMembers = append(smallMembers, Member{fmt.Sprintf("k%d", i), Int(int64(i))})
 	}
-	large := Object(ms...) // 10 members, 9 distinct names
+	small := Object(smallMembers...)
+
+	// large has one member more than the threshold, and a duplicate name.
+	var ms []Member
+	for i := range indexThreshold + 1 {
+		ms = append(ms, Member{fmt.Sprintf("k%d", i), Int(int64(i))})
+	}
+	ms = append(ms, Member{"k0", Int(int64(indexThreshold + 1))}) // shadowed by the first
+	large := Object(ms...)
 
 	state := func(v *Value) string {
 		switch p := v.obj().index.Load(); p {
@@ -540,14 +691,14 @@ func TestObjectLazyIndex(t *testing.T) {
 	check(small, "none")
 	check(large, "none")
 	for range 3 {
-		small.Get("h")
+		small.Get(fmt.Sprintf("k%d", indexThreshold-1))
 	}
 	check(small, "none")
 
 	lookups := []struct {
 		name string
 		want *Value
-	}{{"i", Int(9)}, {"a", Int(1)}, {"z", nil}, {"h", Int(8)}}
+	}{{"k1", Int(1)}, {"k0", Int(0)}, {"z", nil}, {"k2", Int(2)}}
 	for i, lk := range lookups {
 		if got := large.Get(lk.name); !got.Equal(lk.want) {
 			t.Errorf("lookup %d: Get(%q) = %v, want %v", i, lk.name, got, lk.want)
@@ -556,10 +707,19 @@ func TestObjectLazyIndex(t *testing.T) {
 			check(large, "scanned")
 		}
 	}
-	check(large, "indexed(9)")
+	check(large, fmt.Sprintf("indexed(%d)", indexThreshold+1))
 
 	// Concurrent first lookups on a shared value must agree.
-	shared := mustParseJSON(t, []byte(`{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9}`))
+	var b strings.Builder
+	b.WriteByte('{')
+	for i := range indexThreshold + 1 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `"k%d":%d`, i, i)
+	}
+	b.WriteByte('}')
+	shared := mustParseJSON(t, []byte(b.String()))
 	done := make(chan bool)
 	for range 8 {
 		go func() {
@@ -575,7 +735,7 @@ func TestObjectLazyIndex(t *testing.T) {
 			t.Error("concurrent Get returned a wrong member")
 		}
 	}
-	check(shared, "indexed(9)")
+	check(shared, fmt.Sprintf("indexed(%d)", indexThreshold+1))
 }
 
 func TestValueEqualDuplicates(t *testing.T) {

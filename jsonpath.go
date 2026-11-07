@@ -102,22 +102,25 @@ func (p *Path) IsSingular() bool { return p.q.isSingular() }
 // Query applies the query to the root value and returns the resulting
 // nodelist. Each node carries its Normalized Path.
 func (p *Path) Query(root *Value) NodeList {
-	return p.collect(root, rootLocation, 0)
+	if root == nil {
+		return nil
+	}
+	return p.q.collect(root, root, rootLocation)
 }
 
 // QueryValues is like [Path.Query] but returns only the values. It does not
 // track node locations and is therefore cheaper.
 func (p *Path) QueryValues(root *Value) []*Value {
-	return p.collect(root, nil, 0).Values()
+	return p.collectValues(root, 0)
 }
 
-// collect evaluates the query on root and returns the first limit nodes, or
-// all nodes if limit is 0.
-func (p *Path) collect(root *Value, loc *location, limit int) NodeList {
+// collectValues evaluates the query on root and returns the values of the
+// first limit nodes, or of all nodes if limit is 0.
+func (p *Path) collectValues(root *Value, limit int) []*Value {
 	if root == nil {
 		return nil
 	}
-	return p.q.collect(root, root, loc, limit)
+	return p.q.collectValues(root, root, limit)
 }
 
 // QueryJSON parses data as JSON (see [ParseJSON]) and applies the query to
@@ -142,11 +145,11 @@ var ErrMultipleMatches = errors.New("jsonpath: query selected more than one node
 // has several nodes. A singular query (see [Path.IsSingular]) never returns
 // ErrMultipleMatches. Evaluation stops at the second node.
 func (p *Path) QueryOne(root *Value) (*Value, error) {
-	switch l := p.collect(root, nil, 2); len(l) {
+	switch l := p.collectValues(root, 2); len(l) {
 	case 0:
 		return nil, ErrNoMatch
 	case 1:
-		return l[0].Value, nil
+		return l[0], nil
 	default:
 		return nil, ErrMultipleMatches
 	}
@@ -156,8 +159,8 @@ func (p *Path) QueryOne(root *Value) (*Value, error) {
 // the order of [Path.Query], and reports whether there was one. Evaluation
 // stops at the first node.
 func (p *Path) QueryFirst(root *Value) (*Value, bool) {
-	if l := p.collect(root, nil, 1); len(l) > 0 {
-		return l[0].Value, true
+	if l := p.collectValues(root, 1); len(l) > 0 {
+		return l[0], true
 	}
 	return nil, false
 }

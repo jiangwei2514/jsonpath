@@ -1,6 +1,7 @@
 package jsonpath
 
 import (
+	"encoding/json/jsontext"
 	"fmt"
 	"strconv"
 	"strings"
@@ -692,13 +693,21 @@ func (p *parser) parseFunction(name string, start int) (expr, error) {
 	if len(args) != len(fn.Params) {
 		return expr{}, p.errorf(start, "function %s() expects %d argument(s), got %d", name, len(fn.Params), len(args))
 	}
-	call := &funcCall{fn: fn, args: make([]funcArg, len(args))}
+	call := &funcCall{fn: fn, kind: builtinKindOf(name, fn), args: make([]funcArg, len(args))}
 	for i, a := range args {
 		fa, err := p.toArg(a, fn.Params[i], argPos[i], name)
 		if err != nil {
 			return expr{}, err
 		}
 		call.args[i] = fa
+	}
+	if call.kind == builtinMatch || call.kind == builtinSearch {
+		// The pattern is nearly always a string literal; compile it once here
+		// instead of on every call in the filter.
+		if pat := args[1]; pat.kind == exprLiteral && pat.lit.Kind() == jsontext.KindString {
+			call.reLiteral = true
+			call.re, _ = compileIRegexp(pat.lit.str(), call.kind == builtinMatch)
+		}
 	}
 	return expr{kind: exprFunc, call: call}, nil
 }

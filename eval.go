@@ -1,6 +1,9 @@
 package jsonpath
 
-import "encoding/json/jsontext"
+import (
+	"encoding/json/jsontext"
+	"regexp"
+)
 
 // This file contains the compiled representation of a JSONPath query and its
 // evaluation semantics (RFC 9535 Section 2).
@@ -34,15 +37,46 @@ func (q *query) start(root, cur *Value) *Value {
 	return root
 }
 
-// collect evaluates q and returns the first limit result nodes, or all of
-// them if limit is 0. Evaluation stops as soon as limit nodes are found.
-func (q *query) collect(root, cur *Value, loc *location, limit int) NodeList {
+// collect evaluates q and returns all the resulting nodes.
+func (q *query) collect(root, cur *Value, loc *location) NodeList {
 	if len(q.segments) == 0 {
 		return NodeList{{Value: q.start(root, cur), loc: loc}}
 	}
-	w := walker{root: root, segs: q.segments, limit: limit}
+	w := walker{root: root, segs: q.segments}
 	w.walk(0, Node{Value: q.start(root, cur), loc: loc})
 	return w.out
+}
+
+// collectValues is like collect but returns only the values of the resulting
+// nodes, without building an intermediate nodelist.
+func (q *query) collectValues(root, cur *Value, limit int) []*Value {
+	if len(q.segments) == 0 {
+		return []*Value{q.start(root, cur)}
+	}
+	w := walker{root: root, segs: q.segments, limit: limit, mode: collectValueNodes}
+	w.walk(0, Node{Value: q.start(root, cur)})
+	return w.vals
+}
+
+// exists reports whether q selects at least one node. Evaluation stops at the
+// first one, and no nodelist is built.
+func (q *query) exists(root, cur *Value) bool {
+	if len(q.segments) == 0 {
+		return true
+	}
+	w := walker{root: root, segs: q.segments, mode: stopAtFirst}
+	w.walk(0, Node{Value: q.start(root, cur)})
+	return w.found
+}
+
+// countNodes returns the number of nodes q selects.
+func (q *query) countNodes(root, cur *Value) int {
+	if len(q.segments) == 0 {
+		return 1
+	}
+	w := walker{root: root, segs: q.segments, mode: countOnly}
+	w.walk(0, Node{Value: q.start(root, cur)})
+	return w.count
 }
 
 // walker evaluates segments depth-first: each node selected by segment i
@@ -57,24 +91,53 @@ type walker struct {
 	root *Value // used by absolute queries inside filters
 	segs []*segment
 	// yield receives the result nodes and returns false to stop. If yield is
-	// nil, result nodes are appended to out until it holds limit nodes (0
-	// means no limit).
+	// nil, the result nodes are collected according to mode.
 	yield func(Node) bool
 	out   NodeList
-	limit int
+	vals  []*Value
+	limit int // stop after this many results (0 means no limit)
+	mode  walkMode
+	found bool // a result node was reached (stopAtFirst)
+	count int  // number of result nodes (countOnly)
 }
+
+// walkMode selects what a walker does with the nodes it reaches. The zero
+// value appends them to the result nodelist.
+type walkMode uint8
+
+const (
+	collectNodeList   walkMode = iota // append nodes to out
+	collectValueNodes                 // append values to vals, skipping the nodelist
+	stopAtFirst                       // report that a node was reached, then stop
+	countOnly                         // count the nodes
+)
 
 // walk passes n, a node selected by segment i-1 (or the start node if i is
 // 0), through segments i, i+1, ... It reports whether to continue.
+//
+// Result nodes are stored inline rather than in a helper: everything here runs
+// once per result node, and an extra call costs more than the switch on the
+// mode, which the compiler turns into a jump table.
 func (w *walker) walk(i int, n Node) bool {
-	if i == len(w.segs) {
-		if w.yield != nil {
-			return w.yield(n)
-		}
-		w.out = append(w.out, n)
-		return w.limit == 0 || len(w.out) < w.limit
+	if i < len(w.segs) {
+		return w.segs[i].apply(w, i, n)
 	}
-	return w.segs[i].apply(w, i, n)
+	if w.yield != nil {
+		return w.yield(n)
+	}
+	switch w.mode {
+	case collectValueNodes:
+		w.vals = append(w.vals, n.Value)
+		return w.limit == 0 || len(w.vals) < w.limit
+	case stopAtFirst:
+		w.found = true
+		return false
+	case countOnly:
+		w.count++
+		return true
+	}
+	w.out = append(w.out, n)
+	return w.limit == 0 || len(w.out) < w.limit
 }
 
 // evalSingular evaluates a singular query, returning nil for Nothing.
@@ -343,7 +406,7 @@ func (e existsExpr) test(root, cur *Value) bool {
 	if e.singular {
 		return e.q.evalSingular(root, cur) != nil
 	}
-	return len(e.q.collect(root, cur, nil, 1)) > 0
+	return e.q.exists(root, cur)
 }
 
 type funcLogicalExpr struct{ call *funcCall }
@@ -440,7 +503,7 @@ type nodesExpr interface {
 type queryNodesExpr struct{ q *query }
 
 func (e queryNodesExpr) nodes(root, cur *Value) NodeList {
-	return e.q.collect(root, cur, nil, 0)
+	return e.q.collect(root, cur, nil)
 }
 
 type funcNodesExpr struct{ call *funcCall }
@@ -461,9 +524,33 @@ type funcArg struct {
 type funcCall struct {
 	fn   *Function
 	args []funcArg
+	// kind is the built-in function fn was compiled from, or notBuiltin.
+	kind builtinKind
+	// re is the pattern of a match() or search() call whose pattern argument
+	// is a string literal, compiled once by the parser. It is nil either when
+	// there is no literal pattern, or when reLiteral is set and the literal
+	// is not a valid I-Regexp (in which case the call never matches).
+	re        *regexp.Regexp
+	reLiteral bool
 }
 
 func (c *funcCall) invoke(root, cur *Value) any {
+	// Built-in functions are evaluated without building the []any argument
+	// list; they are the ones called once per candidate in filters.
+	switch c.kind {
+	case builtinLength:
+		return lengthValue(c.args[0].value.value(root, cur))
+	case builtinCount:
+		// Counting a query needs no nodelist at all.
+		if q, ok := c.args[0].nodes.(queryNodesExpr); ok {
+			return Int(int64(q.q.countNodes(root, cur)))
+		}
+		return countValue(c.args[0].nodes.nodes(root, cur))
+	case builtinMatch, builtinSearch:
+		return c.match(root, cur)
+	case builtinValue:
+		return soleValue(c.args[0].nodes.nodes(root, cur))
+	}
 	args := make([]any, len(c.args))
 	for i, a := range c.args {
 		switch a.typ {
@@ -476,4 +563,16 @@ func (c *funcCall) invoke(root, cur *Value) any {
 		}
 	}
 	return c.fn.checkResult(c.fn.Call(args))
+}
+
+// match evaluates a built-in match() or search() call.
+func (c *funcCall) match(root, cur *Value) bool {
+	s := c.args[0].value.value(root, cur)
+	if !c.reLiteral {
+		return regexpMatch(s, c.args[1].value.value(root, cur), c.kind == builtinMatch)
+	}
+	if c.re == nil || s.Kind() != jsontext.KindString {
+		return false
+	}
+	return c.re.MatchString(s.str())
 }

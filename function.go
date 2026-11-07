@@ -52,6 +52,42 @@ type Function struct {
 	Call   func(args []any) any
 }
 
+// builtinKind identifies an RFC 9535 built-in function, so that [funcCall] can
+// evaluate it without materializing the []any argument list.
+type builtinKind uint8
+
+const (
+	notBuiltin builtinKind = iota
+	builtinLength
+	builtinCount
+	builtinMatch
+	builtinSearch
+	builtinValue
+)
+
+// builtinKindOf reports how the built-in function of that name is evaluated,
+// or notBuiltin if fn is a function extension registered by the user. fn is
+// the function the parser found for name, so replacing a built-in function
+// with [Parser.Register] turns the specialized evaluation off.
+func builtinKindOf(name string, fn *Function) builtinKind {
+	if builtinFuncs[name] != fn {
+		return notBuiltin
+	}
+	switch name {
+	case "length":
+		return builtinLength
+	case "count":
+		return builtinCount
+	case "match":
+		return builtinMatch
+	case "search":
+		return builtinSearch
+	case "value":
+		return builtinValue
+	}
+	return notBuiltin
+}
+
 // checkResult validates and normalizes a result returned by f.Call.
 func (f *Function) checkResult(r any) any {
 	switch f.Result {
@@ -119,50 +155,64 @@ func builtinFunctions() []*Function {
 		{
 			// length(): RFC 9535 Section 2.4.4.
 			Name: "length", Params: []Type{ValueType}, Result: ValueType,
-			Call: func(args []any) any {
-				v := argValue(args[0])
-				switch v.Kind() {
-				case jsontext.KindString:
-					return Int(int64(utf8.RuneCountInString(v.str())))
-				case jsontext.KindBeginArray, jsontext.KindBeginObject:
-					return Int(int64(v.Len()))
-				}
-				return (*Value)(nil)
-			},
+			Call: func(args []any) any { return lengthValue(argValue(args[0])) },
 		},
 		{
 			// count(): RFC 9535 Section 2.4.5.
 			Name: "count", Params: []Type{NodesType}, Result: ValueType,
 			Call: func(args []any) any {
 				l, _ := args[0].(NodeList)
-				return Int(int64(len(l)))
+				return countValue(l)
 			},
 		},
 		{
 			// match(): RFC 9535 Section 2.4.6.
 			Name: "match", Params: []Type{ValueType, ValueType}, Result: LogicalType,
-			Call: func(args []any) any { return regexpCall(args, true) },
+			Call: func(args []any) any { return regexpMatch(argValue(args[0]), argValue(args[1]), true) },
 		},
 		{
 			// search(): RFC 9535 Section 2.4.7.
 			Name: "search", Params: []Type{ValueType, ValueType}, Result: LogicalType,
-			Call: func(args []any) any { return regexpCall(args, false) },
+			Call: func(args []any) any { return regexpMatch(argValue(args[0]), argValue(args[1]), false) },
 		},
 		{
 			// value(): RFC 9535 Section 2.4.8.
 			Name: "value", Params: []Type{NodesType}, Result: ValueType,
 			Call: func(args []any) any {
-				if l, _ := args[0].(NodeList); len(l) == 1 {
-					return l[0].Value
-				}
-				return (*Value)(nil)
+				l, _ := args[0].(NodeList)
+				return soleValue(l)
 			},
 		},
 	}
 }
 
-func regexpCall(args []any, full bool) bool {
-	s, pat := argValue(args[0]), argValue(args[1])
+// countValue implements count(): RFC 9535 Section 2.4.5.
+func countValue(l NodeList) *Value {
+	return Int(int64(len(l)))
+}
+
+// soleValue implements value(): RFC 9535 Section 2.4.8.
+func soleValue(l NodeList) *Value {
+	if len(l) == 1 {
+		return l[0].Value
+	}
+	return nil
+}
+
+// lengthValue implements length(): RFC 9535 Section 2.4.4.
+func lengthValue(v *Value) *Value {
+	switch v.Kind() {
+	case jsontext.KindString:
+		return Int(int64(utf8.RuneCountInString(v.str())))
+	case jsontext.KindBeginArray, jsontext.KindBeginObject:
+		return Int(int64(v.Len()))
+	}
+	return nil
+}
+
+// regexpMatch implements match() (full) and search() (not full): RFC 9535
+// Sections 2.4.6 and 2.4.7.
+func regexpMatch(s, pat *Value, full bool) bool {
 	if s.Kind() != jsontext.KindString || pat.Kind() != jsontext.KindString {
 		return false
 	}
