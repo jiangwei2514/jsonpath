@@ -23,7 +23,9 @@ import (
 //   - non-negative index selectors ($[3])
 //   - slice selectors with a positive step and non-negative bounds ($[1:10:2])
 //   - filter selectors ($[?@.price < 10]); each candidate child is
-//     materialized on its own to evaluate the filter
+//     materialized on its own to evaluate the filter, keeping only the
+//     members that the filter and the following segment can observe (see
+//     projectableNames)
 //
 // Descendant segments, negative indexes, negative-step or negative-bound
 // slices and segments with several selectors are evaluated in memory on the
@@ -131,11 +133,22 @@ type streamer struct {
 	yield   func(Node, error) bool
 	stopped bool // the consumer stopped the iteration
 	err     error
+	// proj maps a segment index to the members a filter candidate must keep,
+	// or nil when the candidate has to be decoded in full. See projectableNames.
+	proj []map[string]struct{}
 }
 
 func (p *Path) newStreamer(dec *jsontext.Decoder, yield func(Node, error) bool) *streamer {
 	s := &streamer{dec: dec, segs: p.q.segments, prefix: p.streamPrefix, yield: yield}
 	s.rest = walker{segs: s.segs, yield: s.yieldNode}
+	s.proj = make([]map[string]struct{}, s.prefix)
+	for i, seg := range s.segs[:s.prefix] {
+		if len(seg.selectors) == 1 {
+			if f, ok := seg.selectors[0].(*filterSelector); ok {
+				s.proj[i] = projectableNames(f, s.segs, i)
+			}
+		}
+	}
 	return s
 }
 
@@ -220,7 +233,15 @@ func (s *streamer) value(i int, loc *location) bool {
 // tested; the remaining segments are then evaluated in memory.
 func (s *streamer) child(i int, sel selector, loc *location) bool {
 	if f, ok := sel.(*filterSelector); ok {
-		v, err := s.vd.decode(s.dec)
+		var v *Value
+		var err error
+		// Candidates are object members in practice, and only the members the
+		// query can still observe need to be decoded; see projectableNames.
+		if names := s.proj[i]; names != nil && s.dec.PeekKind() == jsontext.KindBeginObject {
+			v, err = s.vd.decodeObject(s.dec, names)
+		} else {
+			v, err = s.vd.decode(s.dec)
+		}
 		if err != nil {
 			return s.fail(err)
 		}
@@ -304,4 +325,145 @@ func inSlice(s *sliceSelector, j int64) bool {
 		return false
 	}
 	return (j-start)%s.step == 0
+}
+
+// projectableNames returns the members of a filter candidate at segment i that
+// the query can still observe, or nil if the candidate must be decoded in full.
+//
+// Projecting is sound only when every member such a candidate exposes is
+// selected by name: the filter and the segments after it may then read the
+// members they name, and cannot reach the ones that are dropped. Descendant,
+// wildcard, slice and filter selectors would reach arbitrary members, and a
+// bare "@" observes the candidate as a whole, so all of those fall back to a
+// full decode.
+//
+// When the filter is the last segment the candidate itself is a result, so
+// nothing may be dropped either.
+func projectableNames(f *filterSelector, segs []*segment, i int) map[string]struct{} {
+	if i+1 >= len(segs) {
+		return nil
+	}
+	names := make(map[string]struct{}, 2)
+	if !collectExprNames(f.expr, names) {
+		return nil
+	}
+	// Only the first segment after the filter selects members of the candidate;
+	// the ones after it run on values that are already decoded in full.
+	next := segs[i+1]
+	if next.descendant {
+		return nil
+	}
+	for _, sel := range next.selectors {
+		switch sel := sel.(type) {
+		case *nameSelector:
+			names[sel.name] = struct{}{}
+		case *indexSelector:
+			// An index selects nothing from an object, and only object
+			// candidates are ever projected.
+		default:
+			return nil
+		}
+	}
+	return names
+}
+
+// collectExprNames adds to names the members of the current node that a filter
+// expression can observe. It reports whether the expression observes nothing
+// else.
+func collectExprNames(e logicalExpr, names map[string]struct{}) bool {
+	switch e := e.(type) {
+	case orExpr:
+		for _, x := range e {
+			if !collectExprNames(x, names) {
+				return false
+			}
+		}
+		return true
+	case andExpr:
+		for _, x := range e {
+			if !collectExprNames(x, names) {
+				return false
+			}
+		}
+		return true
+	case notExpr:
+		return collectExprNames(e.x, names)
+	case existsExpr:
+		return collectQueryNames(e.q, names)
+	case compareExpr:
+		return collectValueNames(e.left, names) && collectValueNames(e.right, names)
+	case funcLogicalExpr:
+		return collectCallNames(e.call, names)
+	case funcExistsExpr:
+		return collectCallNames(e.call, names)
+	}
+	return false
+}
+
+func collectValueNames(v valueExpr, names map[string]struct{}) bool {
+	switch v := v.(type) {
+	case literalExpr:
+		return true
+	case singularQueryExpr:
+		return collectQueryNames(v.q, names)
+	case funcValueExpr:
+		return collectCallNames(v.call, names)
+	}
+	return false
+}
+
+func collectNodesNames(n nodesExpr, names map[string]struct{}) bool {
+	switch n := n.(type) {
+	case queryNodesExpr:
+		return collectQueryNames(n.q, names)
+	case funcNodesExpr:
+		return collectCallNames(n.call, names)
+	}
+	return false
+}
+
+func collectCallNames(c *funcCall, names map[string]struct{}) bool {
+	for _, a := range c.args {
+		switch a.typ {
+		case ValueType:
+			if !collectValueNames(a.value, names) {
+				return false
+			}
+		case LogicalType:
+			if !collectExprNames(a.logical, names) {
+				return false
+			}
+		case NodesType:
+			if !collectNodesNames(a.nodes, names) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// collectQueryNames adds to names the members of the current node that q
+// selects. Only the first segment selects from the current node: whatever it
+// selects is decoded in full, so deeper segments need no analysis.
+func collectQueryNames(q *query, names map[string]struct{}) bool {
+	if !q.relative || len(q.segments) == 0 {
+		// An absolute query is not streamable, and a bare "@" observes the
+		// candidate itself.
+		return false
+	}
+	first := q.segments[0]
+	if first.descendant {
+		return false
+	}
+	for _, sel := range first.selectors {
+		switch sel := sel.(type) {
+		case *nameSelector:
+			names[sel.name] = struct{}{}
+		case *indexSelector:
+			// An index selects nothing from an object.
+		default:
+			return false
+		}
+	}
+	return true
 }

@@ -202,6 +202,83 @@ func TestStreamSkipsUnselected(t *testing.T) {
 	}
 }
 
+// TestStreamFilterProjection checks that a filter candidate keeps exactly the
+// members the query can observe, and that streaming still matches Query.
+func TestStreamFilterProjection(t *testing.T) {
+	names := func(selector string) map[string]struct{} {
+		p := MustParse(selector)
+		for i, seg := range p.q.segments {
+			if len(seg.selectors) == 1 {
+				if f, ok := seg.selectors[0].(*filterSelector); ok {
+					return projectableNames(f, p.q.segments, i)
+				}
+			}
+		}
+		t.Fatalf("%q: no streamed filter", selector)
+		return nil
+	}
+	check := func(selector string, want ...string) {
+		t.Helper()
+		got := names(selector)
+		if len(got) != len(want) {
+			t.Fatalf("%q: got %v, want %v", selector, got, want)
+		}
+		for _, name := range want {
+			if _, ok := got[name]; !ok {
+				t.Fatalf("%q: got %v, want %v", selector, got, want)
+			}
+		}
+	}
+
+	// The filter and the segment after it are the only observable members.
+	check(`$.a[?@.p < 2].t`, "p", "t")
+	// Deeper segments run on a member that is decoded in full anyway.
+	check(`$.a[?@.p < 2].o.d`, "p", "o")
+	check(`$.a[?@.p < 2].o[*]`, "p", "o")
+	// An index selects nothing from an object.
+	check(`$.a[?@.p < 2][0]`, "p")
+
+	// Candidates that must be decoded in full.
+	for _, selector := range []string{
+		`$.a[?@.p < 2]`,           // the candidate itself is a result
+		`$.a[?@.p < 2][*]`,        // a wildcard could select a dropped member
+		`$.a[?@.p < 2][1:2]`,      // likewise for a slice
+		`$.a[?@.p < 2]..x`,        // likewise for a descendant segment
+		`$.a[?@.p < 2][?@.q]`,     // a filter could select a dropped member
+		`$.a[?@]`,                 // a bare @ observes the candidate itself
+		`$.a[?length(@) > 2].t`,   // likewise via a function argument
+		`$.a[?@.*].t`,             // a wildcard inside the filter
+		`$.a[?count(@..p) > 0].t`, // a descendant inside the filter
+	} {
+		if got := names(selector); got != nil {
+			t.Errorf("%q: got %v, want full decode", selector, got)
+		}
+	}
+
+	// Streaming must still agree with in-memory evaluation.
+	doc := `{"a":[{"p":1,"t":"x","o":{"d":1},"skip":[1,2]},{"p":9,"t":"y"},{"p":1,"o":{"d":2}}]}`
+	for _, selector := range []string{
+		`$.a[?@.p < 2].t`,
+		`$.a[?@.p < 2].o.d`,
+		`$.a[?@.p < 2][0]`,
+		`$.a[?@.p < 2]`,
+		`$.a[?@.p < 2][*]`,
+		`$.a[?@.p < 2][?@.t]`,
+		`$.a[?length(@) > 2].t`,
+	} {
+		p := MustParse(selector)
+		want := p.Query(mustParseJSON(t, []byte(doc)))
+		got, err := collect(t, p.Stream(strings.NewReader(doc)))
+		if err != nil {
+			t.Fatalf("Stream(%q): %v", selector, err)
+		}
+		if !Array(got.Values()...).Equal(Array(want.Values()...)) || !slices.Equal(got.NormalizedPaths(), want.NormalizedPaths()) {
+			t.Errorf("Stream(%q)\n got: %v %q\nwant: %v %q", selector,
+				Array(got.Values()...), got.NormalizedPaths(), Array(want.Values()...), want.NormalizedPaths())
+		}
+	}
+}
+
 func BenchmarkParseJSON(b *testing.B) {
 	data := largeDocument(20000)
 	b.SetBytes(int64(len(data)))

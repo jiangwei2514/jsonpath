@@ -922,3 +922,56 @@ func (d *valueDecoder) value(dec *jsontext.Decoder) (*Value, error) {
 	}
 	return nil, fmt.Errorf("jsonpath: unexpected JSON token %v", tok.Kind())
 }
+
+// decodeObject reads the next JSON value from dec as an object, keeping only the
+// members named in names. The other members are skipped without being
+// materialized, which is what makes streaming a filter over a large document
+// worthwhile: a candidate that is not selected never pays for members that
+// neither the filter nor the remaining segments look at.
+//
+// Kept members are complete values, so lookups inside them behave exactly as on
+// a fully decoded object, and the reduced member list keeps document order, so
+// [Value.Get] and [Value.Members] stay consistent with each other.
+//
+// Unlike [valueDecoder.decode], this keeps using the current leaf slab across
+// calls, so successive filter candidates share slabs instead of restarting the
+// doubling every time. A kept result can therefore retain one slab of other
+// leaves, which is the same tradeoff a whole-document parse makes.
+func (d *valueDecoder) decodeObject(dec *jsontext.Decoder, names map[string]struct{}) (*Value, error) {
+	if _, err := dec.ReadToken(); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	start := len(d.members)
+	for dec.PeekKind() != jsontext.KindEndObject {
+		name, err := dec.ReadToken()
+		if err != nil {
+			return nil, err
+		}
+		key := name.String()
+		if _, keep := names[key]; !keep {
+			if err := dec.SkipValue(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		val, err := d.value(dec)
+		if err != nil {
+			return nil, err
+		}
+		d.members = append(d.members, Member{Name: key, Value: val})
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return nil, err
+	}
+	if n := len(d.members) - start; n == 0 {
+		return emptyObject, nil
+	}
+	members := make([]Member, len(d.members)-start)
+	copy(members, d.members[start:])
+	clear(d.members[start:])
+	d.members = d.members[:start]
+	return newObject(members), nil
+}
