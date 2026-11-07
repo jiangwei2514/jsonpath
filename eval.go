@@ -177,38 +177,28 @@ func (w *walker) start(loc *location) {
 	w.cur = loc
 }
 
-// walkName walks v, the child of the node being visited that is named name,
-// through segments i, i+1, ...
-func (w *walker) walkName(i int, v *Value, name string) bool {
-	if w.frames != nil {
-		w.frames = append(w.frames, frame{name: name, isName: true})
-		ok := w.walk(i, v)
-		w.frames = w.frames[:len(w.frames)-1]
-		return ok
-	}
-	if w.cur == nil {
-		return w.walk(i, v)
-	}
-	prev := w.cur
-	w.cur = prev.child(&w.locs, name)
-	ok := w.walk(i, v)
-	w.cur = prev
-	return ok
-}
+// tracked reports whether the walk builds the locations of the nodes it emits.
+//
+// Selectors branch on it and call walk directly when it is false, so that the
+// walks that track nothing, such as QueryValues, keep exactly the call depth
+// they have always had: they run once per visited node of every query.
+func (w *walker) tracked() bool { return w.frames != nil || w.cur != nil }
 
-// walkElem is like walkName for the element of an array at index.
-func (w *walker) walkElem(i int, v *Value, index int) bool {
+// walkStep walks v, the child the frame f leads to, through segments i, i+1,
+// ...
+func (w *walker) walkStep(i int, v *Value, f frame) bool {
 	if w.frames != nil {
-		w.frames = append(w.frames, frame{index: index})
+		w.frames = append(w.frames, f)
 		ok := w.walk(i, v)
 		w.frames = w.frames[:len(w.frames)-1]
 		return ok
 	}
-	if w.cur == nil {
-		return w.walk(i, v)
-	}
 	prev := w.cur
-	w.cur = prev.elem(&w.locs, index)
+	if f.isName {
+		w.cur = prev.child(&w.locs, f.name)
+	} else {
+		w.cur = prev.elem(&w.locs, f.index)
+	}
 	ok := w.walk(i, v)
 	w.cur = prev
 	return ok
@@ -349,16 +339,32 @@ func (s *segment) descend(w *walker, i int, v *Value) bool {
 	if !s.selectAll(w, i, v) {
 		return false
 	}
+	// The descent is the part of a query that visits the most nodes, so the
+	// check for tracked paths is hoisted out of the loops: a walk that tracks
+	// nothing recurses directly.
+	tracked := w.frames != nil || w.cur != nil
 	switch v.kind {
 	case jsontext.KindBeginArray:
 		for j, e := range v.arr() {
-			if !s.descendElem(w, i, e, j) {
+			var ok bool
+			if tracked {
+				ok = s.descendStep(w, i, e, frame{index: j})
+			} else {
+				ok = s.descend(w, i, e)
+			}
+			if !ok {
 				return false
 			}
 		}
 	case jsontext.KindBeginObject:
 		for _, m := range v.obj().members {
-			if !s.descendName(w, i, m.Value, m.Name) {
+			var ok bool
+			if tracked {
+				ok = s.descendStep(w, i, m.Value, frame{name: m.Name, isName: true})
+			} else {
+				ok = s.descend(w, i, m.Value)
+			}
+			if !ok {
 				return false
 			}
 		}
@@ -366,39 +372,22 @@ func (s *segment) descend(w *walker, i int, v *Value) bool {
 	return true
 }
 
-// descendElem descends into v, the element of the node being visited at index.
-// The step only goes on the frame stack: a location is created if a result of
-// the descent needs one, not for every node the descent visits.
-func (s *segment) descendElem(w *walker, i int, v *Value, index int) bool {
+// descendStep descends into v, the child the frame f leads to. The step only
+// goes on the frame stack, or costs a location when the paths are tracked
+// eagerly; either way a location is created only if a node is emitted.
+func (s *segment) descendStep(w *walker, i int, v *Value, f frame) bool {
 	if w.frames != nil {
-		w.frames = append(w.frames, frame{index: index})
+		w.frames = append(w.frames, f)
 		ok := s.descend(w, i, v)
 		w.frames = w.frames[:len(w.frames)-1]
 		return ok
 	}
-	if w.cur == nil {
-		return s.descend(w, i, v)
-	}
 	prev := w.cur
-	w.cur = prev.elem(&w.locs, index)
-	ok := s.descend(w, i, v)
-	w.cur = prev
-	return ok
-}
-
-// descendName is like descendElem for a member named name.
-func (s *segment) descendName(w *walker, i int, v *Value, name string) bool {
-	if w.frames != nil {
-		w.frames = append(w.frames, frame{name: name, isName: true})
-		ok := s.descend(w, i, v)
-		w.frames = w.frames[:len(w.frames)-1]
-		return ok
+	if f.isName {
+		w.cur = prev.child(&w.locs, f.name)
+	} else {
+		w.cur = prev.elem(&w.locs, f.index)
 	}
-	if w.cur == nil {
-		return s.descend(w, i, v)
-	}
-	prev := w.cur
-	w.cur = prev.child(&w.locs, name)
 	ok := s.descend(w, i, v)
 	w.cur = prev
 	return ok
@@ -415,25 +404,42 @@ type selector interface {
 type nameSelector struct{ name string }
 
 func (s *nameSelector) apply(w *walker, i int, v *Value) bool {
-	if c := v.Get(s.name); c != nil {
-		return w.walkName(i+1, c, s.name)
+	c := v.Get(s.name)
+	if c == nil {
+		return true
 	}
-	return true
+	if !w.tracked() {
+		return w.walk(i+1, c)
+	}
+	return w.walkStep(i+1, c, frame{name: s.name, isName: true})
 }
 
 type wildcardSelector struct{}
 
 func (wildcardSelector) apply(w *walker, i int, v *Value) bool {
+	tracked := w.tracked()
 	switch v.kind {
 	case jsontext.KindBeginArray:
 		for j, e := range v.arr() {
-			if !w.walkElem(i+1, e, j) {
+			var ok bool
+			if tracked {
+				ok = w.walkStep(i+1, e, frame{index: j})
+			} else {
+				ok = w.walk(i+1, e)
+			}
+			if !ok {
 				return false
 			}
 		}
 	case jsontext.KindBeginObject:
 		for _, m := range v.obj().members {
-			if !w.walkName(i+1, m.Value, m.Name) {
+			var ok bool
+			if tracked {
+				ok = w.walkStep(i+1, m.Value, frame{name: m.Name, isName: true})
+			} else {
+				ok = w.walk(i+1, m.Value)
+			}
+			if !ok {
 				return false
 			}
 		}
@@ -465,10 +471,14 @@ func (s *indexSelector) lookup(v *Value) *Value {
 }
 
 func (s *indexSelector) apply(w *walker, i int, v *Value) bool {
-	if j, ok := s.normalize(v); ok {
-		return w.walkElem(i+1, v.arr()[j], j)
+	j, ok := s.normalize(v)
+	if !ok {
+		return true
 	}
-	return true
+	if !w.tracked() {
+		return w.walk(i+1, v.arr()[j])
+	}
+	return w.walkStep(i+1, v.arr()[j], frame{index: j})
 }
 
 type sliceSelector struct {
@@ -483,10 +493,17 @@ func (s *sliceSelector) apply(w *walker, i int, v *Value) bool {
 	}
 	elems := v.arr()
 	length := int64(len(elems))
+	tracked := w.tracked()
 	if s.step > 0 {
 		lower, upper := s.bounds(length)
 		for j := lower; j < upper; j += s.step {
-			if !w.walkElem(i+1, elems[j], int(j)) {
+			var ok bool
+			if tracked {
+				ok = w.walkStep(i+1, elems[j], frame{index: int(j)})
+			} else {
+				ok = w.walk(i+1, elems[j])
+			}
+			if !ok {
 				return false
 			}
 		}
@@ -509,7 +526,13 @@ func (s *sliceSelector) apply(w *walker, i int, v *Value) bool {
 	upper := min(max(nStart, -1), length-1)
 	lower := min(max(nEnd, -1), length-1)
 	for j := upper; lower < j; j += s.step {
-		if !w.walkElem(i+1, elems[j], int(j)) {
+		var ok bool
+		if tracked {
+			ok = w.walkStep(i+1, elems[j], frame{index: int(j)})
+		} else {
+			ok = w.walk(i+1, elems[j])
+		}
+		if !ok {
 			return false
 		}
 	}
@@ -538,16 +561,35 @@ func (s *sliceSelector) bounds(length int64) (lower, upper int64) {
 type filterSelector struct{ expr logicalExpr }
 
 func (s *filterSelector) apply(w *walker, i int, v *Value) bool {
+	tracked := w.tracked()
 	switch v.kind {
 	case jsontext.KindBeginArray:
 		for j, e := range v.arr() {
-			if s.expr.test(w.root, e) && !w.walkElem(i+1, e, j) {
+			if !s.expr.test(w.root, e) {
+				continue
+			}
+			var ok bool
+			if tracked {
+				ok = w.walkStep(i+1, e, frame{index: j})
+			} else {
+				ok = w.walk(i+1, e)
+			}
+			if !ok {
 				return false
 			}
 		}
 	case jsontext.KindBeginObject:
 		for _, m := range v.obj().members {
-			if s.expr.test(w.root, m.Value) && !w.walkName(i+1, m.Value, m.Name) {
+			if !s.expr.test(w.root, m.Value) {
+				continue
+			}
+			var ok bool
+			if tracked {
+				ok = w.walkStep(i+1, m.Value, frame{name: m.Name, isName: true})
+			} else {
+				ok = w.walk(i+1, m.Value)
+			}
+			if !ok {
 				return false
 			}
 		}
