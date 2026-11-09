@@ -778,8 +778,8 @@ func ParseJSON(data []byte, opts ...jsontext.Options) (*Value, error) {
 // ReadJSON reads a single JSON text from r, which must contain nothing else
 // apart from whitespace; otherwise [ErrTrailingData] is returned.
 func ReadJSON(r io.Reader, opts ...jsontext.Options) (*Value, error) {
-	dec := jsontext.NewDecoder(r, opts...)
-	v, err := DecodeValue(dec)
+	dec, checkNames := newDecoder(r, opts)
+	v, err := decodeValue(dec, checkNames)
 	if err != nil {
 		return nil, err
 	}
@@ -794,7 +794,31 @@ func ReadJSON(r io.Reader, opts ...jsontext.Options) (*Value, error) {
 
 // DecodeValue reads the next JSON value from dec.
 func DecodeValue(dec *jsontext.Decoder) (*Value, error) {
+	return decodeValue(dec, false)
+}
+
+// newDecoder returns a decoder for a single JSON text read from r, and whether
+// the value decoder must reject duplicate object member names itself.
+//
+// jsontext remembers the names of every object it tokenizes in order to
+// detect duplicates, which costs about 15% of a parse (measured on a 2.25 MiB
+// document of 20000 objects), while matching the names of the decoded
+// [Member]s is nearly free: they are already copied out of the token stream,
+// and the comparison usually fails on the length. That is only done for the
+// default options, since opts may allow duplicate names or otherwise change
+// the decoding, in which case the check stays in jsontext.
+func newDecoder(r io.Reader, opts []jsontext.Options) (dec *jsontext.Decoder, checkNames bool) {
+	if len(opts) == 0 {
+		return jsontext.NewDecoder(r, jsontext.AllowDuplicateNames(true)), true
+	}
+	return jsontext.NewDecoder(r, opts...), false
+}
+
+// decodeValue reads a single JSON value from dec, rejecting duplicate object
+// member names if checkNames is set; see newDecoder.
+func decodeValue(dec *jsontext.Decoder, checkNames bool) (*Value, error) {
 	var d valueDecoder
+	d.checkNames = checkNames
 	return d.decode(dec)
 }
 
@@ -817,10 +841,14 @@ const maxLeafSlab = 1024
 // exact length instead of being grown by appending. Popped entries are
 // cleared so that a reused decoder does not keep earlier values alive.
 type valueDecoder struct {
-	leaves  []Value // unused part of the current leaf slab
-	slab    int     // size of the current leaf slab
-	elems   []*Value
-	members []Member
+	// checkNames reports that duplicate object member names must be rejected
+	// here, because the decoder was created with jsontext's check turned off;
+	// see newDecoder.
+	checkNames bool
+	leaves     []Value // unused part of the current leaf slab
+	slab       int     // size of the current leaf slab
+	elems      []*Value
+	members    []Member
 }
 
 // decode reads the next JSON value from dec. Values from different calls
@@ -903,12 +931,16 @@ func (d *valueDecoder) value(dec *jsontext.Decoder) (*Value, error) {
 		return newArray(elems), nil
 	case jsontext.KindBeginObject:
 		start := len(d.members)
+		var names map[string]struct{} // built past dupNameThreshold, see duplicateName
 		for dec.PeekKind() != jsontext.KindEndObject {
 			name, err := dec.ReadToken()
 			if err != nil {
 				return nil, err
 			}
 			key := name.String()
+			if d.checkNames && d.duplicateName(start, key, &names) {
+				return nil, duplicateNameError(key)
+			}
 			val, err := d.value(dec)
 			if err != nil {
 				return nil, err
@@ -930,6 +962,53 @@ func (d *valueDecoder) value(dec *jsontext.Decoder) (*Value, error) {
 		return newObject(members), nil
 	}
 	return nil, fmt.Errorf("jsonpath: unexpected JSON token %v", tok.Kind())
+}
+
+// dupNameThreshold is the number of members of the object being decoded from
+// which duplicate names are looked up in a map instead of by scanning the names
+// decoded so far. Below it a scan is cheaper, since a comparison usually fails
+// on the length or the first byte, and this is roughly where jsontext switches
+// from scanning its concatenated names to a map too.
+const dupNameThreshold = 64
+
+// duplicateName reports whether key is already the name of a member of the
+// object being decoded, whose members start at index start, and otherwise
+// records it in *names, which holds the names of the object once it grows past
+// dupNameThreshold.
+func (d *valueDecoder) duplicateName(start int, key string, names *map[string]struct{}) bool {
+	if *names == nil {
+		n := len(d.members) - start
+		if n < dupNameThreshold {
+			for _, m := range d.members[start:] {
+				if m.Name == key {
+					return true
+				}
+			}
+			return false
+		}
+		m := make(map[string]struct{}, 2*n)
+		for _, mem := range d.members[start:] {
+			m[mem.Name] = struct{}{}
+		}
+		*names = m
+	}
+	if _, ok := (*names)[key]; ok {
+		return true
+	}
+	(*names)[key] = struct{}{}
+	return false
+}
+
+// duplicateNameError reports a duplicate object member name found by
+// [valueDecoder]. It wraps [jsontext.ErrDuplicateName] like jsontext does, but
+// the JSON pointer only holds the name: unlike jsontext, valueDecoder does not
+// track the path of the enclosing object, so for a nested object the message
+// lacks the "within" part.
+func duplicateNameError(name string) error {
+	return &jsontext.SyntacticError{
+		JSONPointer: jsontext.Pointer("").AppendToken(name),
+		Err:         jsontext.ErrDuplicateName,
+	}
 }
 
 // decodeObject reads the next JSON value from dec as an object, keeping only the

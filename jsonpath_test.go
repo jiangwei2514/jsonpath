@@ -555,6 +555,77 @@ func TestParseJSONDoesNotModifyInput(t *testing.T) {
 	}
 }
 
+// wideObject returns an object of n members named k0, k1, ... . With dup, the
+// name of the last member repeats the first one, which exercises both the scan
+// and the map that duplicateName uses.
+func wideObject(n int, dup bool) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		name := "k" + strconv.Itoa(i)
+		if dup && i == n-1 {
+			name = "k0"
+		}
+		fmt.Fprintf(&b, "%q:%d", name, i)
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+// TestParseJSONDuplicateNames covers the duplicate name check that ParseJSON
+// and ReadJSON do themselves instead of leaving it to jsontext, see newDecoder.
+func TestParseJSONDuplicateNames(t *testing.T) {
+	for _, tt := range []struct {
+		doc string
+		dup bool
+	}{
+		{`{"a":1,"a":2}`, true},
+		{`{"a":1,"b":2}`, false},
+		{`{"a":{"b":1,"b":2}}`, true},                // nested object
+		{`{"a":1,"\u0061":2}`, true},                 // the same name once unquoted
+		{`{"a":1,"A":2}`, false},                     // names are case sensitive
+		{`[{"a":1,"a":2}]`, true},                    // inside an array
+		{`{"a":1,"a":{}}`, true},                     // before the value is read
+		{wideObject(dupNameThreshold, true), true},   // last member scanned
+		{wideObject(dupNameThreshold, false), false}, // no map yet
+		{wideObject(dupNameThreshold+4, true), true}, // duplicate found in the map
+		{wideObject(dupNameThreshold+4, false), false},
+	} {
+		for _, parse := range []struct {
+			name string
+			fn   func([]byte) (*Value, error)
+		}{
+			{"ParseJSON", func(data []byte) (*Value, error) { return ParseJSON(data) }},
+			{"ReadJSON", func(data []byte) (*Value, error) { return ReadJSON(bytes.NewReader(data)) }},
+		} {
+			_, err := parse.fn([]byte(tt.doc))
+			if got := errors.Is(err, jsontext.ErrDuplicateName); got != tt.dup {
+				t.Errorf("%s(%.40q): error = %v, want duplicate name = %v", parse.name, tt.doc, err, tt.dup)
+			}
+		}
+		if tt.dup {
+			continue
+		}
+		// Any option leaves the check to jsontext, which must accept a
+		// valid document on that path too.
+		if _, err := ParseJSON([]byte(tt.doc), jsontext.AllowInvalidUTF8(true)); err != nil {
+			t.Errorf("ParseJSON(%.40q) with options: %v", tt.doc, err)
+		}
+	}
+	if _, err := ParseJSON([]byte(`{"a":1,"a":2}`), jsontext.AllowDuplicateNames(true)); err != nil {
+		t.Errorf("ParseJSON with AllowDuplicateNames: %v", err)
+	}
+	// At the top level the error reads like jsontext's; nested objects lack
+	// the "within" path, see duplicateNameError.
+	_, err := ParseJSON([]byte(`{"a":1,"a":2}`))
+	if err == nil || err.Error() != `jsontext: duplicate object member name "a"` {
+		t.Errorf("duplicate name error = %v", err)
+	}
+}
+
 // liveHeap returns the number of bytes of live heap objects.
 func liveHeap() uint64 {
 	runtime.GC()
