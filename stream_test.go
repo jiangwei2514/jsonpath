@@ -287,6 +287,45 @@ func TestQueryJSONDoesNotModifyInput(t *testing.T) {
 	}
 }
 
+// TestQueryJSONRawWindow checks the raw window of a buffered stream, whose
+// elements are taken from data by offset instead of being copied: the results
+// match Query, also with whitespace around the elements and once the window
+// has wrapped, data is left as it was and the results do not alias it.
+func TestQueryJSONRawWindow(t *testing.T) {
+	const doc = `{"a":[ 0 , "s\"\u00e9" ,` + "\n\t" + `{"b":[1,{"c":"x"}]} , [ 2 , 3 ] , null , "end" ]}`
+	root, err := ParseJSON([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		`$.a[-1]`,
+		`$.a[-3]`,
+		`$.a[-6]`,
+		`$.a[-4].b[-1].c`,
+		`$.a[-2:]`,
+		`$.a[-5:-1]`,
+		`$.a[-4,-2,0]`,
+	} {
+		p := MustParse(query)
+		data := []byte(doc)
+		nodes, err := p.QueryJSON(data)
+		if err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+		if string(data) != doc {
+			t.Errorf("%s: data = %s", query, data)
+		}
+		clear(data)
+		want := p.Query(root)
+		if got, w := Array(nodes.Values()...).String(), Array(want.Values()...).String(); got != w {
+			t.Errorf("%s: values = %s, want %s", query, got, w)
+		}
+		if got, w := fmt.Sprint(nodes.NormalizedPaths()), fmt.Sprint(want.NormalizedPaths()); got != w {
+			t.Errorf("%s: paths = %s, want %s", query, got, w)
+		}
+	}
+}
+
 // TestStreamFilterProjection checks that a filter candidate keeps exactly the
 // members the query can observe, and that streaming still matches Query.
 func TestStreamFilterProjection(t *testing.T) {
@@ -949,4 +988,121 @@ func BenchmarkFilter(b *testing.B) {
 			}
 		}
 	})
+}
+
+// BenchmarkStreamModes measures each streamed selector mode on the 20000-element
+// items array, with (Stream) and without (StreamValues) path tracking. It is a
+// baseline for tuning the hot paths of each mode: the wildcard and positive
+// index/slice skip unselected elements, the filter materializes candidates, and
+// the negative index and negative slice bounds keep a trailing window of raw or
+// decoded elements.
+func BenchmarkStreamModes(b *testing.B) {
+	data := largeDocument(20000)
+	for _, tt := range []struct {
+		name, query string
+	}{
+		{"Wildcard", `$.items[*].id`},            // streamWildcard, every element
+		{"Index", `$.items[5000].id`},            // streamNames, single non-negative index
+		{"Indexes", `$.items[0,1].id`},           // streamNames, several indexes
+		{"NegativeIndex", `$.items[-1].id`},      // raw window, hold=1
+		{"Slice", `$.items[100:200].id`},         // streamSlice, non-negative bounds
+		{"SliceEnd", `$.items[:-1].id`},          // negative end, decoded window
+		{"SliceStart", `$.items[-100:].id`},      // negative start, raw window
+		{"Filter", `$.items[?@.price == 99].id`}, // streamFilter, projected candidates
+	} {
+		p := MustParse(tt.query)
+		b.Run(tt.name+"/Stream", func(b *testing.B) {
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, err := range p.Stream(bytes.NewReader(data)) {
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+		b.Run(tt.name+"/StreamValues", func(b *testing.B) {
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, err := range p.StreamValues(bytes.NewReader(data)) {
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkStreamQueryJSON measures the buffered path QueryJSON takes for the
+// negative index and slice windows, where the raw text aliases the input
+// instead of being copied into the window; see streamer.buffered.
+func BenchmarkStreamQueryJSON(b *testing.B) {
+	data := largeDocument(20000)
+	for _, tt := range []struct {
+		name, query string
+	}{
+		{"NegativeIndex", `$.items[-1].id`},
+		{"SliceStart", `$.items[-100:].id`},
+	} {
+		p := MustParse(tt.query)
+		b.Run(tt.name, func(b *testing.B) {
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := p.QueryJSON(data); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkStreamName measures name selectors on a wide object, the common case
+// objectName is optimized for: a single name that scans the object (worst case
+// is the last member), and several names that keep results in selector order.
+func BenchmarkStreamName(b *testing.B) {
+	const width = 10000
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i := range width {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		fmt.Fprintf(&buf, `"k%d":%d`, i, i)
+	}
+	buf.WriteByte('}')
+	data := buf.Bytes()
+	for _, tt := range []struct {
+		name, query string
+	}{
+		{"Name", `$.k9999`},          // single name, last member
+		{"Names", `$['k0','k9999']`}, // several names, selector order
+	} {
+		p := MustParse(tt.query)
+		b.Run(tt.name+"/Stream", func(b *testing.B) {
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, err := range p.Stream(bytes.NewReader(data)) {
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+		b.Run(tt.name+"/StreamValues", func(b *testing.B) {
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, err := range p.StreamValues(bytes.NewReader(data)) {
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
 }

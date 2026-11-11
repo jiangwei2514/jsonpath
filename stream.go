@@ -243,6 +243,7 @@ func (p *Path) streamJSON(data []byte, opts ...jsontext.Options) (NodeList, erro
 		return true
 	}, nil)
 	s.buffered = true
+	s.input = data
 	if !s.run() {
 		return nil, s.err
 	}
@@ -335,9 +336,12 @@ type streamer struct {
 	// over an io.Reader: a yielded value must not keep a slab of its siblings
 	// alive, and ReadValue would have to hold each skipped value in memory.
 	buffered bool
-	stopped  bool // the consumer stopped the iteration
-	err      error
-	bufs     []streamBuf // per streamed segment, allocated on demand
+	// input is the byte slice a buffered dec reads, from its first byte, or nil.
+	// The raw window takes the text of an element from it, see rawPush.
+	input   []byte
+	stopped bool // the consumer stopped the iteration
+	err     error
+	bufs    []streamBuf // per streamed segment, allocated on demand
 	// rawDec decodes the elements kept as raw text in a window, see
 	// decodeRaw. It is allocated on first use, like rawR.
 	rawDec *jsontext.Decoder
@@ -353,8 +357,9 @@ type streamer struct {
 // The trailing elements are kept either decoded, in ring, when most of them
 // are results (a negative slice end), or as raw JSON text, in raw, when only
 // a few of them will be selected once the length of the array is known (a
-// negative index or slice start). Raw text is cheap to copy and is decoded
-// only for the elements that are finally selected.
+// negative index or slice start). Raw text aliases a buffered input, or is
+// copied out of a streaming decoder, and is decoded only for the elements that
+// are finally selected.
 type streamBuf struct {
 	sels []selState // per selector of the segment
 	next int        // first selector whose turn has not come
@@ -406,11 +411,13 @@ func (b *streamBuf) ringPush(j int64, v *Value) (*Value, int64) {
 	return old, j - b.hold
 }
 
-// rawPush is like ringPush for the raw window: it copies raw, the text of the
-// element at index j, into its slot and returns the copy. The slot's buffer is
-// reused, so the window allocates only while its elements grow. An index that
-// is still in the window can be read with rawAt.
-func (b *streamBuf) rawPush(j int64, raw []byte) []byte {
+// rawPush is like ringPush for the raw window: it stores raw, the text of the
+// element at index j, into its slot and returns it. When alias is set, raw
+// aliases the input of a buffered decoder, which outlives the stream, so it is
+// stored as is; otherwise it is copied, and the slot's buffer is reused, so the
+// window allocates only while its elements grow. An index that is still in the
+// window can be read with rawAt.
+func (b *streamBuf) rawPush(j int64, raw []byte, alias bool) []byte {
 	var slot *[]byte
 	if n := len(b.raw); int64(n) < b.hold {
 		if n < cap(b.raw) {
@@ -422,7 +429,11 @@ func (b *streamBuf) rawPush(j int64, raw []byte) []byte {
 	} else {
 		slot = &b.raw[j%b.hold]
 	}
-	*slot = append((*slot)[:0], raw...)
+	if alias {
+		*slot = raw
+	} else {
+		*slot = append((*slot)[:0], raw...)
+	}
 	return *slot
 }
 
@@ -626,12 +637,21 @@ func (s *streamer) decode() (*Value, error) {
 // rawPush reads the next value of the decoder as raw text and keeps it in the
 // raw window of b as the element at index j. The returned text is valid until
 // the slot is reused.
+//
+// The text ReadValue returns is valid only until the next read, so it is
+// copied into the slot, unless the decoder reads s.input: ReadValue returns the
+// exact bytes of the input, which end at InputOffset, so the same text is then
+// taken from s.input, which outlives the stream, and kept without copying.
 func (s *streamer) rawPush(b *streamBuf, j int64) ([]byte, error) {
 	raw, err := s.dec.ReadValue()
 	if err != nil {
 		return nil, err
 	}
-	return b.rawPush(j, raw), nil
+	if s.input != nil {
+		end := s.dec.InputOffset()
+		return b.rawPush(j, s.input[end-int64(len(raw)):end:end], true), nil
+	}
+	return b.rawPush(j, raw, false), nil
 }
 
 // decodeRaw decodes an element kept as raw text. The text has already been
