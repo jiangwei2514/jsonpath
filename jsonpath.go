@@ -160,6 +160,22 @@ func (p *Path) QueryJSON(data []byte, opts ...jsontext.Options) (NodeList, error
 	return nodes, nil
 }
 
+// QueryJSONRaw is like [Path.QueryJSON] but returns the JSON text of the
+// resulting values instead of decoding them, like [Path.StreamRaw]. The values
+// are those of [Path.QueryValues], in the same order, and the whole of data is
+// validated.
+//
+// The text of a value that the stream reaches directly is a subslice of data,
+// which must therefore not be modified while the results are in use; the
+// encoding of a value that had to be decoded is allocated on its own.
+func (p *Path) QueryJSONRaw(data []byte, opts ...jsontext.Options) ([]jsontext.Value, error) {
+	vals, err := p.streamJSONRaw(data, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("jsonpath: invalid JSON document: %w", err)
+	}
+	return vals, nil
+}
+
 // ErrNoMatch is returned by [Path.QueryOne] when the query selects no node.
 var ErrNoMatch = errors.New("jsonpath: query selected no node")
 

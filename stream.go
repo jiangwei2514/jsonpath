@@ -55,6 +55,12 @@ import (
 // in memory. It therefore costs its whole size even if the rest of the query
 // selects only a small part of it.
 //
+// The raw entry points ([Path.StreamRaw]) yield the JSON text of the values.
+// A value that is a result when the stream reaches it, as input of the end of
+// the query, is read as text and never decoded (see streamer.final); the
+// values kept in selector order or in a window are kept as text too, and a
+// filter of the last segment decodes only what it tests.
+//
 // Descendant segments, negative-step slices and segments that mix a wildcard,
 // slice or filter with other selectors are evaluated in memory on the subtree
 // they apply to. If a filter refers to the root ($), the whole document is
@@ -91,6 +97,11 @@ type streamPlan struct {
 	slice        *sliceSelector
 	filter       *filterSelector
 	proj         map[string]struct{} // streamFilter: see projectableNames
+	// testProj is set for a filter of the last segment to the members of a
+	// candidate that the filter observes, or nil if it observes the candidate
+	// as a whole. When the results are yielded as text, the decoded candidate
+	// only serves the filter, so the other members are skipped; see filterRaw.
+	testProj map[string]struct{}
 }
 
 // planFor returns the plan that evaluates s on the token stream, and reports
@@ -131,7 +142,11 @@ func planFor(s *segment, segs []*segment, i int) (streamPlan, bool) {
 	case wildcardSelector:
 		return streamPlan{mode: streamWildcard}, true
 	case *filterSelector:
-		return streamPlan{mode: streamFilter, filter: sel, proj: projectableNames(sel, segs, i)}, true
+		p := streamPlan{mode: streamFilter, filter: sel, proj: projectableNames(sel, segs, i)}
+		if i+1 == len(segs) {
+			p.testProj = filterNames(sel)
+		}
+		return p, true
 	case *sliceSelector:
 		if sel.step <= 0 {
 			return streamPlan{}, false
@@ -217,14 +232,52 @@ func (p *Path) StreamValues(r io.Reader, opts ...jsontext.Options) iter.Seq2[*Va
 	}
 }
 
+// StreamRaw is like [Path.StreamValues] but yields the JSON text of each
+// resulting value instead of decoding it into a [*Value]. A value that the
+// stream reaches as a result is never decoded: its text is read past like a
+// skipped value, which saves most of the cost of the results when they are
+// decoded into Go values anyway, for example with [encoding/json/v2.Unmarshal], or passed
+// on as they are. A filter of the last segment still decodes the members of a
+// candidate that it tests, and nothing else; on a stream the candidate is then
+// scanned twice, once as text and once to decode them, which costs about as
+// much as decoding it in full when it has few members. [Path.QueryJSONRaw]
+// scans it once.
+//
+// The text is the exact input text of the value, without the whitespace
+// around it, when the stream reaches the value directly. A value selected
+// from one that had to be decoded on the way, by the segments evaluated in
+// memory or after a value kept in memory (see [Path.StreamPrefix]), is yielded
+// as its compact encoding by [Value.AppendJSON] instead; both denote the same
+// JSON value. The results are those of StreamValues, in the same order.
+//
+// The yielded text is valid only until the next iteration and must not be
+// modified; use [bytes.Clone] to keep it.
+func (p *Path) StreamRaw(r io.Reader, opts ...jsontext.Options) iter.Seq2[jsontext.Value, error] {
+	return func(yield func(jsontext.Value, error) bool) {
+		p.newRawStreamer(jsontext.NewDecoder(r, opts...), yield).stream()
+	}
+}
+
+// StreamDecoderRaw is like [Path.StreamDecoderValues] but yields the JSON text
+// of the values, like [Path.StreamRaw].
+func (p *Path) StreamDecoderRaw(dec *jsontext.Decoder) iter.Seq2[jsontext.Value, error] {
+	return func(yield func(jsontext.Value, error) bool) {
+		p.newRawStreamer(dec, yield).streamDecoder()
+	}
+}
+
 // stream implements [Path.Stream] and [Path.StreamValues]: exactly one of
 // yield and yieldValue is set, see [Path.newStreamer].
 func (p *Path) stream(dec *jsontext.Decoder, yield func(Node, error) bool, yieldValue func(*Value, error) bool) {
-	s := p.newStreamer(dec, yield, yieldValue)
+	p.newStreamer(dec, yield, yieldValue).stream()
+}
+
+// stream evaluates the query on the single JSON text of the decoder.
+func (s *streamer) stream() {
 	if !s.run() {
 		return
 	}
-	if err := expectEOF(dec); err != nil {
+	if err := expectEOF(s.dec); err != nil {
 		s.yieldErr(err)
 	}
 }
@@ -232,25 +285,54 @@ func (p *Path) stream(dec *jsontext.Decoder, yield func(Node, error) bool, yield
 // streamJSON evaluates the query on the token stream of data and collects the
 // resulting nodes. Unlike [Path.Stream], it returns no node if data is invalid.
 func (p *Path) streamJSON(data []byte, opts ...jsontext.Options) (NodeList, error) {
-	// A *bytes.Buffer lets jsontext decode straight out of data, see ParseJSON.
-	dec := jsontext.NewDecoder(bytes.NewBuffer(data), opts...)
 	var nodes NodeList
-	s := p.newStreamer(dec, func(n Node, err error) bool {
+	s := p.newStreamer(newBufferedDecoder(data, opts), func(n Node, err error) bool {
 		if err != nil {
 			return false
 		}
 		nodes = append(nodes, n)
 		return true
 	}, nil)
-	s.buffered = true
-	s.input = data
-	if !s.run() {
-		return nil, s.err
-	}
-	if err := expectEOF(dec); err != nil {
+	if err := s.collect(data); err != nil {
 		return nil, err
 	}
 	return nodes, nil
+}
+
+// streamJSONRaw is like streamJSON for [Path.QueryJSONRaw]: it collects the
+// JSON text of the resulting values, which alias data when the stream reaches
+// them directly.
+func (p *Path) streamJSONRaw(data []byte, opts ...jsontext.Options) ([]jsontext.Value, error) {
+	var vals []jsontext.Value
+	s := p.newRawStreamer(newBufferedDecoder(data, opts), func(v jsontext.Value, err error) bool {
+		if err != nil {
+			return false
+		}
+		vals = append(vals, v)
+		return true
+	})
+	if err := s.collect(data); err != nil {
+		return nil, err
+	}
+	return vals, nil
+}
+
+// newBufferedDecoder returns a decoder of data. A *bytes.Buffer lets jsontext
+// decode straight out of data, see ParseJSON.
+func newBufferedDecoder(data []byte, opts []jsontext.Options) *jsontext.Decoder {
+	return jsontext.NewDecoder(bytes.NewBuffer(data), opts...)
+}
+
+// collect evaluates the query on data, which the decoder of s reads, for the
+// entry points that collect the results instead of streaming them; they
+// consume every result, so the evaluation only stops on an error.
+func (s *streamer) collect(data []byte) error {
+	s.buffered = true
+	s.input = data
+	if !s.run() {
+		return s.err
+	}
+	return expectEOF(s.dec)
 }
 
 // StreamDecoder reads the next JSON value from dec and yields the resulting
@@ -282,10 +364,15 @@ func (p *Path) StreamDecoderValues(dec *jsontext.Decoder) iter.Seq2[*Value, erro
 // streamDecoder implements [Path.StreamDecoder] and [Path.StreamDecoderValues],
 // like [Path.stream].
 func (p *Path) streamDecoder(dec *jsontext.Decoder, yield func(Node, error) bool, yieldValue func(*Value, error) bool) {
-	depth := dec.StackDepth()
-	s := p.newStreamer(dec, yield, yieldValue)
+	p.newStreamer(dec, yield, yieldValue).streamDecoder()
+}
+
+// streamDecoder evaluates the query on the next value of the decoder, and
+// leaves the decoder after that value if the consumer stops early.
+func (s *streamer) streamDecoder() {
+	depth := s.dec.StackDepth()
 	if !s.run() && s.stopped {
-		skipToDepth(dec, depth)
+		skipToDepth(s.dec, depth)
 	}
 }
 
@@ -321,7 +408,14 @@ type streamer struct {
 	// also disables location tracking: with a nil root, child and elem return
 	// nil, so no location is ever allocated.
 	yieldValue func(*Value, error) bool
-	start      *location // rootLocation, or nil when paths are not tracked
+	// yieldRaw is set instead of yield by the raw entry points, which yield
+	// the JSON text of the values; it disables location tracking too. The
+	// values that are results when the stream reaches them are never decoded,
+	// see final, and the others are encoded, see encode.
+	yieldRaw func(jsontext.Value, error) bool
+	// out holds the encoding of the last value yielded by encode.
+	out   []byte
+	start *location // rootLocation, or nil when paths are not tracked
 	// buffered reports that dec reads from a byte slice that outlives the
 	// stream, as in streamJSON.
 	//
@@ -337,13 +431,15 @@ type streamer struct {
 	// alive, and ReadValue would have to hold each skipped value in memory.
 	buffered bool
 	// input is the byte slice a buffered dec reads, from its first byte, or nil.
-	// The raw window takes the text of an element from it, see rawPush.
+	// It is set only by the entry points that collect their results, see
+	// collect. Raw text is taken from it, see readRaw, and then outlives the
+	// stream.
 	input   []byte
 	stopped bool // the consumer stopped the iteration
 	err     error
 	bufs    []streamBuf // per streamed segment, allocated on demand
-	// rawDec decodes the elements kept as raw text in a window, see
-	// decodeRaw. It is allocated on first use, like rawR.
+	// rawDec decodes the values kept or read as raw text, see rawDecoder. It
+	// is allocated on first use, like rawR.
 	rawDec *jsontext.Decoder
 	rawR   bytes.Reader
 	// name holds the name of the member a filter tests, see objectFilter.
@@ -374,6 +470,9 @@ type selState struct {
 	done bool      // matched, or known to select nothing
 	v    *Value    // the value it matched, until its turn comes
 	loc  *location // the location of v
+	// raw is the text of the value it matched instead of v when that value is
+	// a result yielded as text, see streamer.final.
+	raw []byte
 }
 
 // reset prepares b for a new container with n selectors and a window of hold
@@ -458,13 +557,13 @@ func matchKey[K comparable](keys []K, b *streamBuf, key K) (first, n int) {
 	return first, n
 }
 
-// keepKey records v, located at loc, as the value of every selector from
-// first on that has not matched yet and selects key. The value is shared when
-// several selectors select the same child.
-func keepKey[K comparable](keys []K, b *streamBuf, key K, first int, v *Value, loc *location) {
+// keepKey records st, the matched state of a child, as the state of every
+// selector from first on that has not matched yet and selects key. The value
+// is shared when several selectors select the same child.
+func keepKey[K comparable](keys []K, b *streamBuf, key K, first int, st selState) {
 	for k := first; k < len(keys); k++ {
 		if !b.sels[k].done && keys[k] == key {
-			b.sels[k] = selState{done: true, v: v, loc: loc}
+			b.sels[k] = st
 		}
 	}
 }
@@ -501,6 +600,22 @@ func (p *Path) newStreamer(dec *jsontext.Decoder, yield func(Node, error) bool, 
 	return s
 }
 
+// newRawStreamer returns a streamer for the raw entry points, which yield the
+// JSON text of the values.
+func (p *Path) newRawStreamer(dec *jsontext.Decoder, yield func(jsontext.Value, error) bool) *streamer {
+	s := p.newStreamer(dec, nil, nil)
+	s.yieldRaw = yield
+	s.start = nil
+	return s
+}
+
+// final reports whether a value that is input to segment i is a result that
+// is yielded as text, so that it is never decoded: the query ends at i and the
+// consumer takes the JSON text of the values.
+func (s *streamer) final(i int) bool {
+	return s.yieldRaw != nil && i == len(s.segs)
+}
+
 // buf returns the scratch buffers of segment i, allocating them on first use.
 func (s *streamer) buf(i int) *streamBuf {
 	if s.bufs == nil {
@@ -512,9 +627,12 @@ func (s *streamer) buf(i int) *streamBuf {
 // yieldNode passes a result node to the consumer.
 func (s *streamer) yieldNode(n Node) bool {
 	var ok bool
-	if s.yieldValue != nil {
+	switch {
+	case s.yieldRaw != nil:
+		return s.yieldText(s.encode(n.Value))
+	case s.yieldValue != nil:
 		ok = s.yieldValue(n.Value, nil)
-	} else {
+	default:
 		ok = s.yield(n, nil)
 	}
 	if !ok {
@@ -524,11 +642,35 @@ func (s *streamer) yieldNode(n Node) bool {
 	return true
 }
 
+// yieldText passes the JSON text of a result to the consumer of yieldRaw.
+func (s *streamer) yieldText(raw []byte) bool {
+	if !s.yieldRaw(raw, nil) {
+		s.stopped = true
+		return false
+	}
+	return true
+}
+
+// encode returns the JSON text of v, a result that was decoded, for yieldRaw.
+// The results that are collected (see collect) must outlive the stream, so
+// each is encoded on its own; a streamed result is valid only until the next
+// one, so the same buffer is reused.
+func (s *streamer) encode(v *Value) []byte {
+	if s.input != nil {
+		return v.AppendJSON(nil)
+	}
+	s.out = v.AppendJSON(s.out[:0])
+	return s.out
+}
+
 // yieldErr passes an error to the consumer. Every error is yielded last.
 func (s *streamer) yieldErr(err error) {
-	if s.yieldValue != nil {
+	switch {
+	case s.yieldRaw != nil:
+		s.yieldRaw(nil, err)
+	case s.yieldValue != nil:
 		s.yieldValue(nil, err)
-	} else {
+	default:
 		s.yield(Node{}, err)
 	}
 }
@@ -620,6 +762,11 @@ func (s *streamer) emitPending(i int, b *streamBuf) bool {
 			if !s.emit(v, st.loc, i+1) {
 				return false
 			}
+		} else if raw := st.raw; raw != nil {
+			st.raw = nil
+			if !s.yieldText(raw) {
+				return false
+			}
 		}
 		b.next++
 	}
@@ -634,44 +781,111 @@ func (s *streamer) decode() (*Value, error) {
 	return s.vd.decode(s.dec)
 }
 
-// rawPush reads the next value of the decoder as raw text and keeps it in the
-// raw window of b as the element at index j. The returned text is valid until
-// the slot is reused.
+// readRaw reads the next value of the decoder as raw text.
 //
-// The text ReadValue returns is valid only until the next read, so it is
-// copied into the slot, unless the decoder reads s.input: ReadValue returns the
-// exact bytes of the input, which end at InputOffset, so the same text is then
-// taken from s.input, which outlives the stream, and kept without copying.
-func (s *streamer) rawPush(b *streamBuf, j int64) ([]byte, error) {
+// The text ReadValue returns is valid only until the next read, unless the
+// decoder reads s.input: ReadValue returns the exact bytes of the input, which
+// end at InputOffset, so the same text is then taken from s.input, which
+// outlives the stream.
+func (s *streamer) readRaw() ([]byte, error) {
 	raw, err := s.dec.ReadValue()
 	if err != nil {
 		return nil, err
 	}
 	if s.input != nil {
 		end := s.dec.InputOffset()
-		return b.rawPush(j, s.input[end-int64(len(raw)):end:end], true), nil
+		return s.input[end-int64(len(raw)) : end : end], nil
 	}
-	return b.rawPush(j, raw, false), nil
+	return raw, nil
 }
 
-// decodeRaw decodes an element kept as raw text. The text has already been
-// validated by the decoder it was read from, and is decoded with the same
-// options, so the result is the value s.vd.decode would have returned. That
-// validation included the duplicate name check, which is therefore not done
-// again.
-func (s *streamer) decodeRaw(raw []byte) (*Value, error) {
+// keepRaw returns text read by readRaw, or kept in a raw window, in a form
+// that stays valid while it is kept for its turn in selector order: text taken
+// from s.input is valid as it is, and other text is copied.
+func (s *streamer) keepRaw(raw []byte) []byte {
+	if s.input != nil {
+		return raw
+	}
+	return bytes.Clone(raw)
+}
+
+// keepNext reads the next value of the decoder, which a selector matched
+// before its turn, located at loc, as input of segment i, and returns the state
+// it is kept in until then: its text when it is a result yielded as text (see
+// final), or else the decoded value.
+func (s *streamer) keepNext(i int, loc *location) (selState, error) {
+	if s.final(i) {
+		raw, err := s.readRaw()
+		if err != nil {
+			return selState{}, err
+		}
+		return selState{done: true, raw: s.keepRaw(raw)}, nil
+	}
+	v, err := s.decode()
+	if err != nil {
+		return selState{}, err
+	}
+	return selState{done: true, v: v, loc: loc}, nil
+}
+
+// windowed returns the state of a selector that matched raw, an element kept
+// in a raw window, located at loc, as input of segment i: the text itself when
+// it is a result yielded as text (see final), or else the decoded element. The
+// text is valid until its slot is reused, see keepRaw.
+func (s *streamer) windowed(i int, raw []byte, loc *location) (selState, error) {
+	if s.final(i) {
+		return selState{done: true, raw: raw}, nil
+	}
+	v, err := s.decodeRaw(raw)
+	if err != nil {
+		return selState{}, err
+	}
+	return selState{done: true, v: v, loc: loc}, nil
+}
+
+// rawPush reads the next value of the decoder as raw text and keeps it in the
+// raw window of b as the element at index j. The returned text is valid until
+// the slot is reused: it is copied into the slot, unless it is taken from
+// s.input (see readRaw), which outlives the stream, and kept without copying.
+func (s *streamer) rawPush(b *streamBuf, j int64) ([]byte, error) {
+	raw, err := s.readRaw()
+	if err != nil {
+		return nil, err
+	}
+	return b.rawPush(j, raw, s.input != nil), nil
+}
+
+// rawDecoder returns a decoder of raw, text that has already been validated
+// by the decoder it was read from. It is decoded with the same options, so it
+// decodes to the value s.vd.decode would have returned. That validation
+// included the duplicate name check, which is therefore not done again.
+func (s *streamer) rawDecoder(raw []byte) *jsontext.Decoder {
 	s.rawR.Reset(raw)
 	if s.rawDec == nil {
 		s.rawDec = jsontext.NewDecoder(&s.rawR, s.dec.Options(), jsontext.AllowDuplicateNames(true))
 	} else {
 		s.rawDec.Reset(&s.rawR, s.dec.Options(), jsontext.AllowDuplicateNames(true))
 	}
-	return s.vd.decode(s.rawDec)
+	return s.rawDec
+}
+
+// decodeRaw decodes an element kept as raw text, see rawDecoder.
+func (s *streamer) decodeRaw(raw []byte) (*Value, error) {
+	return s.vd.decode(s.rawDecoder(raw))
 }
 
 // value processes the next value of the decoder, located at loc, as input
 // of segment i. It returns false if processing must stop.
 func (s *streamer) value(i int, loc *location) bool {
+	if s.final(i) {
+		// The value is a result that is yielded as text: it is read past
+		// like a skipped value, and never decoded.
+		raw, err := s.readRaw()
+		if err != nil {
+			return s.fail(err)
+		}
+		return s.yieldText(raw)
+	}
 	if i == s.prefix {
 		v, err := s.decode()
 		if err != nil {
@@ -770,6 +984,12 @@ func (s *streamer) objectFilter(i int, p *streamPlan, loc *location) bool {
 		if err != nil {
 			return s.fail(err)
 		}
+		if s.final(i + 1) {
+			if !s.filterRaw(p) {
+				return false
+			}
+			continue
+		}
 		if loc != nil {
 			s.name = append(s.name[:0], tok.String()...)
 		}
@@ -797,7 +1017,14 @@ func (s *streamer) arrayFilter(i int, p *streamPlan, loc *location) bool {
 	if !s.delim() {
 		return false
 	}
+	final := s.final(i + 1)
 	for j := 0; s.dec.PeekKind() != jsontext.KindEndArray; j++ {
+		if final {
+			if !s.filterRaw(p) {
+				return false
+			}
+			continue
+		}
 		v, err := s.candidate(p)
 		if err != nil {
 			return s.fail(err)
@@ -807,6 +1034,51 @@ func (s *streamer) arrayFilter(i int, p *streamPlan, loc *location) bool {
 		}
 	}
 	return s.delim()
+}
+
+// filterRaw applies the filter of p to the next candidate, a result that is
+// yielded as text if it passes (see final). The value decoded for the filter
+// serves it alone, so it keeps only the members the filter observes; see
+// streamPlan.testProj.
+//
+// With s.input the candidate is decoded straight from the decoder, and its
+// text is then taken from s.input: it ends where the decoder stopped, and
+// starts after the end of the previous token, past the whitespace and the
+// colon or comma before it, which no JSON value starts with. Otherwise the
+// candidate is read as text first and decoded from it, which reads it twice.
+func (s *streamer) filterRaw(p *streamPlan) bool {
+	var raw []byte
+	var v *Value
+	var err error
+	if s.input != nil {
+		start := s.dec.InputOffset()
+		if v, err = s.testCandidate(s.dec, p, true); err != nil {
+			return s.fail(err)
+		}
+		end := s.dec.InputOffset()
+		raw = bytes.TrimLeft(s.input[start:end:end], " \t\r\n,:")
+	} else {
+		if raw, err = s.readRaw(); err != nil {
+			return s.fail(err)
+		}
+		if v, err = s.testCandidate(s.rawDecoder(raw), p, false); err != nil {
+			return s.fail(err)
+		}
+	}
+	if !p.filter.expr.test(s.rest.root, v) {
+		return true
+	}
+	return s.yieldText(raw)
+}
+
+// testCandidate decodes the next value of dec, a candidate of the filter of p
+// that is decoded for the filter alone, see filterRaw. buffered is passed on
+// to decodeObject, see skipValue.
+func (s *streamer) testCandidate(dec *jsontext.Decoder, p *streamPlan, buffered bool) (*Value, error) {
+	if p.testProj != nil && dec.PeekKind() == jsontext.KindBeginObject {
+		return s.vd.decodeObject(dec, p.testProj, buffered)
+	}
+	return s.vd.decodeShared(dec)
 }
 
 // candidate reads the next filter candidate. Candidates are objects in
@@ -863,16 +1135,15 @@ func (s *streamer) objectNames(i int, p *streamPlan, loc *location) bool {
 			b.resolve(first)
 		default:
 			// A later selector matched before an earlier one, so the value is
-			// kept until its turn comes. The member is decoded once even when
-			// several selectors name it. The name is taken before decoding,
+			// kept until its turn comes. The member is read once even when
+			// several selectors name it. The name is taken before reading,
 			// which invalidates tok.
 			name := tok.String()
-			cl := loc.child(&s.locs, name)
-			v, err := s.decode()
+			st, err := s.keepNext(i+1, loc.child(&s.locs, name))
 			if err != nil {
 				return s.fail(err)
 			}
-			keepKey(p.names, b, name, first, v, cl)
+			keepKey(p.names, b, name, first, st)
 		}
 		if !s.emitPending(i, b) {
 			return false
@@ -936,11 +1207,15 @@ func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
 				return s.fail(err)
 			}
 			if n > 0 {
-				v, err := s.decodeRaw(raw)
+				st, err := s.windowed(i+1, raw, loc.elem(&s.locs, int(j)))
 				if err != nil {
 					return s.fail(err)
 				}
-				keepKey(p.indexes, b, j, first, v, loc.elem(&s.locs, int(j)))
+				if st.raw != nil {
+					// The slot may be reused before the turn of the element.
+					st.raw = s.keepRaw(st.raw)
+				}
+				keepKey(p.indexes, b, j, first, st)
 			}
 		case n == 0:
 			if !s.skip() {
@@ -953,11 +1228,11 @@ func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
 			b.resolve(first)
 		default:
 			// A later selector matched before an earlier one.
-			v, err := s.decode()
+			st, err := s.keepNext(i+1, loc.elem(&s.locs, int(j)))
 			if err != nil {
 				return s.fail(err)
 			}
-			keepKey(p.indexes, b, j, first, v, loc.elem(&s.locs, int(j)))
+			keepKey(p.indexes, b, j, first, st)
 		}
 		j++
 		if !s.emitPending(i, b) {
@@ -971,11 +1246,12 @@ func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
 	for k := b.next; k < len(p.indexes); k++ {
 		if idx := p.indexes[k]; !b.sels[k].done && idx < 0 {
 			if at := j + idx; at >= 0 {
-				v, err := s.decodeRaw(b.rawAt(at))
+				// No slot is reused before these are emitted below.
+				st, err := s.windowed(i+1, b.rawAt(at), loc.elem(&s.locs, int(at)))
 				if err != nil {
 					return s.fail(err)
 				}
-				b.sels[k] = selState{done: true, v: v, loc: loc.elem(&s.locs, int(at))}
+				b.sels[k] = st
 			}
 		}
 	}
@@ -1007,7 +1283,14 @@ func (s *streamer) arraySlice(i int, p *streamPlan, loc *location) bool {
 			return false
 		}
 		lower, upper := p.slice.bounds(j)
+		final := s.final(i + 1)
 		for k := lower; k < upper; k += p.slice.step {
+			if final {
+				if !s.yieldText(b.rawAt(k)) {
+					return false
+				}
+				continue
+			}
 			v, err := s.decodeRaw(b.rawAt(k))
 			if err != nil {
 				return s.fail(err)
@@ -1017,6 +1300,28 @@ func (s *streamer) arraySlice(i int, p *streamPlan, loc *location) bool {
 			}
 		}
 		return true
+	}
+	if s.final(i + 1) {
+		// A negative end whose results are yielded as text: the window keeps
+		// the text of the elements on the step, like the one of a negative
+		// start, and an element is yielded once enough elements follow it,
+		// before its slot is reused. Elements off the step leave an empty slot.
+		for ; s.dec.PeekKind() != jsontext.KindEndArray; j++ {
+			if ej := j - p.hold; ej >= 0 && inSliceFrom(p.slice, ej) {
+				if !s.yieldText(b.rawAt(ej)) {
+					return false
+				}
+			}
+			if !inSliceFrom(p.slice, j) {
+				if !s.skip() {
+					return false
+				}
+				b.rawPush(j, nil, false)
+			} else if _, err := s.rawPush(b, j); err != nil {
+				return s.fail(err)
+			}
+		}
+		return s.delim()
 	}
 	// A negative end: an element on the step is selected once enough elements
 	// follow it, so most of the window are results and it is kept decoded.
@@ -1075,8 +1380,8 @@ func projectableNames(f *filterSelector, segs []*segment, i int) map[string]stru
 	if i+1 >= len(segs) {
 		return nil
 	}
-	names := make(map[string]struct{}, 2)
-	if !collectExprNames(f.expr, names) {
+	names := filterNames(f)
+	if names == nil {
 		return nil
 	}
 	// Only the first segment after the filter selects members of the candidate;
@@ -1095,6 +1400,16 @@ func projectableNames(f *filterSelector, segs []*segment, i int) map[string]stru
 		default:
 			return nil
 		}
+	}
+	return names
+}
+
+// filterNames returns the members of a candidate that f observes, or nil if
+// it observes the candidate as a whole; see projectableNames.
+func filterNames(f *filterSelector) map[string]struct{} {
+	names := make(map[string]struct{}, 2)
+	if !collectExprNames(f.expr, names) {
+		return nil
 	}
 	return names
 }

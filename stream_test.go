@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"math/rand/v2"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 func collect(t *testing.T, seq func(func(Node, error) bool)) (NodeList, error) {
@@ -24,6 +26,40 @@ func collect(t *testing.T, seq func(func(Node, error) bool)) (NodeList, error) {
 		nodes = append(nodes, n)
 	}
 	return nodes, nil
+}
+
+// collectRaw decodes, with opts, the JSON texts that a raw entry point yields.
+// Each text is decoded before the next iteration, since it is valid until
+// then only.
+func collectRaw(seq iter.Seq2[jsontext.Value, error], opts ...jsontext.Options) ([]*Value, error) {
+	var vals []*Value
+	for raw, err := range seq {
+		if err != nil {
+			return vals, err
+		}
+		v, err := DecodeValue(jsontext.NewDecoder(bytes.NewReader(raw), opts...))
+		if err != nil {
+			return vals, fmt.Errorf("yielded %q: %w", raw, err)
+		}
+		vals = append(vals, v)
+	}
+	return vals, nil
+}
+
+// queryJSONRaw decodes, with opts, the JSON texts that QueryJSONRaw returns,
+// once all of them have been collected.
+func queryJSONRaw(p *Path, data []byte, opts ...jsontext.Options) ([]*Value, error) {
+	raws, err := p.QueryJSONRaw(data, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return collectRaw(func(yield func(jsontext.Value, error) bool) {
+		for _, raw := range raws {
+			if !yield(raw, nil) {
+				return
+			}
+		}
+	}, opts...)
 }
 
 // TestStreamCompliance checks that streaming produces exactly the same
@@ -55,6 +91,14 @@ func TestStreamCompliance(t *testing.T) {
 			if !Array(got.Values()...).Equal(Array(want.Values()...)) || !slices.Equal(got.NormalizedPaths(), want.NormalizedPaths()) {
 				t.Errorf("Stream(%q)\n got: %v %q\nwant: %v %q", tc.Selector,
 					Array(got.Values()...), got.NormalizedPaths(), Array(want.Values()...), want.NormalizedPaths())
+			}
+			raw, err := collectRaw(p.StreamRaw(bytes.NewReader(tc.Document)))
+			if err != nil || !Array(raw...).Equal(Array(want.Values()...)) {
+				t.Errorf("StreamRaw(%q)\n got: %v, %v\nwant: %v", tc.Selector, Array(raw...), err, Array(want.Values()...))
+			}
+			raw, err = queryJSONRaw(p, tc.Document)
+			if err != nil || !Array(raw...).Equal(Array(want.Values()...)) {
+				t.Errorf("QueryJSONRaw(%q)\n got: %v, %v\nwant: %v", tc.Selector, Array(raw...), err, Array(want.Values()...))
 			}
 		})
 	}
@@ -326,6 +370,78 @@ func TestQueryJSONRawWindow(t *testing.T) {
 	}
 }
 
+// TestStreamRaw checks the text that the raw entry points yield: the exact
+// input text of a value that the stream reaches as a result, whatever kept it
+// (a window, selector order or a filter of the last segment), and the compact
+// encoding of a value that was decoded on the way. QueryJSONRaw takes the
+// exact text out of data without copying it.
+func TestStreamRaw(t *testing.T) {
+	const doc = `{"a": [ {"s": "\u00e9", "n": 1.50E1, "t": [ 1 ] } , 2 , "x\/y" ],
+	  "o": {"k" : "v" , "j": 3} }`
+	const obj = `{"s": "\u00e9", "n": 1.50E1, "t": [ 1 ] }`
+	for _, tt := range []struct {
+		query string
+		want  []string
+	}{
+		{`$`, []string{doc}},
+		{`$.a[0]`, []string{obj}},
+		{`$.a[*]`, []string{obj, `2`, `"x\/y"`}},
+		{`$.o.*`, []string{`"v"`, `3`}},
+		{`$.a[1:]`, []string{`2`, `"x\/y"`}},
+		{`$.a[?@.n > 10]`, []string{obj}},   // the filter observes n only
+		{`$.a[?@ == 2]`, []string{`2`}},     // the filter observes the candidate
+		{`$.o[?@ == 'v']`, []string{`"v"`}}, // object filter
+		{`$.a[-1]`, []string{`"x\/y"`}},
+		{`$.a[-1,0]`, []string{`"x\/y"`, obj}}, // 0 is kept while the window moves on
+		{`$.a[-2:]`, []string{`2`, `"x\/y"`}},
+		{`$.a[:-1]`, []string{obj, `2`}},
+		{`$.a[::2]`, []string{obj, `"x\/y"`}},
+		{`$.a[:-1:2]`, []string{obj}},
+		{`$.a[2,1]`, []string{`"x\/y"`, `2`}},  // 1 is kept for its turn
+		{`$.o['j','k']`, []string{`3`, `"v"`}}, // k is kept for its turn
+		// Values decoded on the way are yielded as their compact encoding.
+		{`$..n`, []string{`1.50E1`}},
+		{`$..s`, []string{`"é"`}},
+		{`$['o','a'][0]`, []string{`{"s":"é","n":1.50E1,"t":[1]}`}},
+		{`$.a[-3].t`, []string{`[1]`}},
+	} {
+		p := MustParse(tt.query)
+		var got []string
+		for raw, err := range p.StreamRaw(iotest.OneByteReader(strings.NewReader(doc))) {
+			if err != nil {
+				t.Fatalf("StreamRaw(%s): %v", tt.query, err)
+			}
+			got = append(got, string(raw))
+		}
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("StreamRaw(%s) = %q, want %q", tt.query, got, tt.want)
+		}
+		data := []byte(doc)
+		vals, err := p.QueryJSONRaw(data)
+		if err != nil {
+			t.Fatalf("QueryJSONRaw(%s): %v", tt.query, err)
+		}
+		got = got[:0]
+		for _, v := range vals {
+			got = append(got, string(v))
+		}
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("QueryJSONRaw(%s) = %q, want %q", tt.query, got, tt.want)
+		}
+	}
+
+	data := []byte(doc)
+	vals, err := MustParse(`$.a[-1,0]`).QueryJSONRaw(data)
+	if err != nil || len(vals) != 2 {
+		t.Fatalf("QueryJSONRaw: %q, %v", vals, err)
+	}
+	for _, v := range vals {
+		if off := bytes.Index(data, v); off < 0 || &data[off] != &v[0] || cap(v) != len(v) {
+			t.Errorf("QueryJSONRaw: %q is not a subslice of data that ends at the value", v)
+		}
+	}
+}
+
 // TestStreamFilterProjection checks that a filter candidate keeps exactly the
 // members the query can observe, and that streaming still matches Query.
 func TestStreamFilterProjection(t *testing.T) {
@@ -563,6 +679,16 @@ func TestStreamSelectors(t *testing.T) {
 		}
 		if !Array(vals...).Equal(Array(want.Values()...)) {
 			t.Errorf("StreamValues(%q)\n got: %v\nwant: %v", selector, Array(vals...), Array(want.Values()...))
+		}
+		// One byte at a time, so that the decoder refills its buffer within
+		// the values that the raw text of the results is read from.
+		raw, err := collectRaw(p.StreamRaw(iotest.OneByteReader(strings.NewReader(doc))))
+		if err != nil || !Array(raw...).Equal(Array(want.Values()...)) {
+			t.Errorf("StreamRaw(%q)\n got: %v, %v\nwant: %v", selector, Array(raw...), err, Array(want.Values()...))
+		}
+		raw, err = queryJSONRaw(p, []byte(doc))
+		if err != nil || !Array(raw...).Equal(Array(want.Values()...)) {
+			t.Errorf("QueryJSONRaw(%q)\n got: %v, %v\nwant: %v", selector, Array(raw...), err, Array(want.Values()...))
 		}
 	}
 }
@@ -899,6 +1025,14 @@ func TestStreamDifferential(t *testing.T) {
 		if !Array(vals...).Equal(Array(want.Values()...)) {
 			fail("StreamValues(%s) on %s\n got: %v\nwant: %v", selector, doc, Array(vals...), Array(want.Values()...))
 		}
+		raw, err := collectRaw(p.StreamRaw(iotest.OneByteReader(strings.NewReader(doc)), opts...), opts...)
+		if err != nil || !Array(raw...).Equal(Array(want.Values()...)) {
+			fail("StreamRaw(%s) on %s\n got: %v, %v\nwant: %v", selector, doc, Array(raw...), err, Array(want.Values()...))
+		}
+		raw, err = queryJSONRaw(p, []byte(doc), opts...)
+		if err != nil || !Array(raw...).Equal(Array(want.Values()...)) {
+			fail("QueryJSONRaw(%s) on %s\n got: %v, %v\nwant: %v", selector, doc, Array(raw...), err, Array(want.Values()...))
+		}
 
 		if len(want) > 0 {
 			stop := 1 + r.IntN(len(want))
@@ -919,6 +1053,29 @@ func TestStreamDifferential(t *testing.T) {
 			if next, err := dec.ReadValue(); err != nil || string(next) != `{"next":1}` {
 				fail("StreamDecoder(%s) on %s, stopped after %d: next value = %s, %v", selector, doc, stop, next, err)
 			}
+
+			dec = jsontext.NewDecoder(strings.NewReader(doc+` {"next":1}`), opts...)
+			var rawPart []*Value
+			for raw, err := range p.StreamDecoderRaw(dec) {
+				if err != nil {
+					fail("StreamDecoderRaw(%s) on %s: %v", selector, doc, err)
+					break
+				}
+				v, err := DecodeValue(jsontext.NewDecoder(bytes.NewReader(raw), opts...))
+				if err != nil {
+					fail("StreamDecoderRaw(%s) on %s: yielded %q: %v", selector, doc, raw, err)
+					break
+				}
+				if rawPart = append(rawPart, v); len(rawPart) == stop {
+					break
+				}
+			}
+			if !Array(rawPart...).Equal(Array(want[:stop].Values()...)) {
+				fail("StreamDecoderRaw(%s) on %s, stopped after %d: got %v", selector, doc, stop, Array(rawPart...))
+			}
+			if next, err := dec.ReadValue(); err != nil || string(next) != `{"next":1}` {
+				fail("StreamDecoderRaw(%s) on %s, stopped after %d: next value = %s, %v", selector, doc, stop, next, err)
+			}
 		}
 
 		if doc[0] == '{' || doc[0] == '[' {
@@ -938,6 +1095,14 @@ func TestStreamDifferential(t *testing.T) {
 			if last == nil || len(part) > len(want) || !same(part, want[:len(part)]) {
 				fail("Stream(%s) on truncated %s: got %v %q, %v; want a prefix of %v and an error", selector, cut,
 					Array(part.Values()...), part.NormalizedPaths(), last, Array(want.Values()...))
+			}
+			if vals, err := p.QueryJSONRaw([]byte(cut), opts...); err == nil || vals != nil {
+				fail("QueryJSONRaw(%s) on truncated %s: values = %q, err = %v", selector, cut, vals, err)
+			}
+			raw, err := collectRaw(p.StreamRaw(strings.NewReader(cut), opts...), opts...)
+			if err == nil || len(raw) > len(want) || !Array(raw...).Equal(Array(want[:len(raw)].Values()...)) {
+				fail("StreamRaw(%s) on truncated %s: got %v, %v; want a prefix of %v and an error", selector, cut,
+					Array(raw...), err, Array(want.Values()...))
 			}
 		}
 	}
@@ -1032,6 +1197,87 @@ func BenchmarkStreamModes(b *testing.B) {
 					}
 				}
 			}
+		})
+	}
+}
+
+// BenchmarkRaw compares the raw entry points, which never decode the results,
+// with the ones that decode them, also when the results are then decoded into
+// a struct: through AppendJSON for a *Value, straight from the text otherwise.
+func BenchmarkRaw(b *testing.B) {
+	data := largeDocument(20000)
+	type item struct {
+		ID    int `json:"id"`
+		Price int `json:"price"`
+	}
+	for _, tt := range []struct {
+		name, query string
+	}{
+		{"Wildcard", `$.items[*]`},
+		{"Filter", `$.items[?@.price < 50]`},
+		{"FilterWide", `$.skip[?@.id < 10000]`}, // name and tags are not tested
+		{"Large", `$.skip`},
+	} {
+		p := MustParse(tt.query)
+		bench := func(name string, f func() error) {
+			b.Run(tt.name+"/"+name, func(b *testing.B) {
+				b.SetBytes(int64(len(data)))
+				b.ReportAllocs()
+				for b.Loop() {
+					if err := f(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+		bench("QueryJSON", func() error { _, err := p.QueryJSON(data); return err })
+		bench("QueryJSONRaw", func() error { _, err := p.QueryJSONRaw(data); return err })
+		bench("StreamValues", func() error {
+			for _, err := range p.StreamValues(bytes.NewReader(data)) {
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		bench("StreamRaw", func() error {
+			for _, err := range p.StreamRaw(bytes.NewReader(data)) {
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if tt.name == "Large" {
+			continue
+		}
+		var buf []byte
+		bench("QueryJSON+Unmarshal", func() error {
+			nodes, err := p.QueryJSON(data)
+			if err != nil {
+				return err
+			}
+			out := make([]item, len(nodes))
+			for i, n := range nodes {
+				buf = n.Value.AppendJSON(buf[:0])
+				if err := json.Unmarshal(buf, &out[i]); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		bench("QueryJSONRaw+Unmarshal", func() error {
+			vals, err := p.QueryJSONRaw(data)
+			if err != nil {
+				return err
+			}
+			out := make([]item, len(vals))
+			for i, v := range vals {
+				if err := json.Unmarshal(v, &out[i]); err != nil {
+					return err
+				}
+			}
+			return nil
 		})
 	}
 }

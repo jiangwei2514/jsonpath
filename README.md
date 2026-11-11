@@ -84,6 +84,7 @@ $[1] {"name":"bob"}
 | 文档已在 `[]byte` 中，只查一次 | `p.QueryJSON(data)` | 自动选择实现：首段能流式执行时不构建整棵树（`StreamPrefix` 的 `streamed > 0`），否则先解析；结果与错误都和先 `ParseJSON` 再 `Query` 一致 |
 | 大文档，只关心其中少量字段 | `p.Stream(r)` | 不构建整棵 `Value` 树，内存与文档大小无关；其他实现都做不到 |
 | 大文档，且不需要路径 | `p.StreamValues(r)` | 不追踪 location，分配与耗时都略低（见「流式查询」） |
+| 结果要解码进结构体，或原样转发 | `p.QueryJSONRaw(data)` / `p.StreamRaw(r)` | 返回结果的 JSON 文本，不建 `*Value`；见「只要原始 JSON 文本」 |
 | 同一文档想查询多次 | 先 `ParseJSON`，再反复 `QueryValues` | 解码只做一次；此时 `Stream` 反而更慢 |
 
 实测（2.25 MiB、20000 个对象；只算查询，文档已解析；`go test -bench`，见 `bench_test.go`）：
@@ -189,6 +190,37 @@ $['user']['name'] "bob"
 因此收益主要来自「前缀段能流式跳过」的场景（`$.a.b[*].c`、`$[0].name`、`$['b','a'].c` 之类）。`[?...]` 会逐个解析候选元素，`..` 之后的部分会把子树解析到内存，这两类查询的收益只是「不解析无关的兄弟节点」，不要指望和纯投影一样的提升。负索引和负边界需要读完整个数组才能确定结果，得不到提前结束的好处；内存取决于窗口大小和窗口内元素的大小，与数组长度无关。
 
 以 236 KB、2000 个对象（每个 6 个成员）的文档为例，`$.store.book[?@.category == 'fiction'].title` 走 `Stream` 是 2.11 ms / 0.57 MB，比先 `ParseJSON` 再查询的 2.39 ms / 1.13 MB 更快也更省：每个候选只解码 `category` 和 `title` 两个成员，`author`、`isbn`、`tags` 等直接用 `SkipValue` 跳过。当过滤器是最后一段（结果是候选本身，比如 `$.store.book[?@.price < 10]`）时，候选必须完整解码，此时 `Stream` 与整树解析大致持平。
+
+## 只要原始 JSON 文本
+
+RFC 9535 只规定选中哪些节点，不规定结果用什么形式交付（§2.1.2）。如果结果最终要解码进结构体或原样转发，用 `QueryJSONRaw` / `StreamRaw` / `StreamDecoderRaw`：它们返回每个结果的 JSON 文本（`jsontext.Value`），查询最后一段选中的值像被跳过的值一样直接读过去，从不构建 `*Value`。
+
+```go
+vals, err := p.QueryJSONRaw(data)   // 直接到达的结果是 data 的子切片：使用期间不要修改 data
+for _, v := range vals {
+    var b Book
+    if err := json.Unmarshal(v, &b); err != nil { return err }
+}
+
+for raw, err := range p.StreamRaw(f) { // raw 只在本次迭代内有效，要保留请 bytes.Clone
+    if err != nil { return err }
+    fmt.Println(string(raw))
+}
+```
+
+- 结果、顺序与 `QueryValues` / `StreamValues` 相同。流直接到达的结果是输入中的原文（不含前后空白）；在内存中执行的段选出的结果（`..` 之后、多选择器暂存的值、窗口里的值之后的段）已经解码过，输出其紧凑编码（`AppendJSON`），两者表示同一个 JSON 值。
+- 最后一段是过滤器时，候选只解码过滤器用到的成员，其余成员跳过；结果仍是候选的原文。`QueryJSONRaw` 对每个候选只扫描一次；`StreamRaw` 要先读出原文再解码过滤器用到的部分，扫描两次，候选成员很少时不比 `StreamValues` 快。
+
+实测（2.25 MiB、20000 个对象，`BenchmarkRaw`）：
+
+```text
+$.items[*]                QueryJSON 13.0 ms / 13.8 万 allocs  →  QueryJSONRaw 5.6 ms / 43 allocs
+                          StreamValues 12.8 ms / 3.4 MB       →  StreamRaw 5.9 ms / 9.6 KB
+  再 Unmarshal 进结构体    QueryJSON+AppendJSON 20.2 ms         →  QueryJSONRaw 12.1 ms
+$.skip（单个大数组）       QueryJSON 15.5 ms / 7.2 MB          →  QueryJSONRaw 3.9 ms / 1.5 KB
+$.skip[?@.id < 10000]     QueryJSON 16.1 ms / 7.5 MB          →  QueryJSONRaw 13.2 ms / 3.4 MB
+$.items[?@.price < 50]    QueryJSON 11.8 ms                   →  QueryJSONRaw 11.6 ms；StreamValues 13.5 ms → StreamRaw 15.4 ms
+```
 
 ## 测试
 
