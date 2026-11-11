@@ -209,7 +209,7 @@ for raw, err := range p.StreamRaw(f) { // raw 只在本次迭代内有效，要�
 ```
 
 - 结果、顺序与 `QueryValues` / `StreamValues` 相同。流直接到达的结果是输入中的原文（不含前后空白）；在内存中执行的段选出的结果（`..` 之后、多选择器暂存的值、窗口里的值之后的段）已经解码过，输出其紧凑编码（`AppendJSON`），两者表示同一个 JSON 值。
-- 最后一段是过滤器时，候选只解码过滤器用到的成员，其余成员跳过；结果仍是候选的原文。`QueryJSONRaw` 对每个候选只扫描一次；`StreamRaw` 要先读出原文再解码过滤器用到的部分，扫描两次，候选成员很少时不比 `StreamValues` 快。
+- 最后一段是过滤器时，候选先作为原文读出（解码器只做一遍字节扫描校验），再从这段已校验的原文里按字节取出过滤器用到的成员，其余成员按字节跳过，不再经过 `jsontext.Decoder`；结果仍是候选的原文。
 
 实测（2.25 MiB、20000 个对象，`BenchmarkRaw`）：
 
@@ -218,8 +218,11 @@ $.items[*]                QueryJSON 13.0 ms / 13.8 万 allocs  →  QueryJSONRaw
                           StreamValues 12.8 ms / 3.4 MB       →  StreamRaw 5.9 ms / 9.6 KB
   再 Unmarshal 进结构体    QueryJSON+AppendJSON 20.2 ms         →  QueryJSONRaw 12.1 ms
 $.skip（单个大数组）       QueryJSON 15.5 ms / 7.2 MB          →  QueryJSONRaw 3.9 ms / 1.5 KB
-$.skip[?@.id < 10000]     QueryJSON 16.1 ms / 7.5 MB          →  QueryJSONRaw 13.2 ms / 3.4 MB
-$.items[?@.price < 50]    QueryJSON 11.8 ms                   →  QueryJSONRaw 11.6 ms；StreamValues 13.5 ms → StreamRaw 15.4 ms
+$.skip[?@.id < 10000]     QueryJSON 16.4 ms / 7.5 MB          →  QueryJSONRaw 13.4 ms / 3.3 MB
+                          StreamValues 19.1 ms / 7.0 MB       →  StreamRaw 13.9 ms / 2.3 MB
+$.items[?@.price < 50]    QueryJSON 11.7 ms                   →  QueryJSONRaw 11.4 ms
+                          StreamValues 13.5 ms                →  StreamRaw 12.3 ms
+$.items[?length(@) == 2]  StreamValues 13.2 ms                →  StreamRaw 12.9 ms（过滤器要看整个候选）
 ```
 
 ## 测试

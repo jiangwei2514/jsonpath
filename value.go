@@ -906,6 +906,8 @@ func (d *valueDecoder) value(dec *jsontext.Decoder) (*Value, error) {
 	case jsontext.KindTrue:
 		return trueValue, nil
 	case jsontext.KindString, jsontext.KindNumber:
+		// Like leafText, written out since this is the hot path of every
+		// decode and leafText is not inlined.
 		s := tok.String()
 		if !fitsLen(len(s)) {
 			return nil, errValueTooLong
@@ -931,14 +933,7 @@ func (d *valueDecoder) value(dec *jsontext.Decoder) (*Value, error) {
 		if _, err := dec.ReadToken(); err != nil {
 			return nil, err
 		}
-		if n := len(d.elems) - start; n == 0 {
-			return emptyArray, nil
-		}
-		elems := make([]*Value, len(d.elems)-start)
-		copy(elems, d.elems[start:])
-		clear(d.elems[start:])
-		d.elems = d.elems[:start]
-		return newArray(elems), nil
+		return d.popArray(start), nil
 	case jsontext.KindBeginObject:
 		start := len(d.members)
 		var names map[string]struct{} // built past dupNameThreshold, see duplicateName
@@ -960,18 +955,48 @@ func (d *valueDecoder) value(dec *jsontext.Decoder) (*Value, error) {
 		if _, err := dec.ReadToken(); err != nil {
 			return nil, err
 		}
-		var members []Member
-		if n := len(d.members) - start; n > 0 {
-			members = make([]Member, n)
-			copy(members, d.members[start:])
-			clear(d.members[start:])
-			d.members = d.members[:start]
-		} else {
-			return emptyObject, nil
-		}
-		return newObject(members), nil
+		return d.popObject(start), nil
 	}
 	return nil, fmt.Errorf("jsonpath: unexpected JSON token %v", tok.Kind())
+}
+
+// leafText returns a string or number, of the given kind, whose content or
+// literal text is s, which must be valid number text for a number.
+func (d *valueDecoder) leafText(kind jsontext.Kind, s string) (*Value, error) {
+	if !fitsLen(len(s)) {
+		return nil, errValueTooLong
+	}
+	v := d.leaf()
+	*v = Value{kind: kind, l: uint32(len(s)), p: unsafe.Pointer(unsafe.StringData(s))}
+	if kind == jsontext.KindNumber {
+		v.f = numberValue(s)
+	}
+	return v, nil
+}
+
+// popArray returns the array of the elements collected on d.elems from index
+// start on, and pops them.
+func (d *valueDecoder) popArray(start int) *Value {
+	if len(d.elems) == start {
+		return emptyArray
+	}
+	elems := make([]*Value, len(d.elems)-start)
+	copy(elems, d.elems[start:])
+	clear(d.elems[start:])
+	d.elems = d.elems[:start]
+	return newArray(elems)
+}
+
+// popObject is like popArray for the members collected on d.members.
+func (d *valueDecoder) popObject(start int) *Value {
+	if len(d.members) == start {
+		return emptyObject
+	}
+	members := make([]Member, len(d.members)-start)
+	copy(members, d.members[start:])
+	clear(d.members[start:])
+	d.members = d.members[:start]
+	return newObject(members)
 }
 
 // dupNameThreshold is the number of members of the object being decoded from
@@ -1064,12 +1089,5 @@ func (d *valueDecoder) decodeObject(dec *jsontext.Decoder, names map[string]stru
 	if _, err := dec.ReadToken(); err != nil {
 		return nil, err
 	}
-	if n := len(d.members) - start; n == 0 {
-		return emptyObject, nil
-	}
-	members := make([]Member, len(d.members)-start)
-	copy(members, d.members[start:])
-	clear(d.members[start:])
-	d.members = d.members[:start]
-	return newObject(members), nil
+	return d.popObject(start), nil
 }

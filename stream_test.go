@@ -442,6 +442,91 @@ func TestStreamRaw(t *testing.T) {
 	}
 }
 
+// TestRawValue checks that rawValue, which decodes validated text without a
+// jsontext.Decoder for the filters of StreamRaw, decodes the same value as
+// DecodeValue, also on the corners of the text it scans by hand: escapes,
+// backslashes before a quote, whitespace, numbers, non-ASCII and invalid UTF-8,
+// and duplicate names. rawObject with names must keep the members decodeObject
+// keeps.
+func TestRawValue(t *testing.T) {
+	dup := jsontext.AllowDuplicateNames(true)
+	bad := jsontext.AllowInvalidUTF8(true)
+	for _, tt := range []struct {
+		doc  string
+		opts []jsontext.Options
+	}{
+		{`null`, nil},
+		{`true`, nil},
+		{`false`, nil},
+		{`0`, nil},
+		{`-0.0E-0`, nil},
+		{`12345678901234567890`, nil},
+		{`""`, nil},
+		{`"x\\"`, nil},
+		{`"\\\""`, nil},
+		{`"a\"b\\\\\"c"`, nil},
+		{`"\u00e9\ud83d\ude00\n"`, nil},
+		{`"é😀"`, nil},
+		{`[]`, nil},
+		{`[ ]`, nil},
+		{"[ 1 ,\n\t2 , [ ] , { } ]", nil},
+		{`{}`, nil},
+		{`{ "a" : 1 , "b" : [ "]" , "}" , "\"]" ] }`, nil},
+		{`{"a\"b":1,"c\\":"x\\\"y","\u0061":2,"é":"ü","n":-1.5e+3,"o":{"a":{"a":[1]}}}`, nil},
+		{`{"a":1,"b":2,"a":{"x":3}}`, []jsontext.Options{dup}},
+		{"{\"\xff\":\"\xfe\",\"a\":\"\xff\"}", []jsontext.Options{bad}},
+	} {
+		want, err := DecodeValue(jsontext.NewDecoder(strings.NewReader(tt.doc), tt.opts...))
+		if err != nil {
+			t.Fatalf("%s: %v", tt.doc, err)
+		}
+		var s streamer
+		got, end, err := s.rawValue([]byte(tt.doc+" ,"), 0)
+		if err != nil || end != len(tt.doc) || got.String() != want.String() {
+			t.Errorf("rawValue(%s) = %s, %d, %v; want %s, %d", tt.doc, got, end, err, want, len(tt.doc))
+		}
+		if tt.doc[0] != '{' {
+			continue
+		}
+		for _, names := range []map[string]struct{}{{}, {"a": {}}, {"a": {}, "n": {}, "é": {}, `a"b`: {}}} {
+			dec := jsontext.NewDecoder(strings.NewReader(tt.doc), tt.opts...)
+			want, err := s.vd.decodeObject(dec, names, false)
+			if err != nil {
+				t.Fatalf("%s: %v", tt.doc, err)
+			}
+			got, end, err := s.rawObject([]byte(tt.doc), 0, names)
+			if err != nil || end != len(tt.doc) || got.String() != want.String() {
+				t.Errorf("rawObject(%s, %v) = %s, %d, %v; want %s", tt.doc, names, got, end, err, want)
+			}
+		}
+	}
+
+	// The same corners through the filters of the raw entry points.
+	const doc = `[{"a\"b":1,"k":"x\\\"y"} , {"\u0061":2,"k":"z"},{"a":3,"é":true}]`
+	root := mustParseJSON(t, []byte(doc))
+	for _, query := range []string{
+		`$[?@['a"b'] == 1]`,
+		`$[?@.a == 2]`,
+		`$[?@.k == 'x\\"y']`,
+		`$[?@['é']]`,
+		`$[?length(@) == 2]`,
+		`$[?@.a == 3 && @['é'] == true]`,
+	} {
+		p := MustParse(query)
+		want := p.QueryValues(root)
+		if len(want) == 0 {
+			t.Fatalf("%s selects nothing", query)
+		}
+		raw, err := collectRaw(p.StreamRaw(iotest.OneByteReader(strings.NewReader(doc))))
+		if err != nil || !Array(raw...).Equal(Array(want...)) {
+			t.Errorf("StreamRaw(%s) = %v, %v; want %v", query, Array(raw...), err, Array(want...))
+		}
+		if raw, err = queryJSONRaw(p, []byte(doc)); err != nil || !Array(raw...).Equal(Array(want...)) {
+			t.Errorf("QueryJSONRaw(%s) = %v, %v; want %v", query, Array(raw...), err, Array(want...))
+		}
+	}
+}
+
 // TestStreamFilterProjection checks that a filter candidate keeps exactly the
 // members the query can observe, and that streaming still matches Query.
 func TestStreamFilterProjection(t *testing.T) {
@@ -1215,7 +1300,8 @@ func BenchmarkRaw(b *testing.B) {
 	}{
 		{"Wildcard", `$.items[*]`},
 		{"Filter", `$.items[?@.price < 50]`},
-		{"FilterWide", `$.skip[?@.id < 10000]`}, // name and tags are not tested
+		{"FilterWide", `$.skip[?@.id < 10000]`},     // name and tags are not tested
+		{"FilterWhole", `$.items[?length(@) == 2]`}, // the whole candidate is tested
 		{"Large", `$.skip`},
 	} {
 		p := MustParse(tt.query)

@@ -5,6 +5,7 @@ import (
 	"encoding/json/jsontext"
 	"io"
 	"iter"
+	"unicode/utf8"
 )
 
 // Streaming evaluation.
@@ -238,10 +239,8 @@ func (p *Path) StreamValues(r io.Reader, opts ...jsontext.Options) iter.Seq2[*Va
 // skipped value, which saves most of the cost of the results when they are
 // decoded into Go values anyway, for example with [encoding/json/v2.Unmarshal], or passed
 // on as they are. A filter of the last segment still decodes the members of a
-// candidate that it tests, and nothing else; on a stream the candidate is then
-// scanned twice, once as text and once to decode them, which costs about as
-// much as decoding it in full when it has few members. [Path.QueryJSONRaw]
-// scans it once.
+// candidate that it tests, and nothing else: they are taken out of its text,
+// which is validated once.
 //
 // The text is the exact input text of the value, without the whitespace
 // around it, when the stream reaches the value directly. A value selected
@@ -1037,33 +1036,27 @@ func (s *streamer) arrayFilter(i int, p *streamPlan, loc *location) bool {
 }
 
 // filterRaw applies the filter of p to the next candidate, a result that is
-// yielded as text if it passes (see final). The value decoded for the filter
-// serves it alone, so it keeps only the members the filter observes; see
-// streamPlan.testProj.
+// yielded as text if it passes (see final).
 //
-// With s.input the candidate is decoded straight from the decoder, and its
-// text is then taken from s.input: it ends where the decoder stopped, and
-// starts after the end of the previous token, past the whitespace and the
-// colon or comma before it, which no JSON value starts with. Otherwise the
-// candidate is read as text first and decoded from it, which reads it twice.
+// The candidate is read as text, which the decoder validates with a byte
+// scan, and the value the filter tests is then taken out of that text by
+// rawValue, which needs no validation and skips the members the filter does
+// not observe (see streamPlan.testProj) by bytes. Decoding the text again with
+// a jsontext.Decoder instead would cost about as much as decoding the
+// candidate in the first place.
 func (s *streamer) filterRaw(p *streamPlan) bool {
-	var raw []byte
+	raw, err := s.readRaw()
+	if err != nil {
+		return s.fail(err)
+	}
 	var v *Value
-	var err error
-	if s.input != nil {
-		start := s.dec.InputOffset()
-		if v, err = s.testCandidate(s.dec, p, true); err != nil {
-			return s.fail(err)
-		}
-		end := s.dec.InputOffset()
-		raw = bytes.TrimLeft(s.input[start:end:end], " \t\r\n,:")
+	if p.testProj != nil && raw[0] == '{' {
+		v, _, err = s.rawObject(raw, 0, p.testProj)
 	} else {
-		if raw, err = s.readRaw(); err != nil {
-			return s.fail(err)
-		}
-		if v, err = s.testCandidate(s.rawDecoder(raw), p, false); err != nil {
-			return s.fail(err)
-		}
+		v, _, err = s.rawValue(raw, 0)
+	}
+	if err != nil {
+		return s.fail(err)
 	}
 	if !p.filter.expr.test(s.rest.root, v) {
 		return true
@@ -1071,14 +1064,182 @@ func (s *streamer) filterRaw(p *streamPlan) bool {
 	return s.yieldText(raw)
 }
 
-// testCandidate decodes the next value of dec, a candidate of the filter of p
-// that is decoded for the filter alone, see filterRaw. buffered is passed on
-// to decodeObject, see skipValue.
-func (s *streamer) testCandidate(dec *jsontext.Decoder, p *streamPlan, buffered bool) (*Value, error) {
-	if p.testProj != nil && dec.PeekKind() == jsontext.KindBeginObject {
-		return s.vd.decodeObject(dec, p.testProj, buffered)
+// rawValue decodes the JSON value that starts at b[i], and returns it together
+// with the index right after it. b is text that a jsontext.Decoder has already
+// validated, with the options of s.dec, so it is scanned without any check;
+// the result is the value that s.vd would decode from it.
+//
+// The value is decoded for a filter only (see filterRaw), and its leaves are
+// carved out of the shared slabs of s.vd like the candidates of decodeObject.
+// Their text is copied, since b may be the buffer of a streaming decoder.
+func (s *streamer) rawValue(b []byte, i int) (*Value, int, error) {
+	d := &s.vd
+	switch b[i] {
+	case 'n':
+		return nullValue, i + len("null"), nil
+	case 't':
+		return trueValue, i + len("true"), nil
+	case 'f':
+		return falseValue, i + len("false"), nil
+	case '"':
+		end, esc := rawStringEnd(b, i)
+		v, err := d.leafText(jsontext.KindString, rawString(b[i:end], esc))
+		return v, end, err
+	case '[':
+		start := len(d.elems)
+		for i = rawSpace(b, i+1); b[i] != ']'; i = rawNext(b, i) {
+			if !fitsLen(len(d.elems) - start + 1) {
+				return nil, 0, errValueTooLong
+			}
+			e, end, err := s.rawValue(b, i)
+			if err != nil {
+				return nil, 0, err
+			}
+			d.elems = append(d.elems, e)
+			i = end
+		}
+		return d.popArray(start), i + 1, nil
+	case '{':
+		return s.rawObject(b, i, nil)
 	}
-	return s.vd.decodeShared(dec)
+	end := rawNumberEnd(b, i)
+	v, err := d.leafText(jsontext.KindNumber, string(b[i:end]))
+	return v, end, err
+}
+
+// rawObject is rawValue for the object that starts at b[i]. If names is not
+// nil, only the members named in it are decoded, like decodeObject does, and
+// the others are skipped by bytes.
+func (s *streamer) rawObject(b []byte, i int, names map[string]struct{}) (*Value, int, error) {
+	d := &s.vd
+	start := len(d.members)
+	for i = rawSpace(b, i+1); b[i] != '}'; i = rawNext(b, i) {
+		nameEnd, esc := rawStringEnd(b, i)
+		quoted := b[i:nameEnd]
+		i = rawSpace(b, rawSpace(b, nameEnd)+1) // past the colon
+		// A plain name is looked up without being made a string first.
+		var name string
+		if body := quoted[1 : len(quoted)-1]; !esc && utf8.Valid(body) {
+			if _, keep := names[string(body)]; names != nil && !keep {
+				i = rawValueEnd(b, i)
+				continue
+			}
+			name = string(body)
+		} else {
+			name = rawString(quoted, true)
+			if _, keep := names[name]; names != nil && !keep {
+				i = rawValueEnd(b, i)
+				continue
+			}
+		}
+		v, end, err := s.rawValue(b, i)
+		if err != nil {
+			return nil, 0, err
+		}
+		d.members = append(d.members, Member{Name: name, Value: v})
+		i = end
+	}
+	return d.popObject(start), i + 1, nil
+}
+
+// rawString returns the content of q, the text of a validated JSON string.
+// Only a string with an escape sequence or invalid UTF-8 (when the decoder
+// allows it) needs to be unquoted, like jsontext does when reading it.
+func rawString(q []byte, esc bool) string {
+	if body := q[1 : len(q)-1]; !esc && utf8.Valid(body) {
+		return string(body)
+	}
+	b, _ := jsontext.AppendUnquote(nil, q)
+	return string(b)
+}
+
+// rawSpace returns the index of the first byte of b from i on that is not
+// JSON whitespace.
+func rawSpace(b []byte, i int) int {
+	for ; i < len(b); i++ {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// rawNext returns the index of the next element or member after a value of a
+// container that ends at b[i], or of the end of the container: the comma
+// between them and the whitespace around it are skipped.
+func rawNext(b []byte, i int) int {
+	if i = rawSpace(b, i); b[i] == ',' {
+		i = rawSpace(b, i+1)
+	}
+	return i
+}
+
+// rawStringEnd returns the index right after the validated JSON string that
+// starts at b[i], and reports whether it has an escape sequence.
+func rawStringEnd(b []byte, i int) (int, bool) {
+	esc := false
+	for i++; ; {
+		j := i + bytes.IndexByte(b[i:], '"')
+		if !esc && bytes.IndexByte(b[i:j], '\\') >= 0 {
+			esc = true
+		}
+		// The quote ends the string unless an odd number of backslashes
+		// escapes it. The run cannot extend before i, which follows a quote.
+		k := j
+		for k > i && b[k-1] == '\\' {
+			k--
+		}
+		if (j-k)%2 == 0 {
+			return j + 1, esc
+		}
+		i = j + 1
+	}
+}
+
+// rawNumberEnd returns the index right after the validated JSON number that
+// starts at b[i].
+func rawNumberEnd(b []byte, i int) int {
+	for ; i < len(b); i++ {
+		switch c := b[i]; {
+		case '0' <= c && c <= '9', c == '-', c == '+', c == '.', c == 'e', c == 'E':
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// rawValueEnd returns the index right after the validated JSON value that
+// starts at b[i], without decoding it.
+func rawValueEnd(b []byte, i int) int {
+	switch b[i] {
+	case 'n', 't':
+		return i + 4
+	case 'f':
+		return i + 5
+	case '"':
+		end, _ := rawStringEnd(b, i)
+		return end
+	case '[', '{':
+		depth := 0
+		for {
+			switch b[i] {
+			case '"':
+				i, _ = rawStringEnd(b, i)
+				continue
+			case '[', '{':
+				depth++
+			case ']', '}':
+				if depth--; depth == 0 {
+					return i + 1
+				}
+			}
+			i++
+		}
+	}
+	return rawNumberEnd(b, i)
 }
 
 // candidate reads the next filter candidate. Candidates are objects in
