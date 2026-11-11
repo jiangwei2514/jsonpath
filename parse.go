@@ -16,17 +16,47 @@ type SyntaxError struct {
 	Msg    string // description of the error
 }
 
+// Error shows the query, or for a long query only the part around Offset, so
+// that the message stays short whatever the size of the query.
 func (e *SyntaxError) Error() string {
-	return fmt.Sprintf("jsonpath: %s at offset %d in %q", e.Msg, e.Offset, e.Query)
+	const context = 32 // bytes of the query shown on each side of Offset
+	q := e.Query
+	if len(q) <= 2*context {
+		return fmt.Sprintf("jsonpath: %s at offset %d in %q", e.Msg, e.Offset, q)
+	}
+	off := min(max(e.Offset, 0), len(q))
+	start, end := max(off-context, 0), min(off+context, len(q))
+	for start > 0 && !utf8.RuneStart(q[start]) {
+		start++
+	}
+	for end < len(q) && !utf8.RuneStart(q[end]) {
+		end--
+	}
+	var before, after string
+	if start > 0 {
+		before = "..."
+	}
+	if end < len(q) {
+		after = "..."
+	}
+	return fmt.Sprintf("jsonpath: %s at offset %d in %s%q%s", e.Msg, e.Offset, before, q[start:end], after)
 }
 
 // I-JSON (RFC 7493) range for integers used in index and slice selectors.
 const maxSafeInt = 1<<53 - 1
 
+// maxNesting bounds how deeply filter expressions nest: parentheses, filters
+// nested in filter queries and function arguments each add a level. The parser
+// and the evaluator recurse on these levels, so without a bound a query could
+// exhaust the stack, which is fatal rather than a recoverable panic.
+const maxNesting = 1000
+
 type parser struct {
 	funcs map[string]*Function
 	src   string
 	pos   int
+	// depth is the number of logical expressions being parsed, see maxNesting.
+	depth int
 	// absRef is set when a filter expression contains an absolute query ($...).
 	absRef bool
 }
@@ -401,7 +431,15 @@ const (
 )
 
 // logical-or-expr = logical-and-expr *( S "||" S logical-and-expr )
+//
+// Every nested expression, in parentheses, a filter or a function argument, is
+// parsed from here, so this is where the nesting is bounded; see maxNesting.
 func (p *parser) parseLogicalOr() (expr, error) {
+	if p.depth == maxNesting {
+		return expr{}, p.errorf(p.pos, "expression nested more than %d levels deep", maxNesting)
+	}
+	p.depth++
+	defer func() { p.depth-- }()
 	start := p.pos
 	first, err := p.parseLogicalAnd()
 	if err != nil {

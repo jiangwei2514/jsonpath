@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -312,6 +313,76 @@ func TestSyntaxErrors(t *testing.T) {
 		if !errors.As(err, &se) {
 			t.Errorf("Parse(%q) error = %v, want *SyntaxError", q, err)
 		}
+	}
+}
+
+// TestParseNestingLimit checks that each way of nesting filter expressions is
+// accepted up to maxNesting levels, evaluates there, and is a *SyntaxError one
+// level deeper, instead of growing the stack until the process dies.
+func TestParseNestingLimit(t *testing.T) {
+	root, err := ParseJSON([]byte(`[{"a":1}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each query nests n+1 levels: the filter itself and n inside it.
+	for _, tt := range []struct {
+		name  string
+		query func(n int) string
+	}{
+		{"Paren", func(n int) string {
+			return "$[?" + strings.Repeat("(", n) + "@.a" + strings.Repeat(")", n) + "]"
+		}},
+		{"NotParen", func(n int) string {
+			return "$[?" + strings.Repeat("!(", n) + "@.b" + strings.Repeat(")", n) + "]"
+		}},
+		{"Filter", func(n int) string {
+			return "$[?" + strings.Repeat("@[?", n) + "@" + strings.Repeat("]", n) + "]"
+		}},
+		{"Function", func(n int) string {
+			return "$[?" + strings.Repeat("length(", n) + "@.a" + strings.Repeat(")", n) + " == 1]"
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p, err := Parse(tt.query(maxNesting - 1))
+			if err != nil {
+				t.Fatalf("at the limit: %v", err)
+			}
+			p.Query(root)
+			for _, n := range []int{maxNesting, 2_000_000} {
+				q := tt.query(n)
+				_, err := Parse(q)
+				var se *SyntaxError
+				if !errors.As(err, &se) || !strings.Contains(se.Msg, "nested") {
+					t.Fatalf("n = %d: error = %v, want a nesting *SyntaxError", n, err)
+				}
+				if len(err.Error()) > 200 {
+					t.Errorf("n = %d: error message is %d bytes long", n, len(err.Error()))
+				}
+			}
+		})
+	}
+}
+
+// TestSyntaxErrorMessage checks that Error shows a short query in full and
+// only the part of a long one around the offset, cut on rune boundaries.
+func TestSyntaxErrorMessage(t *testing.T) {
+	_, err := Parse(`$[01]`)
+	if got, want := err.Error(), `jsonpath: leading zeros are not allowed at offset 2 in "$[01]"`; got != want {
+		t.Errorf("short query: %s, want %s", got, want)
+	}
+	long := "$['" + strings.Repeat("é", 100) + "'] x" + strings.Repeat("é", 100)
+	_, err = Parse(long)
+	var se *SyntaxError
+	if !errors.As(err, &se) || se.Query != long {
+		t.Fatalf("long query: error = %v", err)
+	}
+	msg := err.Error()
+	prefix := fmt.Sprintf("jsonpath: %s at offset %d in ...\"", se.Msg, se.Offset)
+	if !strings.HasPrefix(msg, prefix) || !strings.HasSuffix(msg, `"...`) || !strings.Contains(msg, "'] x") {
+		t.Errorf("long query: %s", msg)
+	}
+	if !utf8.ValidString(msg) || strings.Contains(msg, `\x`) || len(msg) > 200 {
+		t.Errorf("long query: excerpt not cut on rune boundaries or too long: %s", msg)
 	}
 }
 
