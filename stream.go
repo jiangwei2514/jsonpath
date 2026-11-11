@@ -200,17 +200,7 @@ func (p *Path) StreamPrefix() (streamed, total int) {
 // in that case the error is yielded last. Iteration stops after an error.
 func (p *Path) Stream(r io.Reader, opts ...jsontext.Options) iter.Seq2[Node, error] {
 	return func(yield func(Node, error) bool) {
-		dec := jsontext.NewDecoder(r, opts...)
-		s := p.newStreamer(dec, yield, nil)
-		if !s.run() {
-			return
-		}
-		if _, err := dec.ReadToken(); err != io.EOF {
-			if err == nil {
-				err = ErrTrailingData
-			}
-			yield(Node{}, err)
-		}
+		p.stream(jsontext.NewDecoder(r, opts...), yield, nil)
 	}
 }
 
@@ -223,17 +213,19 @@ func (p *Path) Stream(r io.Reader, opts ...jsontext.Options) iter.Seq2[Node, err
 // Apart from whitespace, r must contain nothing but the JSON value.
 func (p *Path) StreamValues(r io.Reader, opts ...jsontext.Options) iter.Seq2[*Value, error] {
 	return func(yield func(*Value, error) bool) {
-		dec := jsontext.NewDecoder(r, opts...)
-		s := p.newStreamer(dec, nil, yield)
-		if !s.run() {
-			return
-		}
-		if _, err := dec.ReadToken(); err != io.EOF {
-			if err == nil {
-				err = ErrTrailingData
-			}
-			yield(nil, err)
-		}
+		p.stream(jsontext.NewDecoder(r, opts...), nil, yield)
+	}
+}
+
+// stream implements [Path.Stream] and [Path.StreamValues]: exactly one of
+// yield and yieldValue is set, see [Path.newStreamer].
+func (p *Path) stream(dec *jsontext.Decoder, yield func(Node, error) bool, yieldValue func(*Value, error) bool) {
+	s := p.newStreamer(dec, yield, yieldValue)
+	if !s.run() {
+		return
+	}
+	if err := expectEOF(dec); err != nil {
+		s.yieldErr(err)
 	}
 }
 
@@ -254,10 +246,7 @@ func (p *Path) streamJSON(data []byte, opts ...jsontext.Options) (NodeList, erro
 	if !s.run() {
 		return nil, s.err
 	}
-	if _, err := dec.ReadToken(); err != io.EOF {
-		if err == nil {
-			err = ErrTrailingData
-		}
+	if err := expectEOF(dec); err != nil {
 		return nil, err
 	}
 	return nodes, nil
@@ -276,12 +265,7 @@ func (p *Path) streamJSON(data []byte, opts ...jsontext.Options) (NodeList, erro
 // After an error the state of dec is unspecified.
 func (p *Path) StreamDecoder(dec *jsontext.Decoder) iter.Seq2[Node, error] {
 	return func(yield func(Node, error) bool) {
-		depth := dec.StackDepth()
-		s := p.newStreamer(dec, yield, nil)
-		if s.run() || !s.stopped {
-			return
-		}
-		skipToDepth(dec, depth)
+		p.streamDecoder(dec, yield, nil)
 	}
 }
 
@@ -290,11 +274,16 @@ func (p *Path) StreamDecoder(dec *jsontext.Decoder) iter.Seq2[Node, error] {
 // a value nested inside a document the caller is navigating with dec.
 func (p *Path) StreamDecoderValues(dec *jsontext.Decoder) iter.Seq2[*Value, error] {
 	return func(yield func(*Value, error) bool) {
-		depth := dec.StackDepth()
-		s := p.newStreamer(dec, nil, yield)
-		if s.run() || !s.stopped {
-			return
-		}
+		p.streamDecoder(dec, nil, yield)
+	}
+}
+
+// streamDecoder implements [Path.StreamDecoder] and [Path.StreamDecoderValues],
+// like [Path.stream].
+func (p *Path) streamDecoder(dec *jsontext.Decoder, yield func(Node, error) bool, yieldValue func(*Value, error) bool) {
+	depth := dec.StackDepth()
+	s := p.newStreamer(dec, yield, yieldValue)
+	if !s.run() && s.stopped {
 		skipToDepth(dec, depth)
 	}
 }
@@ -353,6 +342,8 @@ type streamer struct {
 	// decodeRaw. It is allocated on first use, like rawR.
 	rawDec *jsontext.Decoder
 	rawR   bytes.Reader
+	// name holds the name of the member a filter tests, see objectFilter.
+	name []byte
 }
 
 // streamBuf holds what a streamed segment must keep while it cannot emit it
@@ -365,27 +356,29 @@ type streamer struct {
 // negative index or slice start). Raw text is cheap to copy and is decoded
 // only for the elements that are finally selected.
 type streamBuf struct {
-	pending []*Value    // per selector: its value, once matched
-	locs    []*location // per selector: the location of the value
-	done    []bool      // per selector: matched, or known to select nothing
-	next    int         // first selector whose turn has not come
-	ring    []*Value    // trailing decoded elements, see ringPush
-	raw     [][]byte    // trailing raw elements, see rawPush
-	maxRing int64
+	sels []selState // per selector of the segment
+	next int        // first selector whose turn has not come
+	ring []*Value   // trailing decoded elements, see ringPush
+	raw  [][]byte   // trailing raw elements, see rawPush
+	hold int64      // size of the trailing window, see streamPlan.hold
+}
+
+// selState is the state of a selector of a segment that streamBuf keeps in
+// selector order.
+type selState struct {
+	done bool      // matched, or known to select nothing
+	v    *Value    // the value it matched, until its turn comes
+	loc  *location // the location of v
 }
 
 // reset prepares b for a new container with n selectors and a window of hold
 // trailing elements.
 func (b *streamBuf) reset(n int, hold int64) {
-	if cap(b.pending) < n {
-		b.pending = make([]*Value, n)
-		b.locs = make([]*location, n)
-		b.done = make([]bool, n)
+	if cap(b.sels) < n {
+		b.sels = make([]selState, n)
 	} else {
-		b.pending, b.locs, b.done = b.pending[:n], b.locs[:n], b.done[:n]
-		clear(b.pending)
-		clear(b.locs)
-		clear(b.done)
+		b.sels = b.sels[:n]
+		clear(b.sels)
 	}
 	b.next = 0
 	clear(b.ring)
@@ -393,24 +386,24 @@ func (b *streamBuf) reset(n int, hold int64) {
 	// The raw buffers are kept, so that the slots of the next array reuse
 	// them; they hold no reference to any Value.
 	b.raw = b.raw[:0]
-	b.maxRing = hold
+	b.hold = hold
 }
 
 // ringPush stores v, the array element at index j, in the trailing window and
 // returns the element that leaves the window, together with its index.
 //
-// Elements are appended until the window holds maxRing of them and are then
-// overwritten in place, so the window always holds the last min(j+1, maxRing)
+// Elements are appended until the window holds hold of them and are then
+// overwritten in place, so the window always holds the last min(j+1, hold)
 // elements.
 func (b *streamBuf) ringPush(j int64, v *Value) (*Value, int64) {
-	if int64(len(b.ring)) < b.maxRing {
+	if int64(len(b.ring)) < b.hold {
 		b.ring = append(b.ring, v)
 		return nil, 0
 	}
-	slot := j % b.maxRing
+	slot := j % b.hold
 	old := b.ring[slot]
 	b.ring[slot] = v
-	return old, j - b.maxRing
+	return old, j - b.hold
 }
 
 // rawPush is like ringPush for the raw window: it copies raw, the text of the
@@ -419,7 +412,7 @@ func (b *streamBuf) ringPush(j int64, v *Value) (*Value, int64) {
 // is still in the window can be read with rawAt.
 func (b *streamBuf) rawPush(j int64, raw []byte) []byte {
 	var slot *[]byte
-	if n := len(b.raw); int64(n) < b.maxRing {
+	if n := len(b.raw); int64(n) < b.hold {
 		if n < cap(b.raw) {
 			b.raw = b.raw[:n+1]
 		} else {
@@ -427,7 +420,7 @@ func (b *streamBuf) rawPush(j int64, raw []byte) []byte {
 		}
 		slot = &b.raw[n]
 	} else {
-		slot = &b.raw[j%b.maxRing]
+		slot = &b.raw[j%b.hold]
 	}
 	*slot = append((*slot)[:0], raw...)
 	return *slot
@@ -444,7 +437,7 @@ func (b *streamBuf) rawAt(j int64) []byte {
 func matchKey[K comparable](keys []K, b *streamBuf, key K) (first, n int) {
 	first = -1
 	for k := b.next; k < len(keys); k++ {
-		if !b.done[k] && keys[k] == key {
+		if !b.sels[k].done && keys[k] == key {
 			if first < 0 {
 				first = k
 			}
@@ -459,9 +452,24 @@ func matchKey[K comparable](keys []K, b *streamBuf, key K) (first, n int) {
 // several selectors select the same child.
 func keepKey[K comparable](keys []K, b *streamBuf, key K, first int, v *Value, loc *location) {
 	for k := first; k < len(keys); k++ {
-		if !b.done[k] && keys[k] == key {
-			b.pending[k], b.locs[k], b.done[k] = v, loc, true
+		if !b.sels[k].done && keys[k] == key {
+			b.sels[k] = selState{done: true, v: v, loc: loc}
 		}
+	}
+}
+
+// resolve marks the selector at index k as matched by the value that was
+// just streamed through the rest of the query, which was its turn.
+func (b *streamBuf) resolve(k int) {
+	b.sels[k].done = true
+	b.next++
+}
+
+// resolveRest marks the selectors that have not matched by the end of the
+// container as selecting nothing.
+func (b *streamBuf) resolveRest() {
+	for k := b.next; k < len(b.sels); k++ {
+		b.sels[k].done = true
 	}
 }
 
@@ -561,6 +569,24 @@ func (s *streamer) skip() bool {
 	return true
 }
 
+// delim reads the next token of the decoder, which is the start or the end of
+// the container being streamed.
+func (s *streamer) delim() bool {
+	if _, err := s.dec.ReadToken(); err != nil {
+		return s.fail(err)
+	}
+	return true
+}
+
+// childLoc returns the location of the member named by tok, which must be the
+// last token read, without materializing the name when no location is tracked.
+func (s *streamer) childLoc(loc *location, tok jsontext.Token) *location {
+	if loc == nil {
+		return nil
+	}
+	return loc.child(&s.locs, tok.String())
+}
+
 // emit passes v, located at loc, through the segments from index i on in
 // memory and yields the results as they are found.
 //
@@ -576,10 +602,11 @@ func (s *streamer) emit(v *Value, loc *location, i int) bool {
 // selector order (RFC 9535 Section 2.5.1.2); the ones that a later selector
 // matched stay in memory.
 func (s *streamer) emitPending(i int, b *streamBuf) bool {
-	for b.next < len(b.done) && b.done[b.next] {
-		if v := b.pending[b.next]; v != nil {
-			b.pending[b.next] = nil
-			if !s.emit(v, b.locs[b.next], i+1) {
+	for b.next < len(b.sels) && b.sels[b.next].done {
+		st := &b.sels[b.next]
+		if v := st.v; v != nil {
+			st.v = nil
+			if !s.emit(v, st.loc, i+1) {
 				return false
 			}
 		}
@@ -609,13 +636,15 @@ func (s *streamer) rawPush(b *streamBuf, j int64) ([]byte, error) {
 
 // decodeRaw decodes an element kept as raw text. The text has already been
 // validated by the decoder it was read from, and is decoded with the same
-// options, so the result is the value s.vd.decode would have returned.
+// options, so the result is the value s.vd.decode would have returned. That
+// validation included the duplicate name check, which is therefore not done
+// again.
 func (s *streamer) decodeRaw(raw []byte) (*Value, error) {
 	s.rawR.Reset(raw)
 	if s.rawDec == nil {
-		s.rawDec = jsontext.NewDecoder(&s.rawR, s.dec.Options())
+		s.rawDec = jsontext.NewDecoder(&s.rawR, s.dec.Options(), jsontext.AllowDuplicateNames(true))
 	} else {
-		s.rawDec.Reset(&s.rawR, s.dec.Options())
+		s.rawDec.Reset(&s.rawR, s.dec.Options(), jsontext.AllowDuplicateNames(true))
 	}
 	return s.vd.decode(s.rawDec)
 }
@@ -653,7 +682,7 @@ func (s *streamer) value(i int, loc *location) bool {
 				return s.arrayIndexes(i, p, loc)
 			}
 		case streamWildcard:
-			return s.arrayEach(i, loc)
+			return s.arrayEach(i, loc, nil)
 		case streamFilter:
 			return s.arrayFilter(i, p, loc)
 		case streamSlice:
@@ -668,74 +697,85 @@ func (s *streamer) value(i int, loc *location) bool {
 // 2.3.2.2 allows, since the order of the children of an object is not
 // stipulated.
 func (s *streamer) objectEach(i int, loc *location) bool {
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
+	if !s.delim() {
+		return false
 	}
 	for s.dec.PeekKind() != jsontext.KindEndObject {
 		tok, err := s.dec.ReadToken()
 		if err != nil {
 			return s.fail(err)
 		}
-		if !s.value(i+1, loc.child(&s.locs, tok.String())) {
+		if !s.value(i+1, s.childLoc(loc, tok)) {
 			return false
 		}
 	}
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
-	}
-	return true
+	return s.delim()
 }
 
-// arrayEach applies the wildcard selector of segment i to an array. Elements
-// are visited in array order, as RFC 9535 Section 2.3.2.2 requires.
-func (s *streamer) arrayEach(i int, loc *location) bool {
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
+// arrayEach streams the elements of an array that sel selects through the
+// segments from i+1 on, and skips the others. A nil sel selects every element,
+// as the wildcard selector of segment i does. Elements are visited in array
+// order, as RFC 9535 Sections 2.3.2.2 and 2.3.4.2.2 require.
+func (s *streamer) arrayEach(i int, loc *location, sel func(j int64) bool) bool {
+	if !s.delim() {
+		return false
 	}
-	for j := 0; s.dec.PeekKind() != jsontext.KindEndArray; j++ {
-		if !s.value(i+1, loc.elem(&s.locs, j)) {
+	for j := int64(0); s.dec.PeekKind() != jsontext.KindEndArray; j++ {
+		var ok bool
+		if sel == nil || sel(j) {
+			ok = s.value(i+1, loc.elem(&s.locs, int(j)))
+		} else {
+			ok = s.skip()
+		}
+		if !ok {
 			return false
 		}
 	}
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
-	}
-	return true
+	return s.delim()
 }
 
 // objectFilter applies the filter selector of segment i to an object. Members
 // are visited in document order, which is one of the orders RFC 9535 Section
 // 2.3.5.2 allows, since the order of the children of an object is not
 // stipulated.
+//
+// The name of a member is copied to s.name, which decoding the candidate
+// overwrites, and only made a string for the members that pass the filter.
 func (s *streamer) objectFilter(i int, p *streamPlan, loc *location) bool {
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
+	if !s.delim() {
+		return false
 	}
 	for s.dec.PeekKind() != jsontext.KindEndObject {
 		tok, err := s.dec.ReadToken()
 		if err != nil {
 			return s.fail(err)
 		}
-		name := tok.String()
+		if loc != nil {
+			s.name = append(s.name[:0], tok.String()...)
+		}
 		v, err := s.candidate(p)
 		if err != nil {
 			return s.fail(err)
 		}
-		if p.filter.expr.test(s.rest.root, v) && !s.emit(v, loc.child(&s.locs, name), i+1) {
+		if !p.filter.expr.test(s.rest.root, v) {
+			continue
+		}
+		var cl *location
+		if loc != nil {
+			cl = loc.child(&s.locs, string(s.name))
+		}
+		if !s.emit(v, cl, i+1) {
 			return false
 		}
 	}
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
-	}
-	return true
+	return s.delim()
 }
 
 // arrayFilter applies the filter selector of segment i to an array. Elements
 // are visited in array order, as RFC 9535 Section 2.3.5.2 requires.
 func (s *streamer) arrayFilter(i int, p *streamPlan, loc *location) bool {
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
+	if !s.delim() {
+		return false
 	}
 	for j := 0; s.dec.PeekKind() != jsontext.KindEndArray; j++ {
 		v, err := s.candidate(p)
@@ -746,10 +786,7 @@ func (s *streamer) arrayFilter(i int, p *streamPlan, loc *location) bool {
 			return false
 		}
 	}
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
-	}
-	return true
+	return s.delim()
 }
 
 // candidate reads the next filter candidate. Candidates are objects in
@@ -775,8 +812,8 @@ func (s *streamer) objectNames(i int, p *streamPlan, loc *location) bool {
 	}
 	b := s.buf(i)
 	b.reset(len(p.names), 0)
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
+	if !s.delim() {
+		return false
 	}
 	for s.dec.PeekKind() != jsontext.KindEndObject {
 		tok, err := s.dec.ReadToken()
@@ -791,8 +828,7 @@ func (s *streamer) objectNames(i int, p *streamPlan, loc *location) bool {
 			}
 			continue
 		}
-		name := tok.String()
-		first, n := matchKey(p.names, b, name)
+		first, n := matchKey(p.names, b, tok.String())
 		switch {
 		case n == 0:
 			if !s.skip() {
@@ -801,39 +837,38 @@ func (s *streamer) objectNames(i int, p *streamPlan, loc *location) bool {
 		case n == 1 && first == b.next:
 			// This member is the next result in selector order, so it goes
 			// through the rest of the query straight from the token stream.
-			if !s.value(i+1, loc.child(&s.locs, name)) {
+			if !s.value(i+1, s.childLoc(loc, tok)) {
 				return false
 			}
-			b.done[first] = true
-			b.next++
+			b.resolve(first)
 		default:
 			// A later selector matched before an earlier one, so the value is
 			// kept until its turn comes. The member is decoded once even when
-			// several selectors name it.
-			v, err := s.vd.decode(s.dec)
+			// several selectors name it. The name is taken before decoding,
+			// which invalidates tok.
+			name := tok.String()
+			cl := loc.child(&s.locs, name)
+			v, err := s.decode()
 			if err != nil {
 				return s.fail(err)
 			}
-			keepKey(p.names, b, name, first, v, loc.child(&s.locs, name))
+			keepKey(p.names, b, name, first, v, cl)
 		}
 		if !s.emitPending(i, b) {
 			return false
 		}
 	}
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
+	if !s.delim() {
+		return false
 	}
-	// The selectors that have not matched select nothing.
-	for k := b.next; k < len(b.done); k++ {
-		b.done[k] = true
-	}
+	b.resolveRest()
 	return s.emitPending(i, b)
 }
 
 // objectName applies a single name selector, which is by far the common case.
 func (s *streamer) objectName(i int, name string, loc *location) bool {
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
+	if !s.delim() {
+		return false
 	}
 	matched := false
 	for s.dec.PeekKind() != jsontext.KindEndObject {
@@ -852,25 +887,22 @@ func (s *streamer) objectName(i int, name string, loc *location) bool {
 			return false
 		}
 	}
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
-	}
-	return true
+	return s.delim()
 }
 
 // arrayIndexes applies the index selectors of segment i to an array, in
 // selector order (RFC 9535 Section 2.5.1.2). A negative index needs the length
-// of the array, so the last
-// elements are kept as raw text in a window until it ends, and only the ones
-// that are selected are decoded.
+// of the array, so the last elements are kept as raw text in a window until it
+// ends, and only the ones that are selected are decoded.
 func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
 	if len(p.indexes) == 1 && p.hold == 0 {
-		return s.arrayIndex(i, p.indexes[0], loc)
+		idx := p.indexes[0]
+		return s.arrayEach(i, loc, func(j int64) bool { return j == idx })
 	}
 	b := s.buf(i)
 	b.reset(len(p.indexes), p.hold)
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
+	if !s.delim() {
+		return false
 	}
 	var j int64
 	for s.dec.PeekKind() != jsontext.KindEndArray {
@@ -898,11 +930,10 @@ func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
 			if !s.value(i+1, loc.elem(&s.locs, int(j))) {
 				return false
 			}
-			b.done[first] = true
-			b.next++
+			b.resolve(first)
 		default:
 			// A later selector matched before an earlier one.
-			v, err := s.vd.decode(s.dec)
+			v, err := s.decode()
 			if err != nil {
 				return s.fail(err)
 			}
@@ -913,75 +944,34 @@ func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
 			return false
 		}
 	}
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
+	if !s.delim() {
+		return false
 	}
 	// Resolve the negative indexes against the length of the array.
 	for k := b.next; k < len(p.indexes); k++ {
-		if !b.done[k] {
-			if idx := p.indexes[k]; idx < 0 {
-				if at := j + idx; at >= 0 {
-					v, err := s.decodeRaw(b.rawAt(at))
-					if err != nil {
-						return s.fail(err)
-					}
-					b.pending[k], b.locs[k] = v, loc.elem(&s.locs, int(at))
+		if idx := p.indexes[k]; !b.sels[k].done && idx < 0 {
+			if at := j + idx; at >= 0 {
+				v, err := s.decodeRaw(b.rawAt(at))
+				if err != nil {
+					return s.fail(err)
 				}
+				b.sels[k] = selState{done: true, v: v, loc: loc.elem(&s.locs, int(at))}
 			}
-			b.done[k] = true
 		}
 	}
+	b.resolveRest()
 	return s.emitPending(i, b)
-}
-
-// arrayIndex applies a single non-negative index selector.
-func (s *streamer) arrayIndex(i int, idx int64, loc *location) bool {
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
-	}
-	for j := int64(0); s.dec.PeekKind() != jsontext.KindEndArray; j++ {
-		var ok bool
-		if j == idx {
-			ok = s.value(i+1, loc.elem(&s.locs, int(j)))
-		} else {
-			ok = s.skip()
-		}
-		if !ok {
-			return false
-		}
-	}
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
-	}
-	return true
 }
 
 // arraySlice applies the slice selector of segment i to an array.
 func (s *streamer) arraySlice(i int, p *streamPlan, loc *location) bool {
 	if p.hold == 0 {
-		if _, err := s.dec.ReadToken(); err != nil {
-			return s.fail(err)
-		}
-		for j := int64(0); s.dec.PeekKind() != jsontext.KindEndArray; j++ {
-			var ok bool
-			if inSlice(p.slice, j) {
-				ok = s.value(i+1, loc.elem(&s.locs, int(j)))
-			} else {
-				ok = s.skip()
-			}
-			if !ok {
-				return false
-			}
-		}
-		if _, err := s.dec.ReadToken(); err != nil {
-			return s.fail(err)
-		}
-		return true
+		return s.arrayEach(i, loc, func(j int64) bool { return inSlice(p.slice, j) })
 	}
 	b := s.buf(i)
 	b.reset(0, p.hold)
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
+	if !s.delim() {
+		return false
 	}
 	var j int64
 	if p.resolveAtEnd {
@@ -993,8 +983,8 @@ func (s *streamer) arraySlice(i int, p *streamPlan, loc *location) bool {
 				return s.fail(err)
 			}
 		}
-		if _, err := s.dec.ReadToken(); err != nil {
-			return s.fail(err)
+		if !s.delim() {
+			return false
 		}
 		lower, upper := p.slice.bounds(j)
 		for k := lower; k < upper; k += p.slice.step {
@@ -1027,25 +1017,15 @@ func (s *streamer) arraySlice(i int, p *streamPlan, loc *location) bool {
 			}
 		}
 	}
-	if _, err := s.dec.ReadToken(); err != nil {
-		return s.fail(err)
-	}
 	// The elements still in the window are the last ones of the array and
 	// are excluded by the negative end.
-	return true
+	return s.delim()
 }
 
 // inSlice reports whether index j is selected by a slice with a positive
 // step and non-negative bounds.
 func inSlice(s *sliceSelector, j int64) bool {
-	var start int64
-	if s.hasStart {
-		start = s.start
-	}
-	if j < start || s.hasEnd && j >= s.end {
-		return false
-	}
-	return (j-start)%s.step == 0
+	return inSliceFrom(s, j) && !(s.hasEnd && j >= s.end)
 }
 
 // inSliceFrom reports whether index j is selected by a slice with a positive

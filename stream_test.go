@@ -615,6 +615,23 @@ func TestStreamDuplicateNames(t *testing.T) {
 	}
 }
 
+// TestStreamWindowDuplicateNames checks that the elements kept as raw text in
+// the window of a negative index or slice start are still checked for
+// duplicate names: decodeRaw relies on the decoder that read them for that.
+func TestStreamWindowDuplicateNames(t *testing.T) {
+	const doc = `[0,{"a":1,"a":2}]`
+	for _, selector := range []string{`$[-1]`, `$[0,-1]`, `$[-1:]`} {
+		_, err := collect(t, MustParse(selector).Stream(strings.NewReader(doc)))
+		if !errors.Is(err, jsontext.ErrDuplicateName) {
+			t.Errorf("Stream(%q) error = %v, want %v", selector, err, jsontext.ErrDuplicateName)
+		}
+		got, err := collect(t, MustParse(selector).Stream(strings.NewReader(doc), jsontext.AllowDuplicateNames(true)))
+		if err != nil || len(got) == 0 {
+			t.Errorf("Stream(%q) with duplicate names allowed: %v, %v", selector, got.Values(), err)
+		}
+	}
+}
+
 // TestStreamDecoderStopWhilePending stops the iteration while a segment still
 // keeps values for later selectors or a window, and checks that the decoder
 // is positioned after the value.

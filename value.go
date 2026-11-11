@@ -783,13 +783,23 @@ func ReadJSON(r io.Reader, opts ...jsontext.Options) (*Value, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := expectEOF(dec); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// expectEOF checks that dec has nothing left but whitespace after the value
+// it has just read. It returns [ErrTrailingData] if another value follows, and
+// the decoder's syntax error for anything else.
+func expectEOF(dec *jsontext.Decoder) error {
 	if _, err := dec.ReadToken(); err != io.EOF {
 		if err == nil {
 			err = ErrTrailingData
 		}
-		return nil, err
+		return err
 	}
-	return v, nil
+	return nil
 }
 
 // DecodeValue reads the next JSON value from dec.
