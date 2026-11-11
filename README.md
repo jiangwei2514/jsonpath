@@ -154,8 +154,9 @@ p.Register(&jsonpath.Function{
     Name: "upper", Params: []jsonpath.Type{jsonpath.ValueType}, Result: jsonpath.ValueType,
     Call: func(args []any) any {
         v, _ := args[0].(*jsonpath.Value)
-        if v.Kind() != jsontext.KindString { return nil } // Nothing
-        return jsonpath.String(strings.ToUpper(v.Text()))
+        s, ok := v.As[string]()
+        if !ok { return nil } // Nothing
+        return jsonpath.String(strings.ToUpper(s))
     },
 })
 path, _ := p.Parse(`$[?upper(@.name) == 'BOB']`)
@@ -176,7 +177,7 @@ $[1] {"name":"bob"}
 
 `Register` 会复制传入的 `Function`。`Call` 的返回值必须与 `Result` 声明类型一致（`ValueType` 返回 `*Value`、`LogicalType` 返回 `bool`、`NodesType` 返回 `NodeList`；`ValueType` 与 `NodesType` 亦可返回 `nil`），否则 panic 并给出明确信息。
 
-`*jsonpath.Value` 实现了 `encoding/json` 与 `encoding/json/v2` 的序列化接口（`MarshalJSONTo` / `UnmarshalJSONFrom`）。对象成员保持原始顺序，数字保留原始文本。`Value` 不可变：`Array`、`Object` 会复制传入的切片，反序列化只能写入零值 `Value`（否则返回 `ErrNotZeroValue`）。任意 Go 值可用 `jsonpath.ValueOf(x)` 转为 `*Value`；只需值时用 `QueryValues`（约快 2~4×）；只需一个结果时 `QueryOne` 要求结果恰好一个（否则返回 `ErrNoMatch` 或 `ErrMultipleMatches`），`QueryFirst` 返回第一个结果。
+`*jsonpath.Value` 实现了 `encoding/json/v2` 的序列化接口（`MarshalJSONTo` / `UnmarshalJSONFrom`）。对象成员保持原始顺序，数字保留原始文本。`Value` 不可变：`Array`、`Object` 会复制传入的切片，反序列化只能写入零值 `Value`（否则返回 `ErrNotZeroValue`）。任意 Go 值可用 `jsonpath.ValueOf(x)` 转为 `*Value`；只需值时用 `QueryValues`（约快 2~4×）；只需一个结果时 `QueryOne` 要求结果恰好一个（否则返回 `ErrNoMatch` 或 `ErrMultipleMatches`），`QueryFirst` 返回第一个结果。
 
 ## 性能
 

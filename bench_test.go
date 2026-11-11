@@ -162,7 +162,7 @@ func BenchmarkGet(b *testing.B) {
 	for _, width := range []int{indexThreshold, indexThreshold + 1, 64, 128} {
 		var members []Member
 		for i := range width {
-			members = append(members, Member{fmt.Sprintf("k%d", i), Int(int64(i))})
+			members = append(members, Member{fmt.Sprintf("k%d", i), newInt(int64(i))})
 		}
 		obj := Object(members...)
 		name := fmt.Sprintf("k%d", width-1) // the last member: the worst case

@@ -189,20 +189,12 @@ func Bool(b bool) *Value {
 	return falseValue
 }
 
-// Float returns a JSON number. It panics if f is NaN or an infinity.
-func Float(f float64) *Value {
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		panic("jsonpath: invalid JSON number " + strconv.FormatFloat(f, 'g', -1, 64))
-	}
-	return newNumber(string(jsontext.AppendFloat(nil, f, 64)), f)
-}
-
 // smallIntMax is the number of non-negative integers returned from a shared
-// table by [Int]. The results of length() and count() are usually in that
+// table by newInt. The results of length() and count() are usually in that
 // range, and they are computed once per candidate in filters.
 const smallIntMax = 256
 
-// smallInts holds the shared values of Int for the numbers below smallIntMax.
+// smallInts holds the shared values of newInt for the numbers below smallIntMax.
 var smallInts = func() [smallIntMax]*Value {
 	var a [smallIntMax]*Value
 	for i := range a {
@@ -211,8 +203,8 @@ var smallInts = func() [smallIntMax]*Value {
 	return a
 }()
 
-// Int returns a JSON number holding an integer.
-func Int(i int64) *Value {
+// newInt returns a JSON number holding an integer.
+func newInt(i int64) *Value {
 	if i >= 0 && i < smallIntMax {
 		return smallInts[i]
 	}
@@ -312,11 +304,9 @@ func (v *Value) Kind() jsontext.Kind {
 	return v.kind
 }
 
-// Bool returns the boolean value of v, or false if v is not a boolean.
-func (v *Value) Bool() bool { return v != nil && v.kind == jsontext.KindTrue }
+func (v *Value) bool() bool { return v != nil && v.kind == jsontext.KindTrue }
 
-// Float returns the numeric value of v, or 0 if v is not a number.
-func (v *Value) Float() float64 {
+func (v *Value) float() float64 {
 	if v == nil || v.kind != jsontext.KindNumber {
 		return 0
 	}
@@ -339,9 +329,7 @@ func (v *Value) Int64() (int64, bool) {
 	return 0, false
 }
 
-// Text returns the content of a string, or the literal text of a number.
-// It returns "" for other kinds.
-func (v *Value) Text() string {
+func (v *Value) text() string {
 	if v == nil || (v.kind != jsontext.KindString && v.kind != jsontext.KindNumber) {
 		return ""
 	}
@@ -361,22 +349,6 @@ func (v *Value) Len() int {
 		return len(v.obj().members)
 	}
 	return 0
-}
-
-// Index returns the i-th element of an array. Negative indexes count from the
-// end of the array. It returns nil if v is not an array or i is out of range.
-func (v *Value) Index(i int) *Value {
-	if v == nil || v.kind != jsontext.KindBeginArray {
-		return nil
-	}
-	elems := v.arr()
-	if i < 0 {
-		i += len(elems)
-	}
-	if i < 0 || i >= len(elems) {
-		return nil
-	}
-	return elems[i]
 }
 
 // Get returns the value of the object member with the given name, or nil if
@@ -468,41 +440,6 @@ func (v *Value) Equal(o *Value) bool {
 	return false
 }
 
-// Interface converts v into plain Go values: nil, bool, float64, string,
-// []any and map[string]any.
-func (v *Value) Interface() any {
-	if v == nil {
-		return nil
-	}
-	switch v.kind {
-	case jsontext.KindFalse:
-		return false
-	case jsontext.KindTrue:
-		return true
-	case jsontext.KindNumber:
-		return v.num()
-	case jsontext.KindString:
-		return v.str()
-	case jsontext.KindBeginArray:
-		elems := v.arr()
-		a := make([]any, len(elems))
-		for i, e := range elems {
-			a[i] = e.Interface()
-		}
-		return a
-	case jsontext.KindBeginObject:
-		members := v.obj().members
-		m := make(map[string]any, len(members))
-		for _, mem := range members {
-			if _, ok := m[mem.Name]; !ok {
-				m[mem.Name] = mem.Value.Interface()
-			}
-		}
-		return m
-	}
-	return nil
-}
-
 // Convertible is the set of types supported by [Value.As].
 type Convertible interface {
 	bool | string |
@@ -516,7 +453,7 @@ type Convertible interface {
 // hold a JSON value of the matching kind or the value does not fit in T:
 //
 //   - bool: true or false
-//   - string: a string (use [Value.Text] for the literal text of numbers)
+//   - string: a string
 //   - float64, float32: a finite number in the range of T; precision may be
 //     lost
 //   - signed and unsigned integers: an integer number in the range of T; like
@@ -533,14 +470,14 @@ func (v *Value) As[T Convertible]() (T, bool) {
 	var ok bool
 	switch p := any(&t).(type) {
 	case *bool:
-		*p, ok = v.Bool(), v.Kind() == jsontext.KindTrue || v.Kind() == jsontext.KindFalse
+		*p, ok = v.bool(), v.Kind() == jsontext.KindTrue || v.Kind() == jsontext.KindFalse
 	case *string:
-		*p, ok = v.Text(), v.Kind() == jsontext.KindString
+		*p, ok = v.text(), v.Kind() == jsontext.KindString
 	case *float64:
-		*p = v.Float()
+		*p = v.float()
 		ok = v.Kind() == jsontext.KindNumber && !math.IsInf(*p, 0) && !math.IsNaN(*p)
 	case *float32:
-		f := v.Float()
+		f := v.float()
 		*p = float32(f)
 		ok = v.Kind() == jsontext.KindNumber && !math.IsNaN(f) && !math.IsInf(float64(*p), 0)
 	case *int:
@@ -654,16 +591,6 @@ func (v *Value) AppendJSON(dst []byte) []byte {
 	return append(dst, "null"...)
 }
 
-// MarshalJSON implements encoding/json.Marshaler.
-func (v *Value) MarshalJSON() ([]byte, error) {
-	var buf bytes.Buffer
-	enc := jsontext.NewEncoder(&buf)
-	if err := v.MarshalJSONTo(enc); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
-}
-
 // MarshalJSONTo implements encoding/json/v2.MarshalerTo. Like
 // [Value.AppendJSON], a nil or zero Value is encoded as null.
 func (v *Value) MarshalJSONTo(enc *jsontext.Encoder) error {
@@ -706,20 +633,6 @@ func (v *Value) MarshalJSONTo(enc *jsontext.Encoder) error {
 		return enc.WriteToken(jsontext.EndObject)
 	}
 	return fmt.Errorf("jsonpath: cannot marshal value of kind %v", v.kind)
-}
-
-// UnmarshalJSON implements encoding/json.Unmarshaler. Since Values are
-// immutable, v must be a zero Value, e.g. new(Value).
-func (v *Value) UnmarshalJSON(data []byte) error {
-	if err := v.checkUnmarshal(); err != nil {
-		return err
-	}
-	x, err := ParseJSON(data)
-	if err != nil {
-		return err
-	}
-	*v = *x
-	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom. Since Values

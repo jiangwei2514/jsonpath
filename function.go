@@ -188,7 +188,7 @@ func builtinFunctions() []*Function {
 
 // countValue implements count(): RFC 9535 Section 2.4.5.
 func countValue(l NodeList) *Value {
-	return Int(int64(len(l)))
+	return newInt(int64(len(l)))
 }
 
 // soleValue implements value(): RFC 9535 Section 2.4.8.
@@ -203,9 +203,9 @@ func soleValue(l NodeList) *Value {
 func lengthValue(v *Value) *Value {
 	switch v.Kind() {
 	case jsontext.KindString:
-		return Int(int64(utf8.RuneCountInString(v.str())))
+		return newInt(int64(utf8.RuneCountInString(v.str())))
 	case jsontext.KindBeginArray, jsontext.KindBeginObject:
-		return Int(int64(v.Len()))
+		return newInt(int64(v.Len()))
 	}
 	return nil
 }

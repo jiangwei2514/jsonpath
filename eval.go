@@ -784,7 +784,7 @@ func (c *funcCall) invoke(root, cur *Value) any {
 	case builtinCount:
 		// Counting a query needs no nodelist at all.
 		if q, ok := c.args[0].nodes.(queryNodesExpr); ok {
-			return Int(int64(q.q.countNodes(root, cur)))
+			return newInt(int64(q.q.countNodes(root, cur)))
 		}
 		return countValue(c.args[0].nodes.nodes(root, cur))
 	case builtinMatch, builtinSearch:

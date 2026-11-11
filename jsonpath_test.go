@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -136,7 +135,7 @@ func TestPaths(t *testing.T) {
 		"\xff", "a\xffb", "\ufffd",
 	}
 	for _, name := range names {
-		n := MustParse(`$.*`).Query(Object(Member{name, Int(1)}))[0]
+		n := MustParse(`$.*`).Query(Object(Member{name, newInt(1)}))[0]
 		if got, want := n.NormalizedPath(), referencePath(n.loc); got != want {
 			t.Errorf("NormalizedPath(%q) = %q, want %q", name, got, want)
 		}
@@ -160,7 +159,7 @@ func TestPaths(t *testing.T) {
 	// as the ones built from the chain.
 	elems := make([]*Value, 500)
 	for i := range elems {
-		elems[i] = Object(Member{"a", Array(Int(int64(i)), Object(Member{"b", Int(1)}))})
+		elems[i] = Object(Member{"a", Array(newInt(int64(i)), Object(Member{"b", newInt(1)}))})
 	}
 	nodes := MustParse(`$[*].a[1].b`).Query(Array(elems...))
 	if len(nodes) != len(elems) {
@@ -397,7 +396,7 @@ func TestCustomFunction(t *testing.T) {
 			if v.Kind() != jsontext.KindString {
 				return (*Value)(nil)
 			}
-			return String(strings.ToUpper(v.Text()))
+			return String(strings.ToUpper(v.text()))
 		},
 	})
 	if err != nil {
@@ -592,7 +591,7 @@ func TestValueJSON(t *testing.T) {
 	if !v.Equal(&w) {
 		t.Errorf("round trip mismatch: %v vs %v", v, &w)
 	}
-	if v.Get("b").Index(-1).Text() != "xé\n" || v.Get("b").Index(3).Float() != 1000 {
+	if b := v.Get("b").Elems(); b[len(b)-1].text() != "xé\n" || b[3].float() != 1000 {
 		t.Error("accessors returned unexpected values")
 	}
 	for _, bad := range []string{`{"a":1,"a":2}`, `[1,]`, `"\xff"`, `1 2`, ``} {
@@ -733,16 +732,13 @@ func TestValueImmutable(t *testing.T) {
 	if err := json.Unmarshal([]byte(`1`), Null()); !errors.Is(err, ErrNotZeroValue) {
 		t.Errorf("Unmarshal into Null() error = %v, want ErrNotZeroValue", err)
 	}
-	if err := Bool(true).UnmarshalJSON([]byte(`false`)); !errors.Is(err, ErrNotZeroValue) {
-		t.Errorf("UnmarshalJSON into Bool(true) error = %v", err)
-	}
-	if Null().Kind() != jsontext.KindNull || !Bool(true).Bool() {
+	if Null().Kind() != jsontext.KindNull || !Bool(true).bool() {
 		t.Fatal("shared constants were modified")
 	}
 
-	elems := []*Value{nil, Int(1)}
+	elems := []*Value{nil, newInt(1)}
 	a := Array(elems...)
-	elems[1] = Int(2)
+	elems[1] = newInt(2)
 	if elems[0] != nil || a.String() != `[null,1]` {
 		t.Errorf("Array: input = %v, value = %s", elems, a)
 	}
@@ -833,7 +829,7 @@ func TestValueTooLong(t *testing.T) {
 			f()
 		}()
 	}
-	if String("abc").Text() != "abc" || Array(nil, nil, nil).Len() != 3 {
+	if String("abc").text() != "abc" || Array(nil, nil, nil).Len() != 3 {
 		t.Error("values at the limit must be accepted")
 	}
 }
@@ -843,14 +839,14 @@ func TestValueTooLong(t *testing.T) {
 func TestValueUnion(t *testing.T) {
 	zero := &Value{}
 	if zero.Get("a") != nil || zero.Len() != 0 || zero.Members() != nil || zero.Elems() != nil ||
-		zero.Text() != "" || zero.Index(0) != nil || zero.String() != "null" {
+		zero.text() != "" || zero.String() != "null" {
 		t.Error("zero Value must behave as an invalid value")
 	}
 
 	for _, src := range []string{`""`, `[]`, `{}`} {
 		v := mustParseJSON(t, []byte(src))
-		if v.Len() != 0 || v.Text() != "" || v.String() != src {
-			t.Errorf("%s: Len=%d Text=%q String=%s", src, v.Len(), v.Text(), v)
+		if v.Len() != 0 || v.text() != "" || v.String() != src {
+			t.Errorf("%s: Len=%d text=%q String=%s", src, v.Len(), v.text(), v)
 		}
 	}
 	if e := mustParseJSON(t, []byte(`[]`)).Elems(); e == nil || len(e) != 0 {
@@ -864,16 +860,16 @@ func TestValueUnion(t *testing.T) {
 	}
 
 	v := mustParseJSON(t, []byte(`{"s":"héllo","n":-1.5e2,"a":[1,"x",[]],"o":{"k":null}}`))
-	if got := v.Get("s").Text(); got != "héllo" {
+	if got := v.Get("s").text(); got != "héllo" {
 		t.Errorf("string = %q", got)
 	}
-	if n := v.Get("n"); n.Text() != "-1.5e2" || n.Float() != -150 {
-		t.Errorf("number = %q, %v", n.Text(), n.Float())
+	if n := v.Get("n"); n.text() != "-1.5e2" || n.float() != -150 {
+		t.Errorf("number = %q, %v", n.text(), n.float())
 	}
 	// cap == len, so append(Elems(), x) copies instead of writing into the
 	// shared backing array.
 	a := v.Get("a").Elems()
-	if len(a) != 3 || cap(a) != 3 || a[1].Text() != "x" || v.Get("a").Index(-1).Len() != 0 {
+	if len(a) != 3 || cap(a) != 3 || a[1].text() != "x" || a[2].Len() != 0 {
 		t.Errorf("array = %v (cap %d)", a, cap(a))
 	}
 	if o := v.Get("o"); o.Len() != 1 || o.Get("k").Kind() != jsontext.KindNull {
@@ -885,7 +881,7 @@ func TestValueUnion(t *testing.T) {
 	if err := json.Unmarshal([]byte(`["a",{"b":2}]`), &w); err != nil {
 		t.Fatal(err)
 	}
-	if w.Index(0).Text() != "a" || w.Index(1).Get("b").Float() != 2 {
+	if we := w.Elems(); we[0].text() != "a" || we[1].Get("b").float() != 2 {
 		t.Errorf("unmarshaled = %v", &w)
 	}
 }
@@ -911,14 +907,6 @@ func FuzzValue(f *testing.F) {
 		}
 		if err != nil {
 			return
-		}
-		// encoding/json rejects numbers out of float64 range; ParseJSON keeps
-		// them (as ±Inf), so only compare when both accept the input.
-		var want any
-		if json.Unmarshal(data, &want) == nil {
-			if got := v.Interface(); !reflect.DeepEqual(got, want) {
-				t.Fatalf("Interface() = %#v, want %#v", got, want)
-			}
 		}
 		w, err := ParseJSON([]byte(v.String()))
 		if err != nil || !w.Equal(v) || w.String() != v.String() {
@@ -946,16 +934,16 @@ func TestObjectLazyIndex(t *testing.T) {
 	// small has exactly indexThreshold members and is never indexed.
 	var smallMembers []Member
 	for i := range indexThreshold {
-		smallMembers = append(smallMembers, Member{fmt.Sprintf("k%d", i), Int(int64(i))})
+		smallMembers = append(smallMembers, Member{fmt.Sprintf("k%d", i), newInt(int64(i))})
 	}
 	small := Object(smallMembers...)
 
 	// large has one member more than the threshold, and a duplicate name.
 	var ms []Member
 	for i := range indexThreshold + 1 {
-		ms = append(ms, Member{fmt.Sprintf("k%d", i), Int(int64(i))})
+		ms = append(ms, Member{fmt.Sprintf("k%d", i), newInt(int64(i))})
 	}
-	ms = append(ms, Member{"k0", Int(int64(indexThreshold + 1))}) // shadowed by the first
+	ms = append(ms, Member{"k0", newInt(int64(indexThreshold + 1))}) // shadowed by the first
 	large := Object(ms...)
 
 	state := func(v *Value) string {
@@ -985,7 +973,7 @@ func TestObjectLazyIndex(t *testing.T) {
 	lookups := []struct {
 		name string
 		want *Value
-	}{{"k1", Int(1)}, {"k0", Int(0)}, {"z", nil}, {"k2", Int(2)}}
+	}{{"k1", newInt(1)}, {"k0", newInt(0)}, {"z", nil}, {"k2", newInt(2)}}
 	for i, lk := range lookups {
 		if got := large.Get(lk.name); !got.Equal(lk.want) {
 			t.Errorf("lookup %d: Get(%q) = %v, want %v", i, lk.name, got, lk.want)
@@ -1026,12 +1014,12 @@ func TestObjectLazyIndex(t *testing.T) {
 }
 
 func TestValueEqualDuplicates(t *testing.T) {
-	dup := Object(Member{"a", Int(1)}, Member{"a", Int(2)})
-	other := Object(Member{"a", Int(1)}, Member{"b", Int(2)})
+	dup := Object(Member{"a", newInt(1)}, Member{"a", newInt(2)})
+	other := Object(Member{"a", newInt(1)}, Member{"b", newInt(2)})
 	if dup.Equal(other) || other.Equal(dup) {
 		t.Error("objects with different names compare equal")
 	}
-	single := Object(Member{"a", Int(1)})
+	single := Object(Member{"a", newInt(1)})
 	if !dup.Equal(single) || !single.Equal(dup) {
 		t.Error("duplicate member should be shadowed by the first one")
 	}
@@ -1176,8 +1164,8 @@ func TestParserAPI(t *testing.T) {
 	}
 	path := zp.MustParse(`$[?nothing(@) == 1]`)
 	f.Params[0] = NodesType
-	f.Call = func([]any) any { return Int(1) }
-	doc := Array(Int(1), Int(2))
+	f.Call = func([]any) any { return newInt(1) }
+	doc := Array(newInt(1), newInt(2))
 	if got := path.QueryValues(doc); len(got) != 0 {
 		t.Errorf("registered function changed after Register: got %v", got)
 	}
@@ -1188,7 +1176,7 @@ func TestParserAPI(t *testing.T) {
 	bad := NewParser()
 	if err := bad.Register(&Function{
 		Name: "bad", Params: []Type{ValueType}, Result: LogicalType,
-		Call: func([]any) any { return Int(1) },
+		Call: func([]any) any { return newInt(1) },
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1209,7 +1197,7 @@ func TestParserAPI(t *testing.T) {
 		first   string // value returned by QueryFirst, or "" if none
 		firstOK bool
 	}{
-		{Array(Int(1)), "1", nil, "1", true},
+		{Array(newInt(1)), "1", nil, "1", true},
 		{doc, "", ErrMultipleMatches, "1", true},
 		{Array(), "", ErrNoMatch, "", false},
 		{nil, "", ErrNoMatch, "", false},

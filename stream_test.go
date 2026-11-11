@@ -146,7 +146,7 @@ func TestStreamErrors(t *testing.T) {
 	p := MustParse(`$.a`)
 
 	nodes, err := collect(t, p.Stream(strings.NewReader(`{"a":1,"b":}`)))
-	if err == nil || len(nodes) != 1 || nodes[0].Value.Text() != "1" {
+	if err == nil || len(nodes) != 1 || nodes[0].Value.text() != "1" {
 		t.Errorf("syntax error after match: nodes=%v err=%v", nodes.Values(), err)
 	}
 	if _, err := collect(t, p.Stream(strings.NewReader(`{"a":1} {}`))); err == nil {
@@ -159,7 +159,7 @@ func TestStreamErrors(t *testing.T) {
 		t.Error("duplicate names: want error")
 	}
 	nodes, err = collect(t, p.Stream(strings.NewReader(`{"a":1,"a":2}`), jsontext.AllowDuplicateNames(true)))
-	if err != nil || len(nodes) != 1 || nodes[0].Value.Text() != "1" {
+	if err != nil || len(nodes) != 1 || nodes[0].Value.text() != "1" {
 		t.Errorf("duplicate names allowed: nodes=%v err=%v", nodes.Values(), err)
 	}
 }
@@ -654,7 +654,7 @@ func TestStreamDecoderValues(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			names = append(names, v.Text())
+			names = append(names, v.text())
 		}
 	}
 	if !slices.Equal(names, []string{"alice", "bob"}) {
