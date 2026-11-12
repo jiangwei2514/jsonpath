@@ -481,7 +481,7 @@ func TestRawValue(t *testing.T) {
 			t.Fatalf("%s: %v", tt.doc, err)
 		}
 		var s streamer
-		got, end, err := s.rawValue([]byte(tt.doc+" ,"), 0)
+		got, end, err := s.vd.rawValue([]byte(tt.doc+" ,"), 0)
 		if err != nil || end != len(tt.doc) || got.String() != want.String() {
 			t.Errorf("rawValue(%s) = %s, %d, %v; want %s, %d", tt.doc, got, end, err, want, len(tt.doc))
 		}
@@ -494,7 +494,7 @@ func TestRawValue(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: %v", tt.doc, err)
 			}
-			got, end, err := s.rawObject([]byte(tt.doc), 0, names)
+			got, end, err := s.vd.rawObject([]byte(tt.doc), 0, names)
 			if err != nil || end != len(tt.doc) || got.String() != want.String() {
 				t.Errorf("rawObject(%s, %v) = %s, %d, %v; want %s", tt.doc, names, got, end, err, want)
 			}
@@ -867,7 +867,7 @@ func TestStreamDuplicateNames(t *testing.T) {
 
 // TestStreamWindowDuplicateNames checks that the elements kept as raw text in
 // the window of a negative index or slice start are still checked for
-// duplicate names: decodeRaw relies on the decoder that read them for that.
+// duplicate names: valueDecoder.decodeText relies on the decoder that read them for that.
 func TestStreamWindowDuplicateNames(t *testing.T) {
 	const doc = `[0,{"a":1,"a":2}]`
 	for _, selector := range []string{`$[-1]`, `$[0,-1]`, `$[-1:]`} {

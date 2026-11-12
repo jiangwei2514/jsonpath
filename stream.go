@@ -216,7 +216,7 @@ func (p *Path) StreamPrefix() (streamed, total int) {
 // in that case the error is yielded last. Iteration stops after an error.
 func (p *Path) Stream(r io.Reader, opts ...jsontext.Options) iter.Seq2[Node, error] {
 	return func(yield func(Node, error) bool) {
-		p.stream(jsontext.NewDecoder(r, opts...), yield, nil)
+		p.newStreamer(jsontext.NewDecoder(r, opts...), yield, nil).stream()
 	}
 }
 
@@ -229,7 +229,7 @@ func (p *Path) Stream(r io.Reader, opts ...jsontext.Options) iter.Seq2[Node, err
 // Apart from whitespace, r must contain nothing but the JSON value.
 func (p *Path) StreamValues(r io.Reader, opts ...jsontext.Options) iter.Seq2[*Value, error] {
 	return func(yield func(*Value, error) bool) {
-		p.stream(jsontext.NewDecoder(r, opts...), nil, yield)
+		p.newStreamer(jsontext.NewDecoder(r, opts...), nil, yield).stream()
 	}
 }
 
@@ -263,12 +263,6 @@ func (p *Path) StreamDecoderRaw(dec *jsontext.Decoder) iter.Seq2[jsontext.Value,
 	return func(yield func(jsontext.Value, error) bool) {
 		p.newRawStreamer(dec, yield).streamDecoder()
 	}
-}
-
-// stream implements [Path.Stream] and [Path.StreamValues]: exactly one of
-// yield and yieldValue is set, see [Path.newStreamer].
-func (p *Path) stream(dec *jsontext.Decoder, yield func(Node, error) bool, yieldValue func(*Value, error) bool) {
-	p.newStreamer(dec, yield, yieldValue).stream()
 }
 
 // stream evaluates the query on the single JSON text of the decoder.
@@ -348,7 +342,7 @@ func (s *streamer) collect(data []byte) error {
 // After an error the state of dec is unspecified.
 func (p *Path) StreamDecoder(dec *jsontext.Decoder) iter.Seq2[Node, error] {
 	return func(yield func(Node, error) bool) {
-		p.streamDecoder(dec, yield, nil)
+		p.newStreamer(dec, yield, nil).streamDecoder()
 	}
 }
 
@@ -357,14 +351,8 @@ func (p *Path) StreamDecoder(dec *jsontext.Decoder) iter.Seq2[Node, error] {
 // a value nested inside a document the caller is navigating with dec.
 func (p *Path) StreamDecoderValues(dec *jsontext.Decoder) iter.Seq2[*Value, error] {
 	return func(yield func(*Value, error) bool) {
-		p.streamDecoder(dec, nil, yield)
+		p.newStreamer(dec, nil, yield).streamDecoder()
 	}
-}
-
-// streamDecoder implements [Path.StreamDecoder] and [Path.StreamDecoderValues],
-// like [Path.stream].
-func (p *Path) streamDecoder(dec *jsontext.Decoder, yield func(Node, error) bool, yieldValue func(*Value, error) bool) {
-	p.newStreamer(dec, yield, yieldValue).streamDecoder()
 }
 
 // streamDecoder evaluates the query on the next value of the decoder, and
@@ -698,23 +686,21 @@ func (s *streamer) fail(err error) bool {
 	return false
 }
 
-// skipValue consumes the next value of dec without keeping it.
+// skip consumes the next value of the decoder without keeping it.
 //
 // With a buffered decoder, ReadValue validates the value with a byte scan and
 // aliases the input, which is faster than the token loop of SkipValue, whose
 // per-token bookkeeping costs about 40% more. On a stream, ReadValue would
 // have to hold the whole value in memory instead of reading past it, so
 // SkipValue is used.
-func skipValue(dec *jsontext.Decoder, buffered bool) error {
-	if buffered {
-		_, err := dec.ReadValue()
-		return err
-	}
-	return dec.SkipValue()
-}
-
 func (s *streamer) skip() bool {
-	if err := skipValue(s.dec, s.buffered); err != nil {
+	var err error
+	if s.buffered {
+		_, err = s.dec.ReadValue()
+	} else {
+		err = s.dec.SkipValue()
+	}
+	if err != nil {
 		return s.fail(err)
 	}
 	return true
@@ -834,7 +820,7 @@ func (s *streamer) windowed(i int, raw []byte, loc *location) (selState, error) 
 	if s.final(i) {
 		return selState{done: true, raw: raw}, nil
 	}
-	v, err := s.decodeRaw(raw)
+	v, err := s.vd.decodeText(raw)
 	if err != nil {
 		return selState{}, err
 	}
@@ -851,13 +837,6 @@ func (s *streamer) rawPush(b *streamBuf, j int64) ([]byte, error) {
 		return nil, err
 	}
 	return b.rawPush(j, raw, s.input != nil), nil
-}
-
-// decodeRaw decodes an element kept as raw text, which s.dec has already
-// validated, with its options, duplicate name check included. It is in memory
-// already, so it is decoded from the text, whether or not s.dec is buffered.
-func (s *streamer) decodeRaw(raw []byte) (*Value, error) {
-	return s.vd.decodeText(raw)
 }
 
 // value processes the next value of the decoder, located at loc, as input
@@ -1027,10 +1006,10 @@ func (s *streamer) arrayFilter(i int, p *streamPlan, loc *location) bool {
 //
 // The candidate is read as text, which the decoder validates with a byte
 // scan, and the value the filter tests is then taken out of that text by
-// rawValue, which needs no validation and skips the members the filter does
-// not observe (see streamPlan.testProj) by bytes. Decoding the text again with
-// a jsontext.Decoder instead would cost about as much as decoding the
-// candidate in the first place.
+// valueDecoder.rawValue, which needs no validation and skips the members the
+// filter does not observe (see streamPlan.testProj) by bytes. Decoding the
+// text again with a jsontext.Decoder instead would cost about as much as
+// decoding the candidate in the first place.
 func (s *streamer) filterRaw(p *streamPlan) bool {
 	raw, err := s.readRaw()
 	if err != nil {
@@ -1038,9 +1017,9 @@ func (s *streamer) filterRaw(p *streamPlan) bool {
 	}
 	var v *Value
 	if p.testProj != nil && raw[0] == '{' {
-		v, _, err = s.rawObject(raw, 0, p.testProj)
+		v, _, err = s.vd.rawObject(raw, 0, p.testProj)
 	} else {
-		v, _, err = s.rawValue(raw, 0)
+		v, _, err = s.vd.rawValue(raw, 0)
 	}
 	if err != nil {
 		return s.fail(err)
@@ -1049,24 +1028,6 @@ func (s *streamer) filterRaw(p *streamPlan) bool {
 		return true
 	}
 	return s.yieldText(raw)
-}
-
-// rawValue decodes the JSON value that starts at b[i], and returns it together
-// with the index right after it; see valueDecoder.rawValue. b is text that
-// s.dec has already validated, with its options.
-//
-// The value is decoded for a filter only (see filterRaw), and its leaves are
-// carved out of the shared slabs of s.vd like the candidates of decodeObject.
-// Their text is copied, since b may be the buffer of a streaming decoder.
-func (s *streamer) rawValue(b []byte, i int) (*Value, int, error) {
-	return s.vd.rawValue(b, i)
-}
-
-// rawObject is rawValue for the object that starts at b[i]. If names is not
-// nil, only the members named in it are decoded, like decodeObject does, and
-// the others are skipped by bytes.
-func (s *streamer) rawObject(b []byte, i int, names map[string]struct{}) (*Value, int, error) {
-	return s.vd.rawObject(b, i, names)
 }
 
 // rawSpace returns the index of the first byte of b from i on that is not
@@ -1386,7 +1347,7 @@ func (s *streamer) arraySlice(i int, p *streamPlan, loc *location) bool {
 				}
 				continue
 			}
-			v, err := s.decodeRaw(b.rawAt(k))
+			v, err := s.vd.decodeText(b.rawAt(k))
 			if err != nil {
 				return s.fail(err)
 			}
