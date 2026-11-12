@@ -135,6 +135,29 @@ func BenchmarkQuerySingular(b *testing.B) {
 	})
 }
 
+// BenchmarkQueryOne measures QueryOne and QueryFirst, which only look at the
+// first nodes of the result.
+func BenchmarkQueryOne(b *testing.B) {
+	p, doc := benchParsed(b, `$.items[1000].id`)
+	b.Run("QueryOne", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := p.QueryOne(doc); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	p = MustParse(`$.items[*].id`)
+	b.Run("QueryFirst", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, ok := p.QueryFirst(doc); !ok {
+				b.Fatal("no node")
+			}
+		}
+	})
+}
+
 // BenchmarkFilterExpr exercises the filter itself: a comparison, the built-in
 // match() with a literal pattern, a non-singular existence test and count().
 func BenchmarkFilterExpr(b *testing.B) {
@@ -142,12 +165,14 @@ func BenchmarkFilterExpr(b *testing.B) {
 		name, query string
 	}{
 		{"Compare", `$.items[?@.price < 10].id`},
+		{"CompareLe", `$.items[?@.price <= 10].id`},
 		{"Match", `$.skip[?match(@.name, 'item-1.*')].id`},
 		{"Search", `$.skip[?search(@.name, 'item-1')].id`},
 		{"Exists", `$.skip[?@.tags[*]].id`},
 		{"Count", `$.skip[?count(@.*) == 3].id`},
 		{"Length", `$.skip[?length(@.name) > 10].id`},
 		{"Value", `$.skip[?value(@.id) > 10000].id`},
+		{"ValueNonSingular", `$.skip[?value(@.tags[1:]) == 'b'].id`},
 	} {
 		b.Run(tt.name, func(b *testing.B) {
 			p, doc := benchParsed(b, tt.query)

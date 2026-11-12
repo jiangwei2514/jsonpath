@@ -104,7 +104,12 @@ func (p *parser) parseQuery() (*query, error) {
 	if !p.eof() {
 		return nil, p.errorf(p.pos, "unexpected character %q", p.src[p.pos])
 	}
-	return &query{segments: segs, staticLoc: staticLoc(segs), lazy: hasDescendant(segs)}, nil
+	return &query{
+		segments:  segs,
+		staticLoc: staticLoc(segs),
+		lazy:      hasDescendant(segs),
+		singular:  isSingularQuery(segs),
+	}, nil
 }
 
 // hasDescendant reports whether one of segs is a descendant segment, which is
@@ -622,7 +627,8 @@ func (p *parser) parsePrimary() (expr, error) {
 		if err != nil {
 			return expr{}, err
 		}
-		return expr{kind: exprQuery, query: &query{relative: c == '@', segments: segs}}, nil
+		q := &query{relative: c == '@', segments: segs, singular: isSingularQuery(segs)}
+		return expr{kind: exprQuery, query: q}, nil
 	case c == '\'' || c == '"':
 		s, err := p.parseStringLiteral()
 		if err != nil {
@@ -760,12 +766,9 @@ func (p *parser) parseFunction(name string, start int) (expr, error) {
 		}
 	case builtinValue:
 		// The argument is nearly always a query; resolve it once here so
-		// invoke() never has to build a nodelist for it. isSingular is cheap
-		// but the query structure never changes, so there is no reason to
-		// recompute it on every call in the filter either.
+		// invoke() never has to build a nodelist for it.
 		if a := args[0]; a.kind == exprQuery {
 			call.valueQuery = a.query
-			call.valueQuerySingular = a.query.isSingular()
 		}
 	}
 	return expr{kind: exprFunc, call: call}, nil

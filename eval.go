@@ -21,11 +21,15 @@ type query struct {
 	// emitted instead of when it is visited; see walker.lazy. It is set when a
 	// segment of q is a descendant segment.
 	lazy bool
+	// singular reports whether q is a singular query, as computed once by
+	// the parser (see isSingularQuery).
+	singular bool
 }
 
-// isSingular reports whether q is a singular query (RFC 9535 Section 2.3.5.1).
-func (q *query) isSingular() bool {
-	for _, s := range q.segments {
+// isSingularQuery reports whether a query made of segs is a singular query
+// (RFC 9535 Section 2.3.5.1).
+func isSingularQuery(segs []*segment) bool {
+	for _, s := range segs {
 		if s.descendant || len(s.selectors) != 1 {
 			return false
 		}
@@ -37,6 +41,9 @@ func (q *query) isSingular() bool {
 	}
 	return true
 }
+
+// isSingular reports whether q is a singular query (RFC 9535 Section 2.3.5.1).
+func (q *query) isSingular() bool { return q.singular }
 
 // start returns the value q is applied to: the root, or cur for a rel-query.
 func (q *query) start(root, cur *Value) *Value {
@@ -83,6 +90,23 @@ func (q *query) collectValues(root, cur *Value, limit int) []*Value {
 	w := walker{root: root, segs: q.segments, limit: limit, mode: collectValueNodes}
 	w.walk(0, q.start(root, cur))
 	return w.vals
+}
+
+// firstValue evaluates q until it finds limit nodes, which must be at least 1,
+// and returns the value of the first one and the number of nodes found. Unlike
+// collectValues it builds no slice, which is what value(), QueryOne and
+// QueryFirst need: they only look at the first node and at whether there is
+// a second one.
+func (q *query) firstValue(root, cur *Value, limit int) (*Value, int) {
+	if q.singular {
+		if v := q.evalSingular(root, cur); v != nil {
+			return v, 1
+		}
+		return nil, 0
+	}
+	w := walker{root: root, segs: q.segments, limit: limit, mode: firstValues}
+	w.walk(0, q.start(root, cur))
+	return w.first, w.count
 }
 
 // exists reports whether q selects at least one node. Evaluation stops at the
@@ -144,8 +168,9 @@ type walker struct {
 	vals  []*Value
 	limit int // stop after this many results (0 means no limit)
 	mode  walkMode
-	found bool // a result node was reached (stopAtFirst)
-	count int  // number of result nodes (countOnly)
+	found bool   // a result node was reached (stopAtFirst)
+	count int    // number of result nodes (countOnly, firstValues)
+	first *Value // value of the first result node (firstValues)
 }
 
 // frame is one step of the path of the node being visited: the name of the
@@ -240,6 +265,7 @@ const (
 	collectValueNodes                 // append values to vals, skipping the nodelist
 	stopAtFirst                       // report that a node was reached, then stop
 	countOnly                         // count the nodes
+	firstValues                       // keep the first value, count up to limit
 )
 
 // walk visits v, the node at the top of the frame stack, through segments i,
@@ -265,6 +291,12 @@ func (w *walker) walk(i int, v *Value) bool {
 	case countOnly:
 		w.count++
 		return true
+	case firstValues:
+		if w.count == 0 {
+			w.first = v
+		}
+		w.count++
+		return w.count < w.limit
 	}
 	w.out = append(w.out, Node{Value: v, loc: w.loc()})
 	return w.limit == 0 || len(w.out) < w.limit
@@ -278,7 +310,11 @@ func (q *query) evalSingular(root, cur *Value) *Value {
 		case *nameSelector:
 			v = v.Get(s.name)
 		case *indexSelector:
-			v = s.lookup(v)
+			j, ok := arrayIndex(v, s.index)
+			if !ok {
+				return nil
+			}
+			v = v.arr()[j]
 		}
 		if v == nil {
 			return nil
@@ -449,11 +485,14 @@ func (wildcardSelector) apply(w *walker, i int, v *Value) bool {
 
 type indexSelector struct{ index int64 }
 
-func (s *indexSelector) normalize(v *Value) (int, bool) {
+// arrayIndex returns the position in v of the element at index i, which counts
+// from the end of the array if negative, and reports whether v is an array
+// that has such an element.
+func arrayIndex(v *Value, i int64) (int, bool) {
 	if v.Kind() != jsontext.KindBeginArray {
 		return 0, false
 	}
-	i, n := s.index, int64(len(v.arr()))
+	n := int64(len(v.arr()))
 	if i < 0 {
 		i += n
 	}
@@ -463,15 +502,8 @@ func (s *indexSelector) normalize(v *Value) (int, bool) {
 	return int(i), true
 }
 
-func (s *indexSelector) lookup(v *Value) *Value {
-	if i, ok := s.normalize(v); ok {
-		return v.arr()[i]
-	}
-	return nil
-}
-
 func (s *indexSelector) apply(w *walker, i int, v *Value) bool {
-	j, ok := s.normalize(v)
+	j, ok := arrayIndex(v, s.index)
 	if !ok {
 		return true
 	}
@@ -645,6 +677,11 @@ func (e existsExpr) test(root, cur *Value) bool {
 type funcLogicalExpr struct{ call *funcCall }
 
 func (e funcLogicalExpr) test(root, cur *Value) bool {
+	// match() and search() are the built-in LogicalType functions; calling
+	// them directly skips the dispatch of invoke and the boxing of the result.
+	if k := e.call.kind; k == builtinMatch || k == builtinSearch {
+		return e.call.match(root, cur)
+	}
 	b, _ := e.call.invoke(root, cur).(bool)
 	return b
 }
@@ -683,13 +720,26 @@ func (e compareExpr) test(root, cur *Value) bool {
 	case opLt:
 		return less(l, r)
 	case opLe:
-		return less(l, r) || l.Equal(r)
+		return lessEq(l, r)
 	case opGt:
 		return less(r, l)
 	case opGe:
-		return less(r, l) || l.Equal(r)
+		return lessEq(r, l)
 	}
 	return false
+}
+
+// lessEq is less(a, b) || a.Equal(b), comparing numbers and strings once.
+func lessEq(a, b *Value) bool {
+	if a != nil && b != nil && a.kind == b.kind {
+		switch a.kind {
+		case jsontext.KindNumber:
+			return a.num() <= b.num()
+		case jsontext.KindString:
+			return a.str() <= b.str()
+		}
+	}
+	return a.Equal(b)
 }
 
 func less(a, b *Value) bool {
@@ -770,9 +820,6 @@ type funcCall struct {
 	// instead of through the NodesType argument machinery. It is nil if the
 	// argument is not a query (e.g. a nested function call).
 	valueQuery *query
-	// valueQuerySingular reports whether valueQuery is a singular query,
-	// letting invoke use evalSingular, which never builds a nodelist.
-	valueQuerySingular bool
 }
 
 func (c *funcCall) invoke(root, cur *Value) any {
@@ -792,16 +839,15 @@ func (c *funcCall) invoke(root, cur *Value) any {
 	case builtinValue:
 		if q := c.valueQuery; q != nil {
 			// A singular query selects at most one node by construction, so
-			// its value (or Nothing) can be read directly, with no nodelist
-			// and no allocation at all.
-			if c.valueQuerySingular {
+			// its value (or Nothing) is read directly.
+			if q.singular {
 				return q.evalSingular(root, cur)
 			}
 			// Otherwise value() only cares whether there is a second node,
-			// so evaluation can stop as soon as one is found, without ever
-			// building a full nodelist.
-			if vals := q.collectValues(root, cur, 2); len(vals) == 1 {
-				return vals[0]
+			// so evaluation stops there, without building a nodelist or even
+			// a slice of values.
+			if v, n := q.firstValue(root, cur, 2); n == 1 {
+				return v
 			}
 			return (*Value)(nil)
 		}

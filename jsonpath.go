@@ -188,11 +188,14 @@ var ErrMultipleMatches = errors.New("jsonpath: query selected more than one node
 // has several nodes. A singular query (see [Path.IsSingular]) never returns
 // ErrMultipleMatches. Evaluation stops at the second node.
 func (p *Path) QueryOne(root *Value) (*Value, error) {
-	switch l := p.collectValues(root, 2); len(l) {
+	if root == nil {
+		return nil, ErrNoMatch
+	}
+	switch v, n := p.q.firstValue(root, root, 2); n {
 	case 0:
 		return nil, ErrNoMatch
 	case 1:
-		return l[0], nil
+		return v, nil
 	default:
 		return nil, ErrMultipleMatches
 	}
@@ -202,8 +205,9 @@ func (p *Path) QueryOne(root *Value) (*Value, error) {
 // the order of [Path.Query], and reports whether there was one. Evaluation
 // stops at the first node.
 func (p *Path) QueryFirst(root *Value) (*Value, bool) {
-	if l := p.collectValues(root, 1); len(l) > 0 {
-		return l[0], true
+	if root == nil {
+		return nil, false
 	}
-	return nil, false
+	v, n := p.q.firstValue(root, root, 1)
+	return v, n > 0
 }
