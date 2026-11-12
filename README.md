@@ -5,39 +5,40 @@
 [![RFC 9535](https://img.shields.io/badge/RFC-9535-blue)](https://www.rfc-editor.org/rfc/rfc9535)
 [![CTS](https://img.shields.io/badge/CTS-passing-brightgreen)](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite)
 
-一个遵循 [RFC 9535](https://www.rfc-editor.org/rfc/rfc9535) 的 Go JSONPath 库，支持**在 `io.Reader` 上流式执行查询**。
+A Go JSONPath library that implements [RFC 9535](https://www.rfc-editor.org/rfc/rfc9535) and can **evaluate queries on an `io.Reader` as a stream**.
 
 ```go
 p := jsonpath.MustParse(`$.store.book[?@.price < 10].title`)
 
-// 直接读取文件 / HTTP Body，边读边输出，内存不随文档大小增长
+// Read straight from a file or an HTTP body. Results are emitted as they are
+// found, and memory does not grow with the size of the document.
 for n, err := range p.Stream(f) {
     if err != nil { return err }
     fmt.Println(n.NormalizedPath(), n.Value)
 }
 ```
 
-## 特性
+## Features
 
-- **完整的 RFC 9535**：名称、通配符、索引、切片、过滤器选择器，子节点与后代（`..`）段，逻辑 / 比较运算，`length()`、`count()`、`match()`、`search()`、`value()` 函数及其类型系统。通过官方 [Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite) 的全部用例。
-- **流式执行**：`Stream` / `StreamDecoder` 直接作用于 `encoding/json/jsontext` 的 token 流，无关内容直接跳过，不构建整棵语法树，可处理大于内存的日志、NDJSON 与 `http.Response.Body`。
-- **每个结果都带位置信息**：规范化路径（Normalized Path，RFC 9535 §2.7）与 JSON Pointer（RFC 6901）。
-- **保真的值模型**：`*Value` 不可变，保留对象成员顺序与数字原始文本，并实现 `encoding/json/v2` 的序列化接口。
-- **原始文本输出**：`QueryJSONRaw` / `StreamRaw` 直接返回结果的 JSON 文本，可零拷贝转发或解码进结构体。
-- **可扩展**：通过 `Parser.Register` 注册自定义函数。
-- **I-Regexp**：`match()` / `search()` 使用 [RFC 9485](https://www.rfc-editor.org/rfc/rfc9485) I-Regexp，并转换为 Go `regexp` 语法。
+- **Complete RFC 9535**: name, wildcard, index, slice and filter selectors; child and descendant (`..`) segments; logical and comparison operators; the `length()`, `count()`, `match()`, `search()` and `value()` functions with their type system. Passes every case of the official [Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite).
+- **Streaming evaluation**: `Stream` and `StreamDecoder` run directly on the token stream of `encoding/json/jsontext`. Irrelevant input is skipped and no syntax tree is built, so logs, NDJSON and `http.Response.Body` larger than memory can be queried.
+- **Location for every result**: Normalized Path (RFC 9535 §2.7) and JSON Pointer (RFC 6901).
+- **Faithful value model**: `*Value` is immutable, keeps the order of object members and the original text of numbers, and implements the `encoding/json/v2` marshaling interfaces.
+- **Raw JSON output**: `QueryJSONRaw` and `StreamRaw` return the JSON text of each result, ready to forward or to decode into a struct.
+- **Extensible**: register custom functions with `Parser.Register`.
+- **I-Regexp**: `match()` and `search()` use [RFC 9485](https://www.rfc-editor.org/rfc/rfc9485) I-Regexp, translated to Go's `regexp` syntax.
 
-## 安装
+## Installation
 
-要求 Go 1.27+（`encoding/json/jsontext` 与 `encoding/json/v2` 自 Go 1.27 起为标准库正式包）。
+Requires Go 1.27 or later (`encoding/json/jsontext` and `encoding/json/v2` are standard library packages since Go 1.27).
 
 ```bash
 go get github.com/jiangwei2514/jsonpath
 ```
 
-## 快速开始
+## Quick start
 
-### 查询内存中的 JSON
+### Query a document in memory
 
 ```go
 package main
@@ -71,21 +72,21 @@ $['store']['book'][0]['title'] "Sayings of the Century"
 $['store']['book'][2]['title'] "Moby Dick"
 ```
 
-### 流式查询
+### Stream a query
 
-`Stream` 接受 `io.Reader`，返回 `iter.Seq2[Node, error]`，每找到一个节点就立即产出，顺序与 `Query` 一致。
+`Stream` takes an `io.Reader` and returns an `iter.Seq2[Node, error]`. Each node is yielded as soon as it is found, in the same order as `Query`.
 
 ```go
 p, err := jsonpath.Parse(`$.store.book[?@.price < 10 && match(@.author, '.*Rees')].title`)
 if err != nil { /* *jsonpath.SyntaxError */ }
 
-for n, err := range p.Stream(r) { // r 可以是 *os.File、http.Response.Body 等
-    if err != nil { /* JSON 解析错误；此前可能已产出部分结果 */ }
+for n, err := range p.Stream(r) { // r can be an *os.File, an http.Response.Body, ...
+    if err != nil { /* JSON error; some results may have been yielded before it */ }
     fmt.Println(n.NormalizedPath(), n.Pointer(), n.Value)
 }
 ```
 
-只需要值、不需要路径时，使用 `StreamValues`，省去为每个结果构建 location 的开销：
+If you only need values and not locations, use `StreamValues`. It skips building a location for every result:
 
 ```go
 for v, err := range p.StreamValues(f) {
@@ -94,7 +95,7 @@ for v, err := range p.StreamValues(f) {
 }
 ```
 
-处理 NDJSON 或多个连续的 JSON 值时，用 `StreamDecoder` 从同一个 `jsontext.Decoder` 逐值读取：
+For NDJSON or any sequence of JSON values, read one value at a time from a shared `jsontext.Decoder` with `StreamDecoder`:
 
 ```go
 p := jsonpath.MustParse(`$.user.name`)
@@ -104,7 +105,7 @@ dec := jsontext.NewDecoder(strings.NewReader(`{"user":{"name":"alice"}}
 `))
 
 for dec.PeekKind() != jsontext.KindInvalid {
-    for n, err := range p.StreamDecoder(dec) { // 提前 break 也会读完当前值，dec 可继续使用
+    for n, err := range p.StreamDecoder(dec) { // breaking early still consumes the current value; dec stays usable
         if err != nil { return err }
         fmt.Println(n.NormalizedPath(), n.Value)
     }
@@ -116,42 +117,42 @@ $['user']['name'] "alice"
 $['user']['name'] "bob"
 ```
 
-## API 概览
+## API overview
 
-| 场景 | 推荐 API | 说明 |
+| Use case | API | Notes |
 | --- | --- | --- |
-| 文档已在内存，需要重复查询 | `ParseJSON` + `Query` | 解码一次，反复查询 |
-| 只需值、不需路径 | `QueryValues` / `StreamValues` | 不追踪 location，更快、分配更少 |
-| 只需一个结果 | `QueryOne` / `QueryFirst` | 命中即停；`QueryOne` 要求结果恰好一个，否则返回 `ErrNoMatch` / `ErrMultipleMatches` |
-| 循环中反复查询 | `QueryInto(v, buf[:0])` | 复用 `NodeList` 缓冲 |
-| 直接查询 `[]byte` | `QueryJSON` | 首段可流式执行时走流式路径，否则先 `ParseJSON` |
-| 大文档、只关心少量字段 | `Stream(r)` | 不构建整棵 `Value` 树 |
-| 结果要解码进结构体或原样转发 | `QueryJSONRaw` / `StreamRaw` | 返回 JSON 文本，不构建 `*Value` |
-| 多个连续值 / NDJSON | `StreamDecoder` / `StreamDecoderRaw` | 共用同一个 `jsontext.Decoder` |
+| Document already in memory, queried repeatedly | `ParseJSON` + `Query` | Decode once, query many times |
+| Values only, no locations | `QueryValues` / `StreamValues` | No location tracking: faster, fewer allocations |
+| A single result | `QueryOne` / `QueryFirst` | Stops at the first match; `QueryOne` requires exactly one result and otherwise returns `ErrNoMatch` / `ErrMultipleMatches` |
+| Querying in a loop | `QueryInto(v, buf[:0])` | Reuses the `NodeList` buffer |
+| Query a `[]byte` directly | `QueryJSON` | Streams when the first segment allows it, otherwise calls `ParseJSON` first |
+| Large document, few fields needed | `Stream(r)` | Does not build the whole `Value` tree |
+| Results to decode into structs or forward as-is | `QueryJSONRaw` / `StreamRaw` | Returns JSON text, no `*Value` |
+| Several consecutive values / NDJSON | `StreamDecoder` / `StreamDecoderRaw` | Share one `jsontext.Decoder` |
 
-完整文档见 [pkg.go.dev](https://pkg.go.dev/github.com/jiangwei2514/jsonpath)。
+See [pkg.go.dev](https://pkg.go.dev/github.com/jiangwei2514/jsonpath) for the full documentation.
 
-### 原始 JSON 文本
+### Raw JSON text
 
-RFC 9535 只规定选中哪些节点，不规定结果的交付形式（§2.1.2）。若结果最终要解码进结构体或原样转发，使用 `*Raw` 系列 API：
+RFC 9535 specifies which nodes are selected, not how results are delivered (§2.1.2). When results are going to be decoded into structs or forwarded unchanged, use the `*Raw` APIs:
 
 ```go
-vals, err := p.QueryJSONRaw(data) // 直接到达的结果是 data 的子切片：使用期间勿修改 data
+vals, err := p.QueryJSONRaw(data) // results reached directly are subslices of data: do not modify data while using them
 for _, v := range vals {
     var b Book
     if err := json.Unmarshal(v, &b); err != nil { return err }
 }
 
-for raw, err := range p.StreamRaw(f) { // raw 仅在本次迭代内有效，需保留时 bytes.Clone
+for raw, err := range p.StreamRaw(f) { // raw is only valid during the iteration; bytes.Clone it to keep it
     if err != nil { return err }
     fmt.Println(string(raw))
 }
 ```
 
-- 结果与顺序同 `QueryValues` / `StreamValues`。
-- 流直接到达的结果为输入原文（不含前后空白）；在内存中执行的段选出的结果输出其紧凑编码，两者表示同一个 JSON 值。
+- Results and their order are the same as with `QueryValues` / `StreamValues`.
+- A result reached directly by the stream is the input text (without surrounding whitespace). A result selected by a segment that runs in memory is already decoded, so its compact encoding is returned. Both represent the same JSON value.
 
-### 自定义函数
+### Custom functions
 
 ```go
 p := jsonpath.NewParser()
@@ -178,90 +179,122 @@ for n, err := range path.Stream(strings.NewReader(`[{"name":"alice"},{"name":"bo
 $[1] {"name":"bob"}
 ```
 
-`Call` 的返回值必须与 `Result` 声明的类型一致（`ValueType` 返回 `*Value`，`LogicalType` 返回 `bool`，`NodesType` 返回 `NodeList`；`ValueType` 与 `NodesType` 亦可返回 `nil`），否则会 panic 并给出明确信息。`Register` 会复制传入的 `Function`。
+The return value of `Call` must match the declared `Result` type: `*Value` for `ValueType`, `bool` for `LogicalType`, `NodeList` for `NodesType` (`ValueType` and `NodesType` may also return `nil`). Otherwise it panics with a descriptive message. `Register` copies the `Function` it is given.
 
-### Value 模型
+### The Value model
 
-`*jsonpath.Value` 是不可变的 JSON 值：
+`*jsonpath.Value` is an immutable JSON value:
 
-- 保留对象成员的原始顺序与数字的原始文本。
-- 实现 `encoding/json/v2` 的 `MarshalJSONTo` / `UnmarshalJSONFrom`；反序列化只能写入零值 `Value`，否则返回 `ErrNotZeroValue`。
-- `Array`、`Object` 会复制传入的切片；任意 Go 值可用 `jsonpath.ValueOf(x)` 转换。
+- It keeps the original order of object members and the original text of numbers.
+- It implements `MarshalJSONTo` / `UnmarshalJSONFrom` of `encoding/json/v2`. Unmarshaling only writes into a zero `Value`; otherwise it returns `ErrNotZeroValue`.
+- `Array` and `Object` copy the slices they are given. Any Go value can be converted with `jsonpath.ValueOf(x)`.
 
-## 流式执行详解
+## How streaming works
 
-流式查询把查询拆成「可流式执行的前缀段」和「在内存中执行的剩余段」。前缀段直接作用于 token 流：不匹配的值用 `SkipValue` 跳过，从不物化；前缀结束后，选中的值解码为 `*Value`，剩余段在其上求值。
+A streamed query is split into a **streamed prefix** of segments and a **remaining part** that runs in memory. The prefix works directly on the token stream: values that do not match are skipped with `SkipValue` and never materialized. When the prefix ends, each selected value is decoded into a `*Value` and the remaining segments are evaluated on it.
 
-`Path.StreamPrefix()` 返回流式执行的前缀段数与总段数。两数相等仅表示文档不会被整体解析，并不保证内存只与结果有关：多选择器中先命中的值会完整解码并暂存，负索引 / 负边界的窗口元素同样占用内存。各段的处理方式如下：
+`Path.StreamPrefix()` returns the number of streamed segments and the total number of segments. If the two are equal, the document is never parsed as a whole, but memory is not necessarily proportional to the results only: with a multi-selector, a value that matches before an earlier selector is decoded and kept until its turn, and the window of a negative index or bound also takes memory. How each segment is handled:
 
-| 段 | 处理方式 |
+| Segment | Handling |
 | --- | --- |
-| `.name`、`['name']`、`*`、索引 `[3]`、多选择器 `[0,1]` `['b','a']` `[-1,0]` | 流式执行，不匹配的部分直接跳过；多选择器按选择器顺序输出，先命中但顺序靠后的值完整解码并暂存，轮到时输出 |
-| 正步长切片 `[1:10:2]`、`[-3:]`、`[:-1]`、`[1:-1:2]` | 流式执行；负边界需要数组长度，故只保留边界可触及的一段元素（窗口）。负 start 的窗口仅存元素原始文本，数组读完后只解码选中的元素；负 end 的窗口大多为结果，按解码后的值保存 |
-| 负索引 `[-1]` | 与负 start 相同：以原始文本保留数组末尾的一段，最后仅解码选中的元素 |
-| 过滤器 `[?...]`（只引用 `@`） | 流式遍历候选，每次仅解析当前元素；仅解码过滤器与后续段按名字引用的成员，其余跳过（遇到 `..`、`*`、切片、整体引用 `@`，或过滤器为最后一段时，退化为解析整个候选） |
-| `..`、负步长切片 `[::-1]`、与通配 / 切片 / 过滤器混用的多选择器 | 仅将当前子树解析到内存，再执行剩余段 |
-| 过滤器中引用 `$` | 整个文档解析到内存执行 |
+| `.name`, `['name']`, `*`, index `[3]`, multi-selectors `[0,1]` `['b','a']` `[-1,0]` | Streamed; parts that do not match are skipped. A multi-selector emits in selector order: a value that matches early but comes later in the order is fully decoded and kept until its turn |
+| Positive-step slices `[1:10:2]`, `[-3:]`, `[:-1]`, `[1:-1:2]` | Streamed. A negative bound needs the array length, so only the window of elements it can reach is kept. For a negative start the window holds raw text and only the selected elements are decoded once the array has been read; for a negative end the window is mostly results and holds decoded values |
+| Negative index `[-1]` | Same as a negative start: the tail of the array is kept as raw text and only the selected element is decoded at the end |
+| Filter `[?...]` (referring to `@` only) | Candidates are streamed and only the current element is parsed. Only members that the filter and the following segments refer to by name are decoded, the rest are skipped. With `..`, `*`, a slice, a use of `@` as a whole, or a filter in the last segment, the whole candidate is parsed |
+| `..`, negative-step slices `[::-1]`, multi-selectors mixed with wildcard / slice / filter | Only the current subtree is parsed into memory, then the remaining segments run on it |
+| A filter that refers to `$` | The whole document is parsed into memory |
 
-收益主要来自前缀段可流式跳过的场景（如 `$.a.b[*].c`、`$[0].name`、`$['b','a'].c`）。过滤器逐个解析候选元素，`..` 之后的部分将子树解析到内存，这两类查询的收益仅是「不解析无关的兄弟节点」，低于纯投影。负索引与负边界需要读完整个数组才能确定结果，无法提前结束；其内存取决于窗口大小与窗口内元素大小，与数组长度无关。
+The benefit is largest when the prefix can be skipped by streaming (for example `$.a.b[*].c`, `$[0].name`, `$['b','a'].c`). Filters parse candidates one by one, and everything after `..` is parsed into memory as a subtree, so for these the gain is only that unrelated siblings are not parsed, which is less than a pure projection. Negative indexes and bounds need the whole array before the result is known, so they cannot stop early; their memory depends on the window size and the size of the elements in it, not on the length of the array.
 
-### 与其他实现的对比
+### Comparison with other implementations
 
-| | 本库 `Stream` | gjson | ojg / theory / ajson / PaesslerAG |
+| | This library `Stream` | gjson | ojg / theory / ajson / PaesslerAG |
 | --- | --- | --- | --- |
-| 输入 | `io.Reader`，边读边查 | 整份 `[]byte` / `string` 须在内存 | 需先解码成树 |
-| 额外内存 | O(命中的结果 + 暂存的值) | O(1)（结果别名原 buffer） | O(整份文档) |
-| 可处理大于内存的文档 | 是 | 否 | 否 |
-| 完整 RFC 9535 语法 | 是 | 否（自有语法，无 `$..`） | 是 |
-| 每条结果带 NormalizedPath / Pointer | 是（`StreamValues` 可关闭） | 否（仅字节偏移 `Index`） | 不全是 |
-| 提前结束并停止读取 | 是 | 是（但文档已在内存） | 否（文档已读完） |
+| Input | `io.Reader`, queried as it is read | Whole `[]byte` / `string` must be in memory | Must be decoded into a tree first |
+| Extra memory | O(matched results + kept values) | O(1) (results alias the buffer) | O(whole document) |
+| Documents larger than memory | Yes | No | No |
+| Full RFC 9535 syntax | Yes | No (own syntax, no `$..`) | Yes |
+| NormalizedPath / Pointer per result | Yes (`StreamValues` turns it off) | No (byte offset `Index` only) | Not all |
+| Stop reading early | Yes | Yes (but the document is already in memory) | No (document already read) |
 
-## 性能
+## Performance
 
-解码几乎总是主要开销：2.25 MiB、20000 个对象的文档，`ParseJSON` 约 22 ms，单次查询仅 0.7~2.1 ms。以下数据来自 `go test -bench`（见 `bench_test.go`），只计查询耗时、文档已解析：
-
-```text
-$.items[*].id   Query 2.1 ms / 111 allocs / 3.7 MB  →  QueryValues 0.7 ms / 21 allocs / 761 KB
-                QueryInto（复用缓冲）1.35 ms / 90 allocs / 2.2 MB
-```
-
-流式收益（`BenchmarkFilter`，查询 `$.items[?@.price == 99].id`）：先 `ParseJSON` 再 `Query` 需 22 ms / 10.9 MB，`Stream` 仅 13 ms / 3.5 MB，且随文档增大差距进一步拉大。
-
-原始文本路径（`BenchmarkRaw`）：
+Decoding is almost always the dominant cost. For a 2.25 MiB document of 20000 objects, `ParseJSON` takes about 22 ms, while a single query takes only 0.7 to 2.1 ms. The numbers below come from `go test -bench` (see `bench_test.go`) and measure the query only, on an already parsed document:
 
 ```text
-$.items[*]                QueryJSON 13.0 ms / 13.8 万 allocs  →  QueryJSONRaw 5.6 ms / 43 allocs
-                          StreamValues 12.8 ms / 3.4 MB       →  StreamRaw 5.9 ms / 9.6 KB
-$.skip（单个大数组）       QueryJSON 15.5 ms / 7.2 MB          →  QueryJSONRaw 3.9 ms / 1.5 KB
+$.items[*].id   Query 2.1 ms / 111 allocs / 3.7 MB  ->  QueryValues 0.7 ms / 21 allocs / 761 KB
+                QueryInto (reused buffer) 1.35 ms / 90 allocs / 2.2 MB
 ```
 
-基准结果因硬件而异，请在自己的环境中运行 `go test -bench . -benchmem` 复现。
+Streaming gain (`BenchmarkFilter`, query `$.items[?@.price == 99].id`): `ParseJSON` followed by `Query` takes 22 ms / 10.9 MB, `Stream` only 13 ms / 3.5 MB, and the gap widens as the document grows.
 
-## 与规范的差异
+Raw text paths (`BenchmarkRaw`):
 
-- I-Regexp 中字符类外的 `^` 与 `$` 按锚点处理，与 CTS 及主流实现一致。
-- 字符类内的 `\p{Cn}` 不受支持；字符类内的 `\p{C}` 不匹配未分配码位。原因是 Go 的 `unicode` 包没有 Cn 表。
-- 过滤表达式最多嵌套 1000 层（括号、过滤器里的 `@[?...]`、函数参数各算一层），超过时 `Parse` 返回 `*SyntaxError`。RFC 未规定上限；不设上限时恶意查询可能耗尽栈，导致进程崩溃。
+```text
+$.items[*]                QueryJSON 13.0 ms / 138k allocs  ->  QueryJSONRaw 5.6 ms / 43 allocs
+                          StreamValues 12.8 ms / 3.4 MB    ->  StreamRaw 5.9 ms / 9.6 KB
+$.skip (one large array)  QueryJSON 15.5 ms / 7.2 MB       ->  QueryJSONRaw 3.9 ms / 1.5 KB
+```
 
-## 测试
+Results depend on the hardware; run `go test -bench . -benchmem` to reproduce them on your machine.
+
+### Comparison with similar libraries
+
+The comparison code lives in [`benchmarks/`](benchmarks), a separate module so that the other libraries are not dependencies of this one. The document is 2.25 MiB and holds two arrays of 20000 objects each. Every case first checks that all libraries select the same number of nodes.
+
+Environment: Intel i7-10700, Go 1.27.1, windows/amd64; median of `-count 8`, with a spread of 3% to 15%. Versions: ojg v1.28.9, theory/jsonpath v0.12.3, PaesslerAG/jsonpath v0.1.1. PaesslerAG does not implement RFC 9535, so the filter is rewritten in its syntax (`?(@.price == 99)`).
+
+**End to end**: from `[]byte` to results, including decoding. Time / memory:
+
+| Query | This library `StreamValues` | This library `StreamRaw` | This library `ParseJSON`+`QueryValues` | ojg | theory | PaesslerAG |
+| --- | --- | --- | --- | --- | --- | --- |
+| `$.items[*].id` (20000 results) | 9.6 ms / 1.0 MiB | **7.4 ms / 9 KiB** | 15.4 ms / 11 MiB | 21.6 ms / 22 MiB | 64.6 ms / 24 MiB | 68.6 ms / 25 MiB |
+| `$.items[?@.price == 99].id` (200 results) | **14.1 ms / 3.5 MiB** | 15.9 ms / 3.5 MiB | 22.5 ms / 10 MiB | 23.7 ms / 19 MiB | 82.0 ms / 23 MiB | 72.8 ms / 24 MiB |
+| `$.target` (1 result) | **6.4 ms / 9 KiB** | 6.6 ms / 9 KiB | 18.0 ms / 10 MiB | 20.9 ms / 18 MiB | 66.9 ms / 22 MiB | 68.5 ms / 22 MiB |
+| `$..id` (40000 results) | 26.2 ms / 10.5 MiB | 26.7 ms / 10.5 MiB | **19.9 ms / 12 MiB** | 31.7 ms / 26 MiB | 84.6 ms / 31 MiB | 191 ms / 104 MiB |
+
+**Query only**: the document is already decoded, only the query is timed. Time / allocations:
+
+| Query | This library `QueryValues` | This library `Query` | ojg | theory | PaesslerAG |
+| --- | --- | --- | --- | --- | --- |
+| `$.items[*].id` | **0.57 ms / 21** | 1.66 ms / 111 | 1.54 ms / 36 | 1.78 ms / 40k | 5.09 ms / 100k |
+| `$.items[?@.price == 99].id` | **0.47 ms / 9** | **0.45 ms / 21** | 1.79 ms / 20k | 2.02 ms / 60k | 5.22 ms / 80k |
+| `$.target` | 54 ns / 1 | **43 ns / 1** | 400 ns / 2 | 110 ns / 4 | 1155 ns / 18 |
+| `$..id` | **2.7 ms / 24** | 6.4 ms / 196 | 9.8 ms / 120k | 14.4 ms / 280k | 112 ms / 3M |
+
+Conclusions and caveats:
+
+- When the document is read once and few results are selected, streaming is clearly ahead in both time and memory (memory is one to three orders of magnitude lower than ojg and theory).
+- Streaming is not always the fastest: after `$..id` the subtree is parsed into memory, and an in-memory `ParseJSON` + `QueryValues` is faster (19.9 ms vs 26.2 ms); streaming only keeps its advantage in memory.
+- In the query-only table, `Query` (which tracks NormalizedPath / Pointer) is on par with ojg and theory on `$.items[*].id` and has no advantage there. It also uses more memory (3.5 MiB) than theory (1.5 MiB) and ojg (3.0 MiB). Use `QueryValues` when only values are needed.
+- The libraries use different decoders (this library uses `jsontext`, theory and PaesslerAG use `encoding/json`, ojg has its own parser), so the end-to-end numbers reflect the whole pipeline, not the evaluation engine alone. The query-only table removes the decoding difference.
+- Only one document shape was tested. With small documents (a few KB) the relative advantage of streaming is smaller.
+
+## Differences from the specification
+
+- In I-Regexp, `^` and `$` outside a character class are treated as anchors, consistent with the CTS and with the major implementations.
+- `\p{Cn}` inside a character class is not supported, and `\p{C}` inside a character class does not match unassigned code points. Go's `unicode` package has no Cn table.
+- Filter expressions can be nested at most 1000 levels deep (parentheses, `@[?...]` inside a filter and function arguments each count as one level); beyond that `Parse` returns a `*SyntaxError`. RFC 9535 sets no limit, but without one a malicious query could exhaust the stack and crash the process.
+
+## Testing
 
 ```bash
 go test ./...
-go test -race ./...            # 需要 cgo
-go test -bench . -benchmem     # 基准测试
+go test -race ./...            # requires cgo
+go test -bench . -benchmem     # benchmarks
 ```
 
-`testdata/cts.json` 来自官方 [JSONPath Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite)，当前全部用例均通过。
+`testdata/cts.json` comes from the official [JSONPath Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite); all of its cases currently pass.
 
-## 贡献
+## Contributing
 
-欢迎提交 Issue 与 Pull Request：
+Issues and pull requests are welcome:
 
-1. 发现 Bug 或规范不一致时，请附上最小复现（查询、输入文档、期望与实际结果）。
-2. 提交 PR 前请运行 `go vet ./...` 与 `go test ./...`，新增行为请附带测试。
-3. 涉及性能的改动请附上 `go test -bench` 的前后对比。
+1. When you find a bug or a deviation from the specification, please include a minimal reproduction (query, input document, expected and actual result).
+2. Before sending a PR, run `go vet ./...` and `go test ./...`, and add tests for new behavior.
+3. For performance changes, include before and after results of `go test -bench`.
 
-## 参考
+## References
 
 - [RFC 9535: JSONPath: Query Expressions for JSON](https://www.rfc-editor.org/rfc/rfc9535)
 - [RFC 9485: I-Regexp: An Interoperable Regular Expression Format](https://www.rfc-editor.org/rfc/rfc9485)
