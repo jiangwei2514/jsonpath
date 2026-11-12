@@ -1,6 +1,7 @@
 package jsonpath
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 )
@@ -15,6 +16,30 @@ func benchParsed(b *testing.B, query string) (*Path, *Value) {
 		b.Fatal(err)
 	}
 	return MustParse(query), doc
+}
+
+// BenchmarkDecode measures decoding largeDocument into a Value, from a byte
+// slice (ParseJSON) and from a reader (ReadJSON).
+func BenchmarkDecode(b *testing.B) {
+	data := largeDocument(20000)
+	b.Run("ParseJSON", func(b *testing.B) {
+		b.SetBytes(int64(len(data)))
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := ParseJSON(data); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("ReadJSON", func(b *testing.B) {
+		b.SetBytes(int64(len(data)))
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := ReadJSON(bytes.NewReader(data)); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 // BenchmarkQuery compares the cost of tracking node locations (Query) with

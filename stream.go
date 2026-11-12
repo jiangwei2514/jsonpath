@@ -327,6 +327,7 @@ func newBufferedDecoder(data []byte, opts []jsontext.Options) *jsontext.Decoder 
 // consume every result, so the evaluation only stops on an error.
 func (s *streamer) collect(data []byte) error {
 	s.buffered = true
+	s.vd.buffered = true
 	s.input = data
 	if !s.run() {
 		return s.err
@@ -423,11 +424,13 @@ type streamer struct {
 	// together, since a yielded one cannot outlive the others, whereas
 	// decoding many small values one by one would allocate a slab for each.
 	//
-	// A skipped value is also read with [jsontext.Decoder.ReadValue], which
-	// validates it with a byte scan and aliases that slice, instead of the
-	// token loop of [jsontext.Decoder.SkipValue]. Neither holds for a stream
-	// over an io.Reader: a yielded value must not keep a slab of its siblings
-	// alive, and ReadValue would have to hold each skipped value in memory.
+	// A skipped or decoded value is also read with
+	// [jsontext.Decoder.ReadValue], which validates it with a byte scan and
+	// aliases that slice, instead of the token loop of
+	// [jsontext.Decoder.SkipValue] or ReadToken; see valueDecoder.buffered.
+	// Neither holds for a stream over an io.Reader: a yielded value must not
+	// keep a slab of its siblings alive, and ReadValue would have to hold each
+	// skipped or decoded value in memory.
 	buffered bool
 	// input is the byte slice a buffered dec reads, from its first byte, or nil.
 	// It is set only by the entry points that collect their results, see
@@ -437,10 +440,6 @@ type streamer struct {
 	stopped bool // the consumer stopped the iteration
 	err     error
 	bufs    []streamBuf // per streamed segment, allocated on demand
-	// rawDec decodes the values kept or read as raw text, see rawDecoder. It
-	// is allocated on first use, like rawR.
-	rawDec *jsontext.Decoder
-	rawR   bytes.Reader
 	// name holds the name of the member a filter tests, see objectFilter.
 	name []byte
 }
@@ -854,23 +853,11 @@ func (s *streamer) rawPush(b *streamBuf, j int64) ([]byte, error) {
 	return b.rawPush(j, raw, s.input != nil), nil
 }
 
-// rawDecoder returns a decoder of raw, text that has already been validated
-// by the decoder it was read from. It is decoded with the same options, so it
-// decodes to the value s.vd.decode would have returned. That validation
-// included the duplicate name check, which is therefore not done again.
-func (s *streamer) rawDecoder(raw []byte) *jsontext.Decoder {
-	s.rawR.Reset(raw)
-	if s.rawDec == nil {
-		s.rawDec = jsontext.NewDecoder(&s.rawR, s.dec.Options(), jsontext.AllowDuplicateNames(true))
-	} else {
-		s.rawDec.Reset(&s.rawR, s.dec.Options(), jsontext.AllowDuplicateNames(true))
-	}
-	return s.rawDec
-}
-
-// decodeRaw decodes an element kept as raw text, see rawDecoder.
+// decodeRaw decodes an element kept as raw text, which s.dec has already
+// validated, with its options, duplicate name check included. It is in memory
+// already, so it is decoded from the text, whether or not s.dec is buffered.
 func (s *streamer) decodeRaw(raw []byte) (*Value, error) {
-	return s.vd.decode(s.rawDecoder(raw))
+	return s.vd.decodeText(raw)
 }
 
 // value processes the next value of the decoder, located at loc, as input
@@ -1065,92 +1052,21 @@ func (s *streamer) filterRaw(p *streamPlan) bool {
 }
 
 // rawValue decodes the JSON value that starts at b[i], and returns it together
-// with the index right after it. b is text that a jsontext.Decoder has already
-// validated, with the options of s.dec, so it is scanned without any check;
-// the result is the value that s.vd would decode from it.
+// with the index right after it; see valueDecoder.rawValue. b is text that
+// s.dec has already validated, with its options.
 //
 // The value is decoded for a filter only (see filterRaw), and its leaves are
 // carved out of the shared slabs of s.vd like the candidates of decodeObject.
 // Their text is copied, since b may be the buffer of a streaming decoder.
 func (s *streamer) rawValue(b []byte, i int) (*Value, int, error) {
-	d := &s.vd
-	switch b[i] {
-	case 'n':
-		return nullValue, i + len("null"), nil
-	case 't':
-		return trueValue, i + len("true"), nil
-	case 'f':
-		return falseValue, i + len("false"), nil
-	case '"':
-		end, esc := rawStringEnd(b, i)
-		v, err := d.leafText(jsontext.KindString, rawString(b[i:end], esc))
-		return v, end, err
-	case '[':
-		start := len(d.elems)
-		for i = rawSpace(b, i+1); b[i] != ']'; i = rawNext(b, i) {
-			if !fitsLen(len(d.elems) - start + 1) {
-				return nil, 0, errValueTooLong
-			}
-			e, end, err := s.rawValue(b, i)
-			if err != nil {
-				return nil, 0, err
-			}
-			d.elems = append(d.elems, e)
-			i = end
-		}
-		return d.popArray(start), i + 1, nil
-	case '{':
-		return s.rawObject(b, i, nil)
-	}
-	end := rawNumberEnd(b, i)
-	v, err := d.leafText(jsontext.KindNumber, string(b[i:end]))
-	return v, end, err
+	return s.vd.rawValue(b, i)
 }
 
 // rawObject is rawValue for the object that starts at b[i]. If names is not
 // nil, only the members named in it are decoded, like decodeObject does, and
 // the others are skipped by bytes.
 func (s *streamer) rawObject(b []byte, i int, names map[string]struct{}) (*Value, int, error) {
-	d := &s.vd
-	start := len(d.members)
-	for i = rawSpace(b, i+1); b[i] != '}'; i = rawNext(b, i) {
-		nameEnd, esc := rawStringEnd(b, i)
-		quoted := b[i:nameEnd]
-		i = rawSpace(b, rawSpace(b, nameEnd)+1) // past the colon
-		// A plain name is looked up without being made a string first.
-		var name string
-		if body := quoted[1 : len(quoted)-1]; !esc && utf8.Valid(body) {
-			if _, keep := names[string(body)]; names != nil && !keep {
-				i = rawValueEnd(b, i)
-				continue
-			}
-			name = string(body)
-		} else {
-			name = rawString(quoted, true)
-			if _, keep := names[name]; names != nil && !keep {
-				i = rawValueEnd(b, i)
-				continue
-			}
-		}
-		v, end, err := s.rawValue(b, i)
-		if err != nil {
-			return nil, 0, err
-		}
-		d.members = append(d.members, Member{Name: name, Value: v})
-		i = end
-	}
-	return d.popObject(start), i + 1, nil
-}
-
-// rawString returns the content of q, the text of a validated JSON string.
-// Only a string with an escape sequence or invalid UTF-8 (when the decoder
-// allows it) needs to be unquoted, like jsontext does when reading it.
-func rawString(q []byte, esc bool) string {
-	if body := q[1 : len(q)-1]; !esc && utf8.Valid(body) {
-		return string(body)
-	}
-	b, _ := jsontext.AppendUnquote(nil, q)
-	return string(b)
+	return s.vd.rawObject(b, i, names)
 }
 
 // rawSpace returns the index of the first byte of b from i on that is not
@@ -1176,15 +1092,33 @@ func rawNext(b []byte, i int) int {
 	return i
 }
 
+// shortString is the number of bytes of a string that rawStringEnd scans
+// byte by byte before falling back to IndexByte.
+const shortString = 32
+
 // rawStringEnd returns the index right after the validated JSON string that
-// starts at b[i], and reports whether it has an escape sequence.
+// starts at b[i], and reports whether its content may differ from its text
+// (see valueDecoder.unquote): it may when the string has an escape sequence,
+// or a non-ASCII byte, which is invalid UTF-8 if the decoder allows that.
+//
+// Most strings are short, and a byte loop finds their end faster than the
+// calls of IndexByte, which only pay off on longer strings. Those are
+// reported as possibly different, which only costs unquote a check.
 func rawStringEnd(b []byte, i int) (int, bool) {
 	esc := false
-	for i++; ; {
-		j := i + bytes.IndexByte(b[i:], '"')
-		if !esc && bytes.IndexByte(b[i:j], '\\') >= 0 {
+	for j, n := i+1, min(len(b), i+1+shortString); j < n; j++ {
+		switch c := b[j]; {
+		case c == '"':
+			return j + 1, esc
+		case c == '\\':
+			esc = true
+			j++ // the escaped byte
+		case c >= utf8.RuneSelf:
 			esc = true
 		}
+	}
+	for i++; ; {
+		j := i + bytes.IndexByte(b[i:], '"')
 		// The quote ends the string unless an odd number of backslashes
 		// escapes it. The run cannot extend before i, which follows a quote.
 		k := j
@@ -1192,7 +1126,7 @@ func rawStringEnd(b []byte, i int) (int, bool) {
 			k--
 		}
 		if (j-k)%2 == 0 {
-			return j + 1, esc
+			return j + 1, true
 		}
 		i = j + 1
 	}

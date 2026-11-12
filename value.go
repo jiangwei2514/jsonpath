@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"sync/atomic"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -685,14 +686,20 @@ func ValueOf(x any) (*Value, error) {
 func ParseJSON(data []byte, opts ...jsontext.Options) (*Value, error) {
 	// A *bytes.Buffer lets jsontext decode straight out of data instead of
 	// copying it into a growing internal buffer.
-	return ReadJSON(bytes.NewBuffer(data), opts...)
+	return readJSON(bytes.NewBuffer(data), true, opts)
 }
 
 // ReadJSON reads a single JSON text from r, which must contain nothing else
 // apart from whitespace; otherwise [ErrTrailingData] is returned.
 func ReadJSON(r io.Reader, opts ...jsontext.Options) (*Value, error) {
+	return readJSON(r, false, opts)
+}
+
+// readJSON is ReadJSON; buffered reports that r reads from a byte slice, see
+// valueDecoder.value.
+func readJSON(r io.Reader, buffered bool, opts []jsontext.Options) (*Value, error) {
 	dec, checkNames := newDecoder(r, opts)
-	v, err := decodeValue(dec, checkNames)
+	v, err := decodeValue(dec, checkNames, buffered)
 	if err != nil {
 		return nil, err
 	}
@@ -717,7 +724,7 @@ func expectEOF(dec *jsontext.Decoder) error {
 
 // DecodeValue reads the next JSON value from dec.
 func DecodeValue(dec *jsontext.Decoder) (*Value, error) {
-	return decodeValue(dec, false)
+	return decodeValue(dec, false, false)
 }
 
 // newDecoder returns a decoder for a single JSON text read from r, and whether
@@ -738,15 +745,22 @@ func newDecoder(r io.Reader, opts []jsontext.Options) (dec *jsontext.Decoder, ch
 }
 
 // decodeValue reads a single JSON value from dec, rejecting duplicate object
-// member names if checkNames is set; see newDecoder.
-func decodeValue(dec *jsontext.Decoder, checkNames bool) (*Value, error) {
+// member names if checkNames is set; see newDecoder. buffered reports that dec
+// reads from a byte slice, see valueDecoder.value.
+func decodeValue(dec *jsontext.Decoder, checkNames, buffered bool) (*Value, error) {
 	var d valueDecoder
 	d.checkNames = checkNames
+	d.buffered = buffered
 	return d.decode(dec)
 }
 
 // maxLeafSlab is the maximum number of Values in a leaf slab.
 const maxLeafSlab = 1024
+
+// maxTextSlab is the maximum size in bytes of a text slab. Texts longer than
+// a quarter of it get an allocation of their own, so that a slab is neither
+// wasted by a large text nor kept alive by one.
+const maxTextSlab = 16 << 10
 
 // valueDecoder decodes JSON values with fewer allocations than building every
 // Value separately. The zero valueDecoder is ready to use, and may be reused
@@ -756,8 +770,16 @@ const maxLeafSlab = 1024
 // doubles from 2 up to maxLeafSlab. Keeping any one of them keeps its whole
 // slab alive, so only leaves, which refer to no other Value, are put there: a
 // kept query result then retains at most one slab of other leaves and their
-// text, never other parts of the document. Arrays and objects are allocated
-// one by one.
+// text, never other parts of the document. Arrays and objects are never put
+// in a shared slab.
+//
+// The text of strings, numbers and member names is likewise copied into
+// shared byte slabs, whose size doubles up to maxTextSlab, instead of being
+// allocated string by string. Text holds no pointers, so a kept string
+// retains at most its own slab of other text.
+//
+// Arrays and objects of up to 8 entries are each allocated in one piece with
+// their entries, see arrayBlock.
 //
 // The elements and members of the containers being decoded are collected on
 // shared stacks, so that each container's slice is allocated once with its
@@ -768,20 +790,40 @@ type valueDecoder struct {
 	// here, because the decoder was created with jsontext's check turned off;
 	// see newDecoder.
 	checkNames bool
-	leaves     []Value // unused part of the current leaf slab
-	slab       int     // size of the current leaf slab
-	elems      []*Value
-	members    []Member
+	// buffered reports that the decoder reads from a byte slice, so that a
+	// value can be read as text without holding it in memory twice, see
+	// value.
+	buffered bool
+	leaves   []Value // unused part of the current leaf slab
+	slab     int     // size of the current leaf slab
+	text     []byte  // unused part of the current text slab
+	textSlab int     // size of the current text slab
+	unquoted []byte  // scratch buffer of unquote
+	elems    []*Value
+	members  []Member
 }
 
 // decode reads the next JSON value from dec. Values from different calls
 // never share a slab, so keeping one of them does not keep the others alive.
 func (d *valueDecoder) decode(dec *jsontext.Decoder) (*Value, error) {
+	d.reset()
+	return d.value(dec)
+}
+
+// decodeText is like decode for raw, text that a decoder has already
+// validated, with the options of the stream it was read from.
+func (d *valueDecoder) decodeText(raw []byte) (*Value, error) {
+	d.reset()
+	v, _, err := d.rawValue(raw, 0)
+	return v, err
+}
+
+func (d *valueDecoder) reset() {
 	d.leaves, d.slab = nil, 0
+	d.text, d.textSlab = nil, 0
 	clear(d.elems)
 	clear(d.members)
 	d.elems, d.members = d.elems[:0], d.members[:0]
-	return d.value(dec)
 }
 
 // decodeShared is like decode but keeps using the current leaf slab, like
@@ -803,7 +845,33 @@ func (d *valueDecoder) leaf() *Value {
 	return v
 }
 
+// value reads the next JSON value from dec.
+//
+// With a buffered decoder, the value is read as text with ReadValue, which
+// validates it with a byte scan and aliases the input, and is then decoded
+// from that text by rawValue without any further check. That is faster than
+// reading it token by token: the bookkeeping of every token costs more than
+// the scan, and every string token is copied into a string of its own. On a
+// stream, ReadValue would have to hold the whole value in memory on top of
+// the decoded one, so it is read token by token instead.
 func (d *valueDecoder) value(dec *jsontext.Decoder) (*Value, error) {
+	if !d.buffered {
+		return d.token(dec)
+	}
+	raw, err := dec.ReadValue()
+	if err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	v, _, err := d.rawValue(raw, 0)
+	return v, err
+}
+
+// token is value for a decoder that is not buffered: it reads the next JSON
+// value from dec token by token.
+func (d *valueDecoder) token(dec *jsontext.Decoder) (*Value, error) {
 	tok, err := dec.ReadToken()
 	if err != nil {
 		if err == io.EOF {
@@ -837,7 +905,7 @@ func (d *valueDecoder) value(dec *jsontext.Decoder) (*Value, error) {
 			if !fitsLen(len(d.elems) - start + 1) {
 				return nil, errValueTooLong
 			}
-			e, err := d.value(dec)
+			e, err := d.token(dec)
 			if err != nil {
 				return nil, err
 			}
@@ -859,7 +927,7 @@ func (d *valueDecoder) value(dec *jsontext.Decoder) (*Value, error) {
 			if d.checkNames && d.duplicateName(start, key, &names) {
 				return nil, duplicateNameError(key)
 			}
-			val, err := d.value(dec)
+			val, err := d.token(dec)
 			if err != nil {
 				return nil, err
 			}
@@ -873,12 +941,114 @@ func (d *valueDecoder) value(dec *jsontext.Decoder) (*Value, error) {
 	return nil, fmt.Errorf("jsonpath: unexpected JSON token %v", tok.Kind())
 }
 
+// rawValue decodes the JSON value that starts at b[i], and returns it together
+// with the index right after it. b is text that a jsontext.Decoder has already
+// validated, so it is scanned without any check; the result is the value that
+// reading it token by token would give, with the decoder's options. The text
+// of the value is copied, so b may be reused afterwards.
+func (d *valueDecoder) rawValue(b []byte, i int) (*Value, int, error) {
+	switch b[i] {
+	case 'n':
+		return nullValue, i + len("null"), nil
+	case 't':
+		return trueValue, i + len("true"), nil
+	case 'f':
+		return falseValue, i + len("false"), nil
+	case '"':
+		end, esc := rawStringEnd(b, i)
+		v, err := d.leafText(jsontext.KindString, d.unquote(b[i:end], esc))
+		return v, end, err
+	case '[':
+		start := len(d.elems)
+		for i = rawSpace(b, i+1); b[i] != ']'; i = rawNext(b, i) {
+			if !fitsLen(len(d.elems) - start + 1) {
+				return nil, 0, errValueTooLong
+			}
+			e, end, err := d.rawValue(b, i)
+			if err != nil {
+				return nil, 0, err
+			}
+			d.elems = append(d.elems, e)
+			i = end
+		}
+		return d.popArray(start), i + 1, nil
+	case '{':
+		return d.rawObject(b, i, nil)
+	}
+	end := rawNumberEnd(b, i)
+	v, err := d.leafText(jsontext.KindNumber, b[i:end])
+	return v, end, err
+}
+
+// rawObject is rawValue for the object that starts at b[i]. If names is not
+// nil, only the members named in it are decoded, like decodeObject does, and
+// the others are skipped by bytes.
+func (d *valueDecoder) rawObject(b []byte, i int, names map[string]struct{}) (*Value, int, error) {
+	start := len(d.members)
+	var seen map[string]struct{} // built past dupNameThreshold, see duplicateName
+	for i = rawSpace(b, i+1); b[i] != '}'; i = rawNext(b, i) {
+		nameEnd, esc := rawStringEnd(b, i)
+		name := d.unquote(b[i:nameEnd], esc)
+		i = rawSpace(b, rawSpace(b, nameEnd)+1) // past the colon
+		// The name is looked up without being made a string first.
+		if _, keep := names[string(name)]; names != nil && !keep {
+			i = rawValueEnd(b, i)
+			continue
+		}
+		key := d.textOf(name)
+		if d.checkNames && d.duplicateName(start, key, &seen) {
+			return nil, 0, duplicateNameError(key)
+		}
+		v, end, err := d.rawValue(b, i)
+		if err != nil {
+			return nil, 0, err
+		}
+		d.members = append(d.members, Member{Name: key, Value: v})
+		i = end
+	}
+	return d.popObject(start), i + 1, nil
+}
+
+// unquote returns the content of q, the text of a validated JSON string, for
+// which rawStringEnd reported esc. Only a string with an escape sequence or
+// invalid UTF-8 (when the decoder allows it) needs to be unquoted, like
+// jsontext does when reading it. The result is valid until the next call.
+func (d *valueDecoder) unquote(q []byte, esc bool) []byte {
+	body := q[1 : len(q)-1]
+	if !esc || (bytes.IndexByte(body, '\\') < 0 && utf8.Valid(body)) {
+		return body
+	}
+	d.unquoted, _ = jsontext.AppendUnquote(d.unquoted[:0], q)
+	return d.unquoted
+}
+
+// textOf returns a copy of b as a string, carved out of the text slabs.
+func (d *valueDecoder) textOf(b []byte) string {
+	n := len(b)
+	if n == 0 {
+		return ""
+	}
+	if n > len(d.text) {
+		if n > maxTextSlab/4 {
+			return string(b)
+		}
+		d.textSlab = min(max(2*d.textSlab, 64), maxTextSlab)
+		d.text = make([]byte, max(d.textSlab, n))
+	}
+	copy(d.text, b)
+	s := unsafe.String(&d.text[0], n)
+	d.text = d.text[n:]
+	return s
+}
+
 // leafText returns a string or number, of the given kind, whose content or
-// literal text is s, which must be valid number text for a number.
-func (d *valueDecoder) leafText(kind jsontext.Kind, s string) (*Value, error) {
-	if !fitsLen(len(s)) {
+// literal text is b, which must be valid number text for a number. The text
+// is copied.
+func (d *valueDecoder) leafText(kind jsontext.Kind, b []byte) (*Value, error) {
+	if !fitsLen(len(b)) {
 		return nil, errValueTooLong
 	}
+	s := d.textOf(b)
 	v := d.leaf()
 	*v = Value{kind: kind, l: uint32(len(s)), p: unsafe.Pointer(unsafe.StringData(s))}
 	if kind == jsontext.KindNumber {
@@ -890,26 +1060,93 @@ func (d *valueDecoder) leafText(kind jsontext.Kind, s string) (*Value, error) {
 // popArray returns the array of the elements collected on d.elems from index
 // start on, and pops them.
 func (d *valueDecoder) popArray(start int) *Value {
-	if len(d.elems) == start {
+	var v *Value
+	switch elems := d.elems[start:]; len(elems) {
+	case 0:
 		return emptyArray
+	case 1:
+		v = blockArray[[1]*Value](elems)
+	case 2:
+		v = blockArray[[2]*Value](elems)
+	case 3:
+		v = blockArray[[3]*Value](elems)
+	case 4:
+		v = blockArray[[4]*Value](elems)
+	case 5, 6:
+		v = blockArray[[6]*Value](elems)
+	case 7, 8:
+		v = blockArray[[8]*Value](elems)
+	default:
+		v = newArray(append(make([]*Value, 0, len(elems)), elems...))
 	}
-	elems := make([]*Value, len(d.elems)-start)
-	copy(elems, d.elems[start:])
 	clear(d.elems[start:])
 	d.elems = d.elems[:start]
-	return newArray(elems)
+	return v
 }
 
 // popObject is like popArray for the members collected on d.members.
 func (d *valueDecoder) popObject(start int) *Value {
-	if len(d.members) == start {
+	var v *Value
+	switch members := d.members[start:]; len(members) {
+	case 0:
 		return emptyObject
+	case 1:
+		v = blockObject[[1]Member](members)
+	case 2:
+		v = blockObject[[2]Member](members)
+	case 3:
+		v = blockObject[[3]Member](members)
+	case 4:
+		v = blockObject[[4]Member](members)
+	case 5, 6:
+		v = blockObject[[6]Member](members)
+	case 7, 8:
+		v = blockObject[[8]Member](members)
+	default:
+		v = newObject(append(make([]Member, 0, len(members)), members...))
 	}
-	members := make([]Member, len(d.members)-start)
-	copy(members, d.members[start:])
 	clear(d.members[start:])
 	d.members = d.members[:start]
-	return newObject(members)
+	return v
+}
+
+// arrayBlock is an array Value allocated together with its elements, whose
+// backing array A holds up to a few of them, and objectBlock is an object
+// Value allocated together with its data and members. Most containers of a
+// document are small, and allocating each of them in one piece instead of two
+// or three saves the allocations and lets the garbage collector scan one
+// object instead of several. A block only holds its own container, so keeping
+// the container keeps nothing else alive.
+type (
+	arrayBlock[A any] struct {
+		v Value
+		e A
+	}
+	objectBlock[A any] struct {
+		v Value
+		o object
+		m A
+	}
+)
+
+// blockArray returns an array Value of a copy of elems, which must fit in A.
+func blockArray[A any](elems []*Value) *Value {
+	b := new(arrayBlock[A])
+	e := unsafe.Slice((**Value)(unsafe.Pointer(&b.e)), len(elems))
+	copy(e, elems)
+	b.v = Value{kind: jsontext.KindBeginArray, l: uint32(len(e)), p: unsafe.Pointer(unsafe.SliceData(e))}
+	return &b.v
+}
+
+// blockObject returns an object Value of a copy of members, which must fit in
+// A.
+func blockObject[A any](members []Member) *Value {
+	b := new(objectBlock[A])
+	m := unsafe.Slice((*Member)(unsafe.Pointer(&b.m)), len(members))
+	copy(m, members)
+	b.o.members = m
+	b.v = Value{kind: jsontext.KindBeginObject, p: unsafe.Pointer(&b.o)}
+	return &b.v
 }
 
 // dupNameThreshold is the number of members of the object being decoded from
@@ -973,7 +1210,24 @@ func duplicateNameError(name string) error {
 // calls, so successive filter candidates share slabs instead of restarting the
 // doubling every time. A kept result can therefore retain one slab of other
 // leaves, which is the same tradeoff a whole-document parse makes.
+//
+// With a buffered decoder, the object is read as text and decoded by
+// rawObject, see value. On a stream, reading it as text would hold the
+// skipped members in memory, so they are skipped token by token instead, and
+// only the names are read as text, so that the names of skipped members are
+// never copied.
 func (d *valueDecoder) decodeObject(dec *jsontext.Decoder, names map[string]struct{}, buffered bool) (*Value, error) {
+	if buffered {
+		raw, err := dec.ReadValue()
+		if err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		v, _, err := d.rawObject(raw, 0, names)
+		return v, err
+	}
 	if _, err := dec.ReadToken(); err != nil {
 		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
@@ -982,17 +1236,18 @@ func (d *valueDecoder) decodeObject(dec *jsontext.Decoder, names map[string]stru
 	}
 	start := len(d.members)
 	for dec.PeekKind() != jsontext.KindEndObject {
-		name, err := dec.ReadToken()
+		q, err := dec.ReadValue()
 		if err != nil {
 			return nil, err
 		}
-		key := name.String()
-		if _, keep := names[key]; !keep {
-			if err := skipValue(dec, buffered); err != nil {
+		name := d.unquote(q, true)
+		if _, keep := names[string(name)]; !keep {
+			if err := dec.SkipValue(); err != nil {
 				return nil, err
 			}
 			continue
 		}
+		key := d.textOf(name)
 		val, err := d.value(dec)
 		if err != nil {
 			return nil, err
