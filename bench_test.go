@@ -89,19 +89,6 @@ func BenchmarkDescendant(b *testing.B) {
 	}
 }
 
-// BenchmarkQueryInto measures reusing one nodelist buffer, which removes the
-// growth of the nodelist from what a query that selects many nodes allocates.
-// The buffer is sized like the result, as a caller that runs the query in a
-// loop would end up with after the first evaluation.
-func BenchmarkQueryInto(b *testing.B) {
-	p, doc := benchParsed(b, `$.items[*].id`)
-	buf := make(NodeList, 0, 20000)
-	b.ReportAllocs()
-	for b.Loop() {
-		buf = p.QueryInto(doc, buf[:0])
-	}
-}
-
 // BenchmarkQueryFew measures a query that selects a few nodes, which is the
 // common case of a query with a limit or a narrow filter. It guards against the
 // path tracking reserving a whole chunk of locations (see locArena) for a

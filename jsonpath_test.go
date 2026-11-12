@@ -248,58 +248,6 @@ func TestStaticPaths(t *testing.T) {
 	}
 }
 
-// TestQueryInto checks that QueryInto appends to the given nodelist and that a
-// buffer reused across evaluations gives the same results as Query.
-func TestQueryInto(t *testing.T) {
-	doc := mustParseJSON(t, []byte(`{"a":[{"b":1},{"b":2}],"c":{"b":3}}`))
-	p := MustParse(`$..b`)
-	want := p.Query(doc)
-	if len(want) != 3 {
-		t.Fatalf("got %d nodes, want 3", len(want))
-	}
-
-	if got := p.QueryInto(doc, nil); len(got) != 3 {
-		t.Errorf("QueryInto(nil) returned %d nodes, want 3", len(got))
-	}
-	if got := p.QueryInto(doc, want); len(got) != 6 {
-		t.Errorf("QueryInto(dst) returned %d nodes, want the 3 results appended to the 3 in dst", len(got))
-	}
-
-	// Reusing a buffer overwrites the previous results with the same ones.
-	buf := make(NodeList, 0, len(want))
-	for range 2 {
-		buf = p.QueryInto(doc, buf[:0])
-		if len(buf) != len(want) {
-			t.Fatalf("QueryInto(dst[:0]) returned %d nodes, want %d", len(buf), len(want))
-		}
-		for i, n := range buf {
-			if n.Value != want[i].Value || n.NormalizedPath() != want[i].NormalizedPath() {
-				t.Fatalf("node %d = %v %q, want %v %q",
-					i, n.Value, n.NormalizedPath(), want[i].Value, want[i].NormalizedPath())
-			}
-		}
-	}
-
-	// A nil root selects nothing and leaves dst untouched.
-	if got := p.QueryInto(nil, buf); len(got) != len(buf) {
-		t.Errorf("QueryInto(nil root) returned %d nodes, want %d", len(got), len(buf))
-	}
-
-	// A buffer that is large enough is reused, so a singular query allocates
-	// nothing at all.
-	q := MustParse(`$.c.b`)
-	one := make(NodeList, 0, 1)
-	if n := testing.AllocsPerRun(100, func() { one = q.QueryInto(doc, one[:0]) }); n != 0 {
-		t.Errorf("QueryInto with a reusable buffer allocated %v times, want 0", n)
-	}
-	if len(one) != 1 {
-		t.Fatalf("got %d nodes, want 1", len(one))
-	}
-	if got, want := one[0].NormalizedPath(), `$['c']['b']`; got != want {
-		t.Errorf("NormalizedPath = %q, want %q", got, want)
-	}
-}
-
 func TestSyntaxErrors(t *testing.T) {
 	for _, q := range []string{
 		``, `@`, `$.`, `$..`, `$[`, `$[01]`, `$[-0]`, `$[9007199254740992]`,

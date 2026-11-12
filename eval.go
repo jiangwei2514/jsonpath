@@ -55,14 +55,8 @@ func (q *query) start(root, cur *Value) *Value {
 
 // collect evaluates q and returns all the resulting nodes.
 func (q *query) collect(root, cur *Value, loc *location) NodeList {
-	return q.collectInto(root, cur, loc, nil)
-}
-
-// collectInto is like collect but appends the resulting nodes to dst, which
-// lets a caller reuse one buffer for every evaluation.
-func (q *query) collectInto(root, cur *Value, loc *location, dst NodeList) NodeList {
 	if len(q.segments) == 0 {
-		return append(dst, Node{Value: q.start(root, cur), loc: loc})
+		return NodeList{{Value: q.start(root, cur), loc: loc}}
 	}
 	if q.staticLoc != nil && loc != nil {
 		// The path of the node is known at parse time, and q is singular, so
@@ -71,11 +65,11 @@ func (q *query) collectInto(root, cur *Value, loc *location, dst NodeList) NodeL
 		// are tracked, and then an absolute query starts at the root, which is
 		// the node q.staticLoc is relative to.
 		if v := q.evalSingular(root, cur); v != nil {
-			return append(dst, Node{Value: v, loc: q.staticLoc})
+			return NodeList{{Value: v, loc: q.staticLoc}}
 		}
-		return dst
+		return nil
 	}
-	w := walker{root: root, segs: q.segments, out: dst, lazy: q.lazy}
+	w := walker{root: root, segs: q.segments, lazy: q.lazy}
 	w.start(loc)
 	w.walk(0, q.start(root, cur))
 	return w.out

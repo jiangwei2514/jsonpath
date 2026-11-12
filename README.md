@@ -124,7 +124,6 @@ $['user']['name'] "bob"
 | Document already in memory, queried repeatedly | `ParseJSON` + `Query` | Decode once, query many times |
 | Values only, no locations | `QueryValues` / `StreamValues` | No location tracking: faster, fewer allocations |
 | A single result | `QueryOne` / `QueryFirst` | Stops at the first match; `QueryOne` requires exactly one result and otherwise returns `ErrNoMatch` / `ErrMultipleMatches` |
-| Querying in a loop | `QueryInto(v, buf[:0])` | Reuses the `NodeList` buffer |
 | Query a `[]byte` directly | `QueryJSON` | Streams when the first segment allows it, otherwise calls `ParseJSON` first |
 | Large document, few fields needed | `Stream(r)` | Does not build the whole `Value` tree |
 | Results to decode into structs or forward as-is | `QueryJSONRaw` / `StreamRaw` | Returns JSON text, no `*Value` |
@@ -223,7 +222,6 @@ Decoding is almost always the dominant cost. For a 2.25 MiB document of 20000 ob
 
 ```text
 $.items[*].id   Query 2.1 ms / 111 allocs / 3.7 MB  ->  QueryValues 0.7 ms / 21 allocs / 761 KB
-                QueryInto (reused buffer) 1.35 ms / 90 allocs / 2.2 MB
 ```
 
 Streaming gain (`BenchmarkFilter`, query `$.items[?@.price == 99].id`): `ParseJSON` followed by `Query` takes 22 ms / 10.9 MB, `Stream` only 13 ms / 3.5 MB, and the gap widens as the document grows.

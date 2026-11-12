@@ -103,22 +103,12 @@ func (p *Path) String() string { return p.src }
 func (p *Path) IsSingular() bool { return p.q.isSingular() }
 
 // Query applies the query to the root value and returns the resulting
-// nodelist. Each node carries its Normalized Path. See [Path.QueryInto] to
-// reuse a nodelist buffer across evaluations.
+// nodelist. Each node carries its Normalized Path.
 func (p *Path) Query(root *Value) NodeList {
-	return p.QueryInto(root, nil)
-}
-
-// QueryInto is like [Path.Query] but appends the resulting nodes to dst and
-// returns the extended slice. Reusing the same buffer for every evaluation,
-// with dst = dst[:0], spares the allocation and the copying of a growing
-// nodelist; it is only safe once the previous results are no longer needed,
-// since the nodes are written into the same array.
-func (p *Path) QueryInto(root *Value, dst NodeList) NodeList {
 	if root == nil {
-		return dst
+		return nil
 	}
-	return p.q.collectInto(root, root, rootLocation, dst)
+	return p.q.collect(root, root, rootLocation)
 }
 
 // QueryValues is like [Path.Query] but returns only the values. It does not
