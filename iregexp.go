@@ -3,7 +3,6 @@ package jsonpath
 import (
 	"fmt"
 	"regexp"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -18,6 +17,8 @@ import (
 //     provide a table for; they are expressed as complements of the assigned
 //     categories. \p{Cn} is not supported inside character class expressions,
 //     and \p{C} there does not cover unassigned code points.
+//   - group nesting and quantifier bounds are limited to what Go's regexp
+//     accepts; see maxRegexpNesting and maxRegexpQuantifier.
 
 // assignedCategories lists the general categories of assigned code points.
 const (
@@ -34,6 +35,19 @@ var iregexpCategories = map[string]bool{
 	"S": true, "Sc": true, "Sk": true, "Sm": true, "So": true,
 	"C": true, "Cc": true, "Cf": true, "Cn": true, "Co": true,
 }
+
+// maxRegexpNesting bounds the nesting of parentheses in an I-Regexp. Patterns
+// come from the query or from the document being queried, and the translator
+// recurses once per level, so without a bound an untrusted pattern could
+// exhaust the stack, which is fatal rather than a recoverable panic. Go's
+// regexp rejects deeper expressions too.
+const maxRegexpNesting = 1000
+
+// maxRegexpQuantifier is the largest value allowed in a quantifier. RFC 9485
+// sets no bound, but Go's regexp rejects larger repetition counts, and a
+// pattern that cannot be translated must be rejected here instead of silently
+// never matching.
+const maxRegexpQuantifier = 1000
 
 // compileIRegexp compiles an I-Regexp. If full is true the expression must
 // match the entire input (match()); otherwise it may match a substring
@@ -66,6 +80,8 @@ type reTranslator struct {
 	src string
 	pos int
 	out strings.Builder
+	// depth is the number of groups being translated, see maxRegexpNesting.
+	depth int
 }
 
 func (t *reTranslator) errorf(format string, args ...any) error {
@@ -127,14 +143,20 @@ func (t *reTranslator) piece() error {
 		if lo == "" {
 			return t.errorf("missing quantifier bound")
 		}
+		l, ok := quantifierValue(lo)
+		if !ok {
+			return t.errorf("quantifier %s out of range", lo)
+		}
 		t.out.WriteString("{" + lo)
 		if r, _ := t.peek(); r == ',' {
 			t.pos++
 			hi := t.digits()
 			t.out.WriteString("," + hi)
 			if hi != "" {
-				l, _ := strconv.Atoi(lo)
-				h, _ := strconv.Atoi(hi)
+				h, ok := quantifierValue(hi)
+				if !ok {
+					return t.errorf("quantifier %s out of range", hi)
+				}
 				if h < l {
 					return t.errorf("invalid quantifier range")
 				}
@@ -157,6 +179,20 @@ func (t *reTranslator) digits() string {
 	return t.src[start:t.pos]
 }
 
+// quantifierValue returns the value of s, a run of digits, and reports whether
+// it is at most maxRegexpQuantifier. It stops at the first bound that is too
+// large, so a very long run of digits costs nothing and cannot overflow.
+func quantifierValue(s string) (int, bool) {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		n = n*10 + int(s[i]-'0')
+		if n > maxRegexpQuantifier {
+			return 0, false
+		}
+	}
+	return n, true
+}
+
 // atom = NormalChar / charClass / ( "(" i-regexp ")" )
 func (t *reTranslator) atom() error {
 	r, size := t.peek()
@@ -164,16 +200,7 @@ func (t *reTranslator) atom() error {
 	case -1:
 		return t.errorf("unexpected end of pattern")
 	case '(':
-		t.pos++
-		t.out.WriteString("(?:")
-		if err := t.regexp(); err != nil {
-			return err
-		}
-		if r, _ := t.peek(); r != ')' {
-			return t.errorf("missing ')'")
-		}
-		t.pos++
-		t.out.WriteByte(')')
+		return t.group()
 	case '.':
 		t.pos++
 		t.out.WriteString(`[^\n\r]`)
@@ -207,6 +234,27 @@ func (t *reTranslator) atom() error {
 		t.pos += size
 		t.out.WriteString(regexp.QuoteMeta(string(r)))
 	}
+	return nil
+}
+
+// group parses "( i-regexp )", the only production that makes the translator
+// recurse, so it is where the nesting is bounded; see maxRegexpNesting.
+func (t *reTranslator) group() error {
+	if t.depth >= maxRegexpNesting {
+		return t.errorf("pattern nested more than %d levels deep", maxRegexpNesting)
+	}
+	t.depth++
+	defer func() { t.depth-- }()
+	t.pos++
+	t.out.WriteString("(?:")
+	if err := t.regexp(); err != nil {
+		return err
+	}
+	if r, _ := t.peek(); r != ')' {
+		return t.errorf("missing ')'")
+	}
+	t.pos++
+	t.out.WriteByte(')')
 	return nil
 }
 

@@ -128,7 +128,9 @@ func (p *Path) collectValues(root *Value, limit int) []*Value {
 
 // QueryJSON applies the query to data, which must be a valid JSON text as
 // defined by [ParseJSON]. The result is that of parsing data and calling
-// [Path.Query], and the whole of data is validated either way.
+// [Path.Query]. The whole of data is validated either way; a number outside
+// the range of float64 is reported only if the query materializes it, since a
+// streamed query skips the values it does not select without decoding them.
 //
 // If at least the first segment of the query can be streamed (see
 // [Path.StreamPrefix]), the query is evaluated on the token stream, so values

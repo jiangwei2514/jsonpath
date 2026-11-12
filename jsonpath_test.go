@@ -512,10 +512,42 @@ func TestIRegexp(t *testing.T) {
 			t.Errorf("%q match %q = %v, want %v", tt.pattern, tt.input, got, tt.match)
 		}
 	}
-	for _, bad := range []string{`\d`, `\w`, `a**`, `a*?`, `(?:a)`, `[]`, `[a-b-c]`, `\p{Xx}`, `(a`, `a)`, `a{3,2}`, `\b`} {
+	for _, bad := range []string{`\d`, `\w`, `a**`, `a*?`, `(?:a)`, `[]`, `[a-b-c]`, `\p{Xx}`, `(a`, `a)`, `a{3,2}`, `\b`, `a{1001}`, `a{0,1001}`, `a{99999999999999999999}`} {
 		if _, err := compileIRegexp(bad, true); err == nil {
 			t.Errorf("compileIRegexp(%q) succeeded, want error", bad)
 		}
+	}
+	for _, pat := range []string{`a{1000}`, `a{1000,}`} {
+		re, err := compileIRegexp(pat, true)
+		if err != nil || !re.MatchString(strings.Repeat("a", 1000)) {
+			t.Errorf("compileIRegexp(%s) = %v, %v", pat, re, err)
+		}
+	}
+}
+
+// TestIRegexpNesting checks that the translator bounds its recursion: a pattern
+// comes from the query or from the document, and without a bound a deeply
+// nested one would overflow the stack, which cannot be recovered.
+func TestIRegexpNesting(t *testing.T) {
+	const n = 100000
+	deep := strings.Repeat("(", n) + "a" + strings.Repeat(")", n)
+
+	if _, err := compileIRegexp(deep, true); err == nil || !strings.Contains(err.Error(), "nested") {
+		t.Fatalf("compileIRegexp(deep) = %v, want a nesting error", err)
+	}
+	// A literal pattern is compiled by Parse: it must not crash, and the
+	// pattern cannot match anything once it is rejected.
+	p, err := Parse(`$[?match(@, '` + deep + `')]`)
+	if err != nil {
+		t.Fatalf("Parse(literal deep pattern): %v", err)
+	}
+	if got := p.QueryValues(String("a")); len(got) != 0 {
+		t.Fatalf("match with an over-deep pattern selected %d nodes, want 0", len(got))
+	}
+	// A pattern taken from the document is compiled at run time.
+	doc := `[{"s":"a","p":"` + deep + `"}]`
+	if got := MustParse(`$[?match(@.s, @.p)]`).QueryValues(mustParseJSON(t, []byte(doc))); len(got) != 0 {
+		t.Fatalf("match with an over-deep document pattern selected %d nodes, want 0", len(got))
 	}
 }
 
@@ -1038,8 +1070,8 @@ func TestAs(t *testing.T) {
 
 	f, ok := parse(`1.5`).As[float64]()
 	check("1.5.As[float64]", f, ok, 1.5, true)
-	f, ok = parse(`1e400`).As[float64]()
-	check("1e400.As[float64]", f, ok, 0.0, false)
+	f, ok = parse(`1e-400`).As[float64]()
+	check("1e-400.As[float64]", f, ok, 0.0, true)
 	f32, ok := parse(`1e39`).As[float32]()
 	check("1e39.As[float32]", f32, ok, float32(0), false)
 	f32, ok = parse(`0.5`).As[float32]()
@@ -1095,6 +1127,46 @@ func TestAs(t *testing.T) {
 		if _, ok := v.As[int](); ok {
 			t.Errorf("(%#v).As[int] ok = true", v)
 		}
+	}
+}
+
+// TestNumberOutOfRange checks that a number outside the range of float64 is
+// reported instead of silently becoming +Inf: two such numbers would otherwise
+// compare equal, which RFC 9535 Section 2.1 forbids (it requires an indication
+// of overflow).
+func TestNumberOutOfRange(t *testing.T) {
+	for _, src := range []string{`1e400`, `-1e400`, `[[1e309]]`, `{"a":1e400}`} {
+		if _, err := ParseJSON([]byte(src)); !errors.Is(err, errNumberOutOfRange) {
+			t.Errorf("ParseJSON(%s) error = %v, want errNumberOutOfRange", src, err)
+		}
+	}
+	for _, src := range []string{`1e308`, `1.7976931348623157e308`, `1e-400`, `-1e-400`, `0`, `-0`} {
+		if _, err := ParseJSON([]byte(src)); err != nil {
+			t.Errorf("ParseJSON(%s) = %v, want success", src, err)
+		}
+	}
+	if _, err := Parse(`$[?@ == 1e400]`); err == nil || !strings.Contains(err.Error(), "out of range") {
+		t.Errorf("Parse(number literal 1e400) error = %v, want a range error", err)
+	}
+	if _, err := MustParse(`$.a`).QueryJSON([]byte(`{"a":1e400}`)); err == nil {
+		t.Error("QueryJSON with an out-of-range number succeeded, want error")
+	}
+	// A streamed query does not decode the values it skips, so a number in an
+	// untouched part of the document is not range-checked; see Path.QueryJSON.
+	if _, err := MustParse(`$.keep`).QueryJSON([]byte(`{"keep":1,"drop":1e400}`)); err != nil {
+		t.Errorf("QueryJSON over a skipped out-of-range number = %v, want success", err)
+	}
+	var last error
+	for _, err := range MustParse(`$[0]`).Stream(strings.NewReader(`[1e400]`)) {
+		if err != nil {
+			last = err
+		}
+	}
+	if !errors.Is(last, errNumberOutOfRange) {
+		t.Errorf("Stream error = %v, want errNumberOutOfRange", last)
+	}
+	if _, err := DecodeValue(jsontext.NewDecoder(strings.NewReader(`1e400`))); !errors.Is(err, errNumberOutOfRange) {
+		t.Errorf("DecodeValue error = %v, want errNumberOutOfRange", err)
 	}
 }
 

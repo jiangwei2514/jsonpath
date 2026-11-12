@@ -711,7 +711,11 @@ func (p *parser) parseNumber() (expr, error) {
 	if !fitsLen(p.pos - start) {
 		return expr{}, p.errorf(start, "number literal too long")
 	}
-	return expr{kind: exprLiteral, lit: numberFromText(p.src[start:p.pos])}, nil
+	lit, ok := numberFromText(p.src[start:p.pos])
+	if !ok {
+		return expr{}, p.errorf(start, "number literal out of range")
+	}
+	return expr{kind: exprLiteral, lit: lit}, nil
 }
 
 // function-expr = function-name "(" S [ function-argument

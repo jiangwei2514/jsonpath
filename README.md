@@ -123,7 +123,7 @@ $['user']['name'] "bob"
 | --- | --- | --- |
 | Document already in memory, queried repeatedly | `ParseJSON` + `Query` | Decode once, query many times |
 | Values only, no locations | `QueryValues` / `StreamValues` | No location tracking: faster, fewer allocations |
-| A single result | `QueryOne` / `QueryFirst` | Stops at the first match; `QueryOne` requires exactly one result and otherwise returns `ErrNoMatch` / `ErrMultipleMatches` |
+| A single result | `QueryOne` / `QueryFirst` | `QueryFirst` stops at the first match; `QueryOne` stops at the second and otherwise returns `ErrNoMatch` / `ErrMultipleMatches` |
 | Query a `[]byte` directly | `QueryJSON` | Streams when the first segment allows it, otherwise calls `ParseJSON` first |
 | Large document, few fields needed | `Stream(r)` | Does not build the whole `Value` tree |
 | Results to decode into structs or forward as-is | `QueryJSONRaw` / `StreamRaw` | Returns JSON text, no `*Value` |
@@ -273,6 +273,8 @@ Conclusions and caveats:
 - In I-Regexp, `^` and `$` outside a character class are treated as anchors, consistent with the CTS and with the major implementations.
 - `\p{Cn}` inside a character class is not supported, and `\p{C}` inside a character class does not match unassigned code points. Go's `unicode` package has no Cn table.
 - Filter expressions can be nested at most 1000 levels deep (parentheses, `@[?...]` inside a filter and function arguments each count as one level); beyond that `Parse` returns a `*SyntaxError`. RFC 9535 sets no limit, but without one a malicious query could exhaust the stack and crash the process.
+- An I-Regexp is limited like Go's `regexp`: at most 1000 nested groups and at most 1000 in a quantifier (`a{1000}` is accepted, `a{1001}` is not). RFC 9485 sets no limits, but the pattern is translated to Go's syntax, so a pattern beyond them is rejected instead of silently never matching. Patterns come from the query *and* from the document (`match(@, @.pattern)`), so both are bounded; without the bound a deeply nested pattern would overflow the stack, which cannot be recovered.
+- A JSON number outside the range of `float64` (such as `1e400`) is reported as an error by `ParseJSON`, `ReadJSON`, `DecodeValue` and the `*JSON` query methods, instead of being silently rounded to `+Inf` (which would make two different numbers compare equal). RFC 9535 Section 2.1 requires an indication of overflow. A number that underflows to zero (`1e-400`) is accepted, as IEEE 754 arithmetic rounds it.
 
 ## Testing
 

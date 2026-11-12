@@ -212,16 +212,34 @@ func newInt(i int64) *Value {
 	return newNumber(strconv.FormatInt(i, 10), float64(i))
 }
 
-// numberValue returns the float64 value of already validated JSON number text.
-func numberValue(text string) float64 {
+// errNumberOutOfRange is returned when a JSON number is too large for a
+// float64. RFC 9535 Section 2.1 requires an implementation to indicate an
+// overflow rather than to malfunction silently, and two numbers that both
+// became +Inf would compare equal.
+var errNumberOutOfRange = errors.New("jsonpath: JSON number out of the range of float64")
+
+// numberValue returns the float64 value of already validated JSON number text,
+// and reports whether it is representable: the text must denote a finite
+// float64. A number that underflows to zero is representable, since rounding
+// to zero is what IEEE 754 arithmetic does.
+//
+// The check for overflow is inside the error branch: ParseFloat reports
+// [strconv.ErrRange] exactly when the result is not a finite float64 or when it
+// underflows, so the common case costs nothing.
+func numberValue(text string) (float64, bool) {
 	if f, ok := parseInt(text); ok {
-		return f
+		return f, true
 	}
 	f, err := strconv.ParseFloat(text, 64)
-	if err != nil && !errors.Is(err, strconv.ErrRange) {
-		f = math.NaN()
+	if err != nil {
+		if !errors.Is(err, strconv.ErrRange) {
+			return 0, false // unreachable: text has already been validated
+		}
+		if math.IsInf(f, 0) {
+			return 0, false
+		}
 	}
-	return f
+	return f, true
 }
 
 // parseInt returns the value of text as a float64 if it is an integer literal
@@ -253,9 +271,14 @@ func parseInt(text string) (float64, bool) {
 	return f, true
 }
 
-// numberFromText creates a number from already validated JSON number text.
-func numberFromText(text string) *Value {
-	return newNumber(text, numberValue(text))
+// numberFromText creates a number from already validated JSON number text. It
+// reports false if the text denotes a value outside the range of float64.
+func numberFromText(text string) (*Value, bool) {
+	f, ok := numberValue(text)
+	if !ok {
+		return nil, false
+	}
+	return newNumber(text, f), true
 }
 
 // String returns a JSON string. It panics if s is longer than
@@ -683,6 +706,11 @@ func ValueOf(x any) (*Value, error) {
 // ParseJSON parses a single JSON text. By default, following I-JSON
 // (RFC 7493), invalid UTF-8 and duplicate object member names are rejected;
 // opts may change this.
+//
+// A number outside the range of float64 (such as 1e400) is reported as an
+// error: RFC 9535 Section 2.1 requires an indication of overflow, and a number
+// silently rounded to +Inf would compare equal to every other such number. A
+// number that underflows to zero is accepted, as IEEE 754 arithmetic rounds it.
 func ParseJSON(data []byte, opts ...jsontext.Options) (*Value, error) {
 	// A *bytes.Buffer lets jsontext decode straight out of data instead of
 	// copying it into a growing internal buffer.
@@ -690,7 +718,8 @@ func ParseJSON(data []byte, opts ...jsontext.Options) (*Value, error) {
 }
 
 // ReadJSON reads a single JSON text from r, which must contain nothing else
-// apart from whitespace; otherwise [ErrTrailingData] is returned.
+// apart from whitespace; otherwise [ErrTrailingData] is returned. Numbers
+// outside the range of float64 are rejected, like [ParseJSON].
 func ReadJSON(r io.Reader, opts ...jsontext.Options) (*Value, error) {
 	return readJSON(r, false, opts)
 }
@@ -722,7 +751,8 @@ func expectEOF(dec *jsontext.Decoder) error {
 	return nil
 }
 
-// DecodeValue reads the next JSON value from dec.
+// DecodeValue reads the next JSON value from dec. Numbers outside the range of
+// float64 are rejected, like [ParseJSON].
 func DecodeValue(dec *jsontext.Decoder) (*Value, error) {
 	return decodeValue(dec, false, false)
 }
@@ -896,7 +926,11 @@ func (d *valueDecoder) token(dec *jsontext.Decoder) (*Value, error) {
 		v := d.leaf()
 		*v = Value{kind: tok.Kind(), l: uint32(len(s)), p: unsafe.Pointer(unsafe.StringData(s))}
 		if v.kind == jsontext.KindNumber {
-			v.f = numberValue(s)
+			f, ok := numberValue(s)
+			if !ok {
+				return nil, errNumberOutOfRange
+			}
+			v.f = f
 		}
 		return v, nil
 	case jsontext.KindBeginArray:
@@ -1052,7 +1086,11 @@ func (d *valueDecoder) leafText(kind jsontext.Kind, b []byte) (*Value, error) {
 	v := d.leaf()
 	*v = Value{kind: kind, l: uint32(len(s)), p: unsafe.Pointer(unsafe.StringData(s))}
 	if kind == jsontext.KindNumber {
-		v.f = numberValue(s)
+		f, ok := numberValue(s)
+		if !ok {
+			return nil, errNumberOutOfRange
+		}
+		v.f = f
 	}
 	return v, nil
 }
