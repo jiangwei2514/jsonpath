@@ -387,7 +387,7 @@ func (s *segment) descend(w *walker, i int, v *Value) bool {
 			}
 		}
 	case jsontext.KindBeginObject:
-		for _, m := range v.obj().members {
+		for _, m := range v.members() {
 			var ok bool
 			if tracked {
 				ok = s.descendStep(w, i, m.Value, frame{name: m.Name, isName: true})
@@ -462,7 +462,7 @@ func (wildcardSelector) apply(w *walker, i int, v *Value) bool {
 			}
 		}
 	case jsontext.KindBeginObject:
-		for _, m := range v.obj().members {
+		for _, m := range v.members() {
 			var ok bool
 			if tracked {
 				ok = w.walkStep(i+1, m.Value, frame{name: m.Name, isName: true})
@@ -605,7 +605,7 @@ func (s *filterSelector) apply(w *walker, i int, v *Value) bool {
 			}
 		}
 	case jsontext.KindBeginObject:
-		for _, m := range v.obj().members {
+		for _, m := range v.members() {
 			if !s.expr.test(w.root, m.Value) {
 				continue
 			}

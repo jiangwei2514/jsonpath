@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 	"unsafe"
@@ -743,8 +744,13 @@ func TestValueSize(t *testing.T) {
 	if got := unsafe.Sizeof(Value{}); got != 24 {
 		t.Errorf("unsafe.Sizeof(Value{}) = %d, want 24", got)
 	}
-	if got := unsafe.Sizeof(object{}); got != 32 {
-		t.Errorf("unsafe.Sizeof(object{}) = %d, want 32", got)
+	// The index slot of a wide object reuses the Value field of the Member
+	// before the first one, see Value.index.
+	if got := unsafe.Sizeof(atomic.Pointer[map[string]int]{}); got != unsafe.Sizeof(Member{}.Value) {
+		t.Errorf("unsafe.Sizeof(atomic.Pointer) = %d, want %d", got, unsafe.Sizeof(Member{}.Value))
+	}
+	if got := unsafe.Sizeof(block[[3]Member]{}); got != 96 {
+		t.Errorf("unsafe.Sizeof(block[[3]Member]{}) = %d, want 96", got)
 	}
 	limit := uint64(math.MaxUint32) // a variable, so this compiles where int is 32 bits
 	if fitsLen(int(limit+1)) || !fitsLen(int(limit)) {
@@ -759,12 +765,12 @@ func TestValueTooLong(t *testing.T) {
 	defer func(old uint64) { maxValueLen = old }(maxValueLen)
 	maxValueLen = 3
 
-	for _, src := range []string{`"abc"`, `123`, `[1,2,3]`, `{"long name":[1,2,3]}`, `[[1,2,3],"abc"]`} {
+	for _, src := range []string{`"abc"`, `123`, `[1,2,3]`, `{"long name":[1,2,3]}`, `[[1,2,3],"abc"]`, `{"a":1,"b":2,"c":3}`} {
 		if _, err := ParseJSON([]byte(src)); err != nil {
 			t.Errorf("ParseJSON(%s) = %v, want success", src, err)
 		}
 	}
-	for _, src := range []string{`"abcd"`, `1234`, `-1.5`, `[1,2,3,4]`, `{"a":[[1,2,3,4]]}`, `["abcd"]`} {
+	for _, src := range []string{`"abcd"`, `1234`, `-1.5`, `[1,2,3,4]`, `{"a":[[1,2,3,4]]}`, `["abcd"]`, `{"a":1,"b":2,"c":3,"d":4}`} {
 		if _, err := ParseJSON([]byte(src)); !errors.Is(err, errValueTooLong) {
 			t.Errorf("ParseJSON(%s) error = %v, want errValueTooLong", src, err)
 		}
@@ -799,6 +805,7 @@ func TestValueTooLong(t *testing.T) {
 	for name, f := range map[string]func(){
 		"String": func() { String("abcd") },
 		"Array":  func() { Array(nil, nil, nil, nil) },
+		"Object": func() { Object(Member{"a", nil}, Member{"b", nil}, Member{"c", nil}, Member{"d", nil}) },
 	} {
 		func() {
 			defer func() {
@@ -927,7 +934,10 @@ func TestObjectLazyIndex(t *testing.T) {
 	large := Object(ms...)
 
 	state := func(v *Value) string {
-		switch p := v.obj().index.Load(); p {
+		if v.Len() <= indexThreshold {
+			return "none" // no index slot, see Value.index
+		}
+		switch p := v.index().Load(); p {
 		case nil:
 			return "none"
 		case scannedOnce:

@@ -15,7 +15,7 @@ import (
 )
 
 // indexThreshold is the number of object members above which a hash index may
-// be built to speed up name lookups (see [object.lookupIndex]).
+// be built to speed up name lookups (see [Value.lookupIndex]).
 //
 // Scanning up to a few dozen members by name is faster than a map lookup: the
 // members are contiguous, comparisons usually fail on the length or the first
@@ -41,7 +41,8 @@ type Value struct {
 	//	Number:       p, l = bytes and length of the literal text (see str),
 	//	              f = numeric value                           (see num)
 	//	BeginArray:   p, l = first element and length            (see arr)
-	//	BeginObject:  p = *object                                 (see obj)
+	//	BeginObject:  p, l = first member and length             (see members,
+	//	              index)
 	//	Null, False, True, and the zero Value: unused
 	//
 	// p is an unsafe.Pointer so that the garbage collector keeps the referenced
@@ -58,13 +59,13 @@ type Value struct {
 }
 
 // maxValueLen is the maximum length in bytes of a string or number text, and
-// the maximum number of elements of an array, that a Value can hold. It is a
-// variable so that tests can lower it.
+// the maximum number of elements of an array or members of an object, that a
+// Value can hold. It is a variable so that tests can lower it.
 var maxValueLen uint64 = math.MaxUint32
 
-// errValueTooLong is returned when decoding a string, number or array longer
-// than maxValueLen.
-var errValueTooLong = errors.New("jsonpath: JSON string, number or array exceeds 4294967295 bytes or elements")
+// errValueTooLong is returned when decoding a string, number, array or object
+// longer than maxValueLen.
+var errValueTooLong = errors.New("jsonpath: JSON string, number, array or object exceeds 4294967295 bytes, elements or members")
 
 // fitsLen reports whether n is at most maxValueLen.
 func fitsLen(n int) bool { return uint64(n) <= maxValueLen }
@@ -88,8 +89,23 @@ func (v *Value) num() float64 { return v.f }
 // appending to it never writes into the shared backing array.
 func (v *Value) arr() []*Value { return unsafe.Slice((**Value)(v.p), int(v.l)) }
 
-// obj returns the data of an Object.
-func (v *Value) obj() *object { return (*object)(v.p) }
+// members returns the members of an Object. The result has cap == len, like
+// arr, and is nil for an empty object.
+func (v *Value) members() []Member { return unsafe.Slice((*Member)(v.p), int(v.l)) }
+
+// index returns the slot of the name index of an Object with more than
+// indexThreshold members, see lookupIndex. Only such objects have one: it is
+// the Value field of an unused Member right before the first one (see
+// newObject), so it is a pointer word that the garbage collector scans, in the
+// allocation of the members. Smaller objects need no index, and therefore
+// carry no header at all, which matters since most objects are small.
+func (v *Value) index() *atomic.Pointer[map[string]int] {
+	return (*atomic.Pointer[map[string]int])(unsafe.Add(v.p, -indexSlotOffset))
+}
+
+// indexSlotOffset is the distance from the first member of a wide object back
+// to its index slot.
+const indexSlotOffset = int(unsafe.Sizeof(Member{}) - unsafe.Offsetof(Member{}.Value))
 
 func newString(s string) *Value {
 	return &Value{kind: jsontext.KindString, l: valueLen(len(s)), p: unsafe.Pointer(unsafe.StringData(s))}
@@ -105,50 +121,54 @@ func newArray(elems []*Value) *Value {
 	return &Value{kind: jsontext.KindBeginArray, l: valueLen(len(elems)), p: unsafe.Pointer(unsafe.SliceData(elems))}
 }
 
-// newObject returns an object Value that takes ownership of members.
-func newObject(members []Member) *Value {
-	return &Value{kind: jsontext.KindBeginObject, p: unsafe.Pointer(&object{members: members})}
-}
-
-// object holds the data of a JSON object.
-type object struct {
-	members []Member
-	// index maps each name to the position of its first member. It is built
-	// lazily, see lookupIndex. It is nil until the first lookup, then
-	// scannedOnce, then the built index.
-	index atomic.Pointer[map[string]int]
+// newObject returns an object Value of n members, which must be at least 1,
+// together with its members for the caller to fill in before the Value is
+// used. Objects with more than indexThreshold members get the slot of their
+// name index right before their members, see Value.index.
+func newObject(n int) (*Value, []Member) {
+	var ms []Member
+	if n > indexThreshold {
+		ms = make([]Member, n+1)[1:]
+	} else {
+		ms = make([]Member, n)
+	}
+	return &Value{kind: jsontext.KindBeginObject, l: valueLen(n), p: unsafe.Pointer(unsafe.SliceData(ms))}, ms
 }
 
 // scannedOnce marks an object whose members have been scanned once by name.
 var scannedOnce = new(map[string]int)
 
-// lookupIndex returns the name index of o, or nil if the lookup should scan
-// the members.
+// lookupIndex returns the name index of an Object, which maps each name to
+// the position of its first member, or nil if the lookup should scan the
+// members.
 //
 // Objects with at most indexThreshold members are always scanned. Larger
 // objects are scanned on their first lookup and indexed on the second, so that
 // objects that are never looked up by name, or only once (the common case for
-// a one-shot query on a freshly parsed document), cost no map.
+// a one-shot query on a freshly parsed document), cost no map. The index slot
+// is nil until the first lookup, then scannedOnce, then the built index.
 //
 // Values may be shared between goroutines. Concurrent callers may build the
 // index more than once, but every build has the same content, and atomic
 // publication makes a built map safe to read.
-func (o *object) lookupIndex() map[string]int {
-	if len(o.members) <= indexThreshold {
+func (v *Value) lookupIndex() map[string]int {
+	if v.l <= indexThreshold {
 		return nil
 	}
-	switch p := o.index.Load(); p {
+	index := v.index()
+	switch p := index.Load(); p {
 	case nil:
-		o.index.CompareAndSwap(nil, scannedOnce)
+		index.CompareAndSwap(nil, scannedOnce)
 		return nil
 	case scannedOnce:
-		m := make(map[string]int, len(o.members))
-		for i, mem := range o.members {
+		members := v.members()
+		m := make(map[string]int, len(members))
+		for i, mem := range members {
 			if _, ok := m[mem.Name]; !ok {
 				m[mem.Name] = i
 			}
 		}
-		o.index.Store(&m)
+		index.Store(&m)
 		return m
 	default:
 		return *p
@@ -170,13 +190,12 @@ var (
 // emptyArray and emptyObject are the shared values of [] and {}. They must
 // never be modified, like every other Value. emptyArrayPayload keeps the
 // payload pointer non-nil so that [Value.Elems] of [] returns a non-nil empty
-// slice, as for a parsed []; sharing them then saves the allocation of every
-// empty container of a document.
+// slice, as for a parsed []; [Value.Members] of {} is nil. Sharing them saves
+// the allocation of every empty container of a document.
 var (
 	emptyArrayPayload [1]*Value
 	emptyArray        = &Value{kind: jsontext.KindBeginArray, p: unsafe.Pointer(&emptyArrayPayload[0])}
-	emptyObjectData   object
-	emptyObject       = &Value{kind: jsontext.KindBeginObject, p: unsafe.Pointer(&emptyObjectData)}
+	emptyObject       = &Value{kind: jsontext.KindBeginObject}
 )
 
 // Null returns the JSON null value.
@@ -307,14 +326,14 @@ func Object(members ...Member) *Value {
 	if len(members) == 0 {
 		return emptyObject
 	}
-	ms := make([]Member, len(members))
+	v, ms := newObject(len(members))
 	for i, m := range members {
 		if m.Value == nil {
 			m.Value = nullValue
 		}
 		ms[i] = m
 	}
-	return newObject(ms)
+	return v
 }
 
 // Kind returns the kind of v as a [jsontext.Kind]: [jsontext.KindNull],
@@ -367,10 +386,8 @@ func (v *Value) Len() int {
 		return 0
 	}
 	switch v.kind {
-	case jsontext.KindBeginArray:
-		return len(v.arr())
-	case jsontext.KindBeginObject:
-		return len(v.obj().members)
+	case jsontext.KindBeginArray, jsontext.KindBeginObject:
+		return int(v.l)
 	}
 	return 0
 }
@@ -381,14 +398,14 @@ func (v *Value) Get(name string) *Value {
 	if v == nil || v.kind != jsontext.KindBeginObject {
 		return nil
 	}
-	o := v.obj()
-	if index := o.lookupIndex(); index != nil {
+	members := v.members()
+	if index := v.lookupIndex(); index != nil {
 		if i, ok := index[name]; ok {
-			return o.members[i].Value
+			return members[i].Value
 		}
 		return nil
 	}
-	for _, m := range o.members {
+	for _, m := range members {
 		if m.Name == name {
 			return m.Value
 		}
@@ -409,7 +426,7 @@ func (v *Value) Members() []Member {
 	if v == nil || v.kind != jsontext.KindBeginObject {
 		return nil
 	}
-	return v.obj().members
+	return v.members()
 }
 
 // Equal reports whether v and o are equal according to RFC 9535
@@ -446,7 +463,7 @@ func (v *Value) Equal(o *Value) bool {
 		}
 		return true
 	case jsontext.KindBeginObject:
-		for _, m := range v.obj().members {
+		for _, m := range v.members() {
 			if v.Get(m.Name) != m.Value {
 				continue // shadowed duplicate
 			}
@@ -454,7 +471,7 @@ func (v *Value) Equal(o *Value) bool {
 				return false
 			}
 		}
-		for _, m := range o.obj().members {
+		for _, m := range o.members() {
 			if v.Get(m.Name) == nil {
 				return false
 			}
@@ -602,7 +619,7 @@ func (v *Value) AppendJSON(dst []byte) []byte {
 		return append(dst, ']')
 	case jsontext.KindBeginObject:
 		dst = append(dst, '{')
-		for i, m := range v.obj().members {
+		for i, m := range v.members() {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
@@ -646,7 +663,7 @@ func (v *Value) MarshalJSONTo(enc *jsontext.Encoder) error {
 		if err := enc.WriteToken(jsontext.BeginObject); err != nil {
 			return err
 		}
-		for _, m := range v.obj().members {
+		for _, m := range v.members() {
 			if err := enc.WriteToken(jsontext.String(m.Name)); err != nil {
 				return err
 			}
@@ -809,12 +826,14 @@ const maxTextSlab = 16 << 10
 // retains at most its own slab of other text.
 //
 // Arrays and objects of up to 8 entries are each allocated in one piece with
-// their entries, see arrayBlock.
+// their entries, see block.
 //
 // The elements and members of the containers being decoded are collected on
-// shared stacks, so that each container's slice is allocated once with its
-// exact length instead of being grown by appending. Popped entries are
-// cleared so that a reused decoder does not keep earlier values alive.
+// the stack of the decoding function (see stage), and those of larger
+// containers on shared stacks, so that each container's slice is allocated
+// once with its exact length instead of being grown by appending. Popped
+// entries of the shared stacks are cleared so that a reused decoder does not
+// keep earlier values alive.
 type valueDecoder struct {
 	// checkNames reports that duplicate object member names must be rejected
 	// here, because the decoder was created with jsontext's check turned off;
@@ -831,7 +850,15 @@ type valueDecoder struct {
 	unquoted []byte  // scratch buffer of unquote
 	elems    []*Value
 	members  []Member
+	// names caches recent member names, see nameOf. namesUsed reports that
+	// it may hold any, so that reset only clears it then.
+	names     [nameCacheSize]string
+	namesUsed bool
 }
+
+// nameCacheSize is the number of entries of the member name cache of a
+// valueDecoder.
+const nameCacheSize = 64
 
 // decode reads the next JSON value from dec. Values from different calls
 // never share a slab, so keeping one of them does not keep the others alive.
@@ -854,6 +881,11 @@ func (d *valueDecoder) reset() {
 	clear(d.elems)
 	clear(d.members)
 	d.elems, d.members = d.elems[:0], d.members[:0]
+	if d.namesUsed {
+		// The cached names are text of the slabs of the previous value.
+		clear(d.names[:])
+		d.namesUsed = false
+	}
 }
 
 // decodeShared is like decode but keeps using the current leaf slab, like
@@ -901,7 +933,22 @@ func (d *valueDecoder) value(dec *jsontext.Decoder) (*Value, error) {
 
 // token is value for a decoder that is not buffered: it reads the next JSON
 // value from dec token by token.
+//
+// Strings and numbers are read as text with ReadValue rather than as tokens,
+// and copied into the text slabs like rawValue does: the string of a token
+// would be an allocation of its own for every one of them.
 func (d *valueDecoder) token(dec *jsontext.Decoder) (*Value, error) {
+	switch k := dec.PeekKind(); k {
+	case jsontext.KindString, jsontext.KindNumber:
+		raw, err := dec.ReadValue()
+		if err != nil {
+			return nil, err
+		}
+		if k == jsontext.KindString {
+			raw = d.unquote(raw, true)
+		}
+		return d.leafText(k, raw)
+	}
 	tok, err := dec.ReadToken()
 	if err != nil {
 		if err == io.EOF {
@@ -916,63 +963,60 @@ func (d *valueDecoder) token(dec *jsontext.Decoder) (*Value, error) {
 		return falseValue, nil
 	case jsontext.KindTrue:
 		return trueValue, nil
-	case jsontext.KindString, jsontext.KindNumber:
-		// Like leafText, written out since this is the hot path of every
-		// decode and leafText is not inlined.
-		s := tok.String()
-		if !fitsLen(len(s)) {
-			return nil, errValueTooLong
-		}
-		v := d.leaf()
-		*v = Value{kind: tok.Kind(), l: uint32(len(s)), p: unsafe.Pointer(unsafe.StringData(s))}
-		if v.kind == jsontext.KindNumber {
-			f, ok := numberValue(s)
-			if !ok {
-				return nil, errNumberOutOfRange
-			}
-			v.f = f
-		}
-		return v, nil
 	case jsontext.KindBeginArray:
-		start := len(d.elems)
-		for dec.PeekKind() != jsontext.KindEndArray {
-			if !fitsLen(len(d.elems) - start + 1) {
-				return nil, errValueTooLong
-			}
-			e, err := d.token(dec)
-			if err != nil {
-				return nil, err
-			}
-			d.elems = append(d.elems, e)
-		}
-		if _, err := dec.ReadToken(); err != nil {
-			return nil, err
-		}
-		return d.popArray(start), nil
+		return d.tokenArray(dec)
 	case jsontext.KindBeginObject:
-		start := len(d.members)
-		var names map[string]struct{} // built past dupNameThreshold, see duplicateName
-		for dec.PeekKind() != jsontext.KindEndObject {
-			name, err := dec.ReadToken()
-			if err != nil {
-				return nil, err
-			}
-			key := name.String()
-			if d.checkNames && d.duplicateName(start, key, &names) {
-				return nil, duplicateNameError(key)
-			}
-			val, err := d.token(dec)
-			if err != nil {
-				return nil, err
-			}
-			d.members = append(d.members, Member{Name: key, Value: val})
-		}
-		if _, err := dec.ReadToken(); err != nil {
-			return nil, err
-		}
-		return d.popObject(start), nil
+		return d.tokenObject(dec)
 	}
 	return nil, fmt.Errorf("jsonpath: unexpected JSON token %v", tok.Kind())
+}
+
+// tokenArray is token for an array whose '[' has been read.
+func (d *valueDecoder) tokenArray(dec *jsontext.Decoder) (*Value, error) {
+	var s stage[*Value]
+	for dec.PeekKind() != jsontext.KindEndArray {
+		if !fitsLen(s.n + 1) {
+			return nil, errValueTooLong
+		}
+		e, err := d.token(dec)
+		if err != nil {
+			return nil, err
+		}
+		s.add(&d.elems, e)
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return nil, err
+	}
+	return d.endArray(&s), nil
+}
+
+// tokenObject is token for an object whose '{' has been read.
+func (d *valueDecoder) tokenObject(dec *jsontext.Decoder) (*Value, error) {
+	var s stage[Member]
+	var names map[string]struct{} // built past dupNameThreshold, see duplicateName
+	for dec.PeekKind() != jsontext.KindEndObject {
+		if !fitsLen(s.n + 1) {
+			return nil, errValueTooLong
+		}
+		// Like a string value, the name is read as text, see token.
+		q, err := dec.ReadValue()
+		if err != nil {
+			return nil, err
+		}
+		key := d.nameOf(d.unquote(q, true))
+		if d.checkNames && duplicateName(s.entries(d.members), key, &names) {
+			return nil, duplicateNameError(key)
+		}
+		val, err := d.token(dec)
+		if err != nil {
+			return nil, err
+		}
+		s.add(&d.members, Member{Name: key, Value: val})
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return nil, err
+	}
+	return d.endObject(&s), nil
 }
 
 // rawValue decodes the JSON value that starts at b[i], and returns it together
@@ -993,19 +1037,7 @@ func (d *valueDecoder) rawValue(b []byte, i int) (*Value, int, error) {
 		v, err := d.leafText(jsontext.KindString, d.unquote(b[i:end], esc))
 		return v, end, err
 	case '[':
-		start := len(d.elems)
-		for i = rawSpace(b, i+1); b[i] != ']'; i = rawNext(b, i) {
-			if !fitsLen(len(d.elems) - start + 1) {
-				return nil, 0, errValueTooLong
-			}
-			e, end, err := d.rawValue(b, i)
-			if err != nil {
-				return nil, 0, err
-			}
-			d.elems = append(d.elems, e)
-			i = end
-		}
-		return d.popArray(start), i + 1, nil
+		return d.rawArray(b, i)
 	case '{':
 		return d.rawObject(b, i, nil)
 	}
@@ -1014,33 +1046,55 @@ func (d *valueDecoder) rawValue(b []byte, i int) (*Value, int, error) {
 	return v, end, err
 }
 
+// rawArray is rawValue for the array that starts at b[i].
+func (d *valueDecoder) rawArray(b []byte, i int) (*Value, int, error) {
+	var s stage[*Value]
+	for i = rawSpace(b, i+1); b[i] != ']'; i = rawNext(b, i) {
+		if !fitsLen(s.n + 1) {
+			return nil, 0, errValueTooLong
+		}
+		e, end, err := d.rawValue(b, i)
+		if err != nil {
+			return nil, 0, err
+		}
+		s.add(&d.elems, e)
+		i = end
+	}
+	return d.endArray(&s), i + 1, nil
+}
+
 // rawObject is rawValue for the object that starts at b[i]. If names is not
 // nil, only the members named in it are decoded, like decodeObject does, and
 // the others are skipped by bytes.
 func (d *valueDecoder) rawObject(b []byte, i int, names map[string]struct{}) (*Value, int, error) {
-	start := len(d.members)
+	var s stage[Member]
 	var seen map[string]struct{} // built past dupNameThreshold, see duplicateName
 	for i = rawSpace(b, i+1); b[i] != '}'; i = rawNext(b, i) {
 		nameEnd, esc := rawStringEnd(b, i)
 		name := d.unquote(b[i:nameEnd], esc)
 		i = rawSpace(b, rawSpace(b, nameEnd)+1) // past the colon
-		// The name is looked up without being made a string first.
-		if _, keep := names[string(name)]; names != nil && !keep {
-			i = rawValueEnd(b, i)
-			continue
+		if names != nil {
+			// The name is looked up without being made a string first.
+			if _, keep := names[string(name)]; !keep {
+				i = rawValueEnd(b, i)
+				continue
+			}
 		}
-		key := d.textOf(name)
-		if d.checkNames && d.duplicateName(start, key, &seen) {
+		if !fitsLen(s.n + 1) {
+			return nil, 0, errValueTooLong
+		}
+		key := d.nameOf(name)
+		if d.checkNames && duplicateName(s.entries(d.members), key, &seen) {
 			return nil, 0, duplicateNameError(key)
 		}
 		v, end, err := d.rawValue(b, i)
 		if err != nil {
 			return nil, 0, err
 		}
-		d.members = append(d.members, Member{Name: key, Value: v})
+		s.add(&d.members, Member{Name: key, Value: v})
 		i = end
 	}
-	return d.popObject(start), i + 1, nil
+	return d.endObject(&s), i + 1, nil
 }
 
 // unquote returns the content of q, the text of a validated JSON string, for
@@ -1075,6 +1129,26 @@ func (d *valueDecoder) textOf(b []byte) string {
 	return s
 }
 
+// nameOf is textOf for a member name. Documents usually repeat the same few
+// names in every object of a kind, so recent names are kept in a small
+// direct-mapped cache, and a name found there is shared instead of copied
+// again: comparing it costs less than copying it, and the text slabs fill up
+// more slowly.
+func (d *valueDecoder) nameOf(b []byte) string {
+	n := len(b)
+	if n == 0 {
+		return ""
+	}
+	h := (uint(n) + 7*uint(b[0]) + 31*uint(b[n-1])) % nameCacheSize
+	if s := d.names[h]; s == string(b) {
+		return s
+	}
+	s := d.textOf(b)
+	d.names[h] = s
+	d.namesUsed = true
+	return s
+}
+
 // leafText returns a string or number, of the given kind, whose content or
 // literal text is b, which must be valid number text for a number. The text
 // is copied.
@@ -1095,28 +1169,70 @@ func (d *valueDecoder) leafText(kind jsontext.Kind, b []byte) (*Value, error) {
 	return v, nil
 }
 
+// stageSize is the number of entries of a container that stage holds on the
+// stack. It is the size of the largest block, see block.
+const stageSize = 8
+
+// stage collects the entries of a container being decoded. The first
+// stageSize of them are kept in small, which is a local variable of the
+// decoding function and therefore lives on its stack: storing a pointer there
+// needs no write barrier, while every pointer stored in the heap needs one
+// whenever the garbage collector is marking, which the allocation rate of a
+// decode makes frequent. Nothing has to be cleared afterwards either. Larger
+// containers spill their entries onto the shared stack of the decoder (d.elems
+// or d.members), from index start on, see add.
+type stage[T any] struct {
+	small [stageSize]T
+	n     int // number of entries
+	start int // index of the first entry on the shared stack once spilled
+}
+
+// add appends e to the entries, spilling them all onto *spill once there are
+// more than fit in small. Containers nested in this one have been popped from
+// *spill by then, so the entries are contiguous on it.
+func (s *stage[T]) add(spill *[]T, e T) {
+	if s.n < len(s.small) {
+		s.small[s.n] = e
+	} else {
+		if s.n == len(s.small) {
+			s.start = len(*spill)
+			*spill = append(*spill, s.small[:]...)
+		}
+		*spill = append(*spill, e)
+	}
+	s.n++
+}
+
+// entries returns the entries collected so far, given the shared stack that
+// add spills onto.
+func (s *stage[T]) entries(spill []T) []T {
+	if s.n <= len(s.small) {
+		return s.small[:s.n]
+	}
+	return spill[s.start:]
+}
+
+// endArray returns the array of the elements collected by s, popping them
+// from d.elems if they were spilled.
+func (d *valueDecoder) endArray(s *stage[*Value]) *Value {
+	if s.n <= len(s.small) {
+		return arrayOf(s.small[:s.n])
+	}
+	return d.popArray(s.start)
+}
+
+// endObject is endArray for the members of an object.
+func (d *valueDecoder) endObject(s *stage[Member]) *Value {
+	if s.n <= len(s.small) {
+		return objectOf(s.small[:s.n])
+	}
+	return d.popObject(s.start)
+}
+
 // popArray returns the array of the elements collected on d.elems from index
 // start on, and pops them.
 func (d *valueDecoder) popArray(start int) *Value {
-	var v *Value
-	switch elems := d.elems[start:]; len(elems) {
-	case 0:
-		return emptyArray
-	case 1:
-		v = blockArray[[1]*Value](elems)
-	case 2:
-		v = blockArray[[2]*Value](elems)
-	case 3:
-		v = blockArray[[3]*Value](elems)
-	case 4:
-		v = blockArray[[4]*Value](elems)
-	case 5, 6:
-		v = blockArray[[6]*Value](elems)
-	case 7, 8:
-		v = blockArray[[8]*Value](elems)
-	default:
-		v = newArray(append(make([]*Value, 0, len(elems)), elems...))
-	}
+	v := arrayOf(d.elems[start:])
 	clear(d.elems[start:])
 	d.elems = d.elems[:start]
 	return v
@@ -1124,66 +1240,81 @@ func (d *valueDecoder) popArray(start int) *Value {
 
 // popObject is like popArray for the members collected on d.members.
 func (d *valueDecoder) popObject(start int) *Value {
-	var v *Value
-	switch members := d.members[start:]; len(members) {
-	case 0:
-		return emptyObject
-	case 1:
-		v = blockObject[[1]Member](members)
-	case 2:
-		v = blockObject[[2]Member](members)
-	case 3:
-		v = blockObject[[3]Member](members)
-	case 4:
-		v = blockObject[[4]Member](members)
-	case 5, 6:
-		v = blockObject[[6]Member](members)
-	case 7, 8:
-		v = blockObject[[8]Member](members)
-	default:
-		v = newObject(append(make([]Member, 0, len(members)), members...))
-	}
+	v := objectOf(d.members[start:])
 	clear(d.members[start:])
 	d.members = d.members[:start]
 	return v
 }
 
-// arrayBlock is an array Value allocated together with its elements, whose
-// backing array A holds up to a few of them, and objectBlock is an object
-// Value allocated together with its data and members. Most containers of a
-// document are small, and allocating each of them in one piece instead of two
-// or three saves the allocations and lets the garbage collector scan one
-// object instead of several. A block only holds its own container, so keeping
-// the container keeps nothing else alive.
-type (
-	arrayBlock[A any] struct {
-		v Value
-		e A
+// arrayOf returns an array Value of a copy of elems.
+func arrayOf(elems []*Value) *Value {
+	switch len(elems) {
+	case 0:
+		return emptyArray
+	case 1:
+		return newBlock[[1]*Value](jsontext.KindBeginArray, elems)
+	case 2:
+		return newBlock[[2]*Value](jsontext.KindBeginArray, elems)
+	case 3:
+		return newBlock[[3]*Value](jsontext.KindBeginArray, elems)
+	case 4:
+		return newBlock[[4]*Value](jsontext.KindBeginArray, elems)
+	case 5, 6:
+		return newBlock[[6]*Value](jsontext.KindBeginArray, elems)
+	case 7, 8:
+		return newBlock[[8]*Value](jsontext.KindBeginArray, elems)
 	}
-	objectBlock[A any] struct {
-		v Value
-		o object
-		m A
-	}
-)
-
-// blockArray returns an array Value of a copy of elems, which must fit in A.
-func blockArray[A any](elems []*Value) *Value {
-	b := new(arrayBlock[A])
-	e := unsafe.Slice((**Value)(unsafe.Pointer(&b.e)), len(elems))
-	copy(e, elems)
-	b.v = Value{kind: jsontext.KindBeginArray, l: uint32(len(e)), p: unsafe.Pointer(unsafe.SliceData(e))}
-	return &b.v
+	return newArray(append(make([]*Value, 0, len(elems)), elems...))
 }
 
-// blockObject returns an object Value of a copy of members, which must fit in
-// A.
-func blockObject[A any](members []Member) *Value {
-	b := new(objectBlock[A])
-	m := unsafe.Slice((*Member)(unsafe.Pointer(&b.m)), len(members))
-	copy(m, members)
-	b.o.members = m
-	b.v = Value{kind: jsontext.KindBeginObject, p: unsafe.Pointer(&b.o)}
+// objectOf returns an object Value of a copy of members.
+func objectOf(members []Member) *Value {
+	switch len(members) {
+	case 0:
+		return emptyObject
+	case 1:
+		return newBlock[[1]Member](jsontext.KindBeginObject, members)
+	case 2:
+		return newBlock[[2]Member](jsontext.KindBeginObject, members)
+	case 3:
+		return newBlock[[3]Member](jsontext.KindBeginObject, members)
+	case 4:
+		return newBlock[[4]Member](jsontext.KindBeginObject, members)
+	case 5, 6:
+		return newBlock[[6]Member](jsontext.KindBeginObject, members)
+	case 7, 8:
+		return newBlock[[8]Member](jsontext.KindBeginObject, members)
+	}
+	v, ms := newObject(len(members))
+	copy(ms, members)
+	return v
+}
+
+// block is an array or object Value allocated together with its entries,
+// whose backing array A holds up to a few of them. Most containers of a
+// document are small, and allocating each of them in one piece instead of two
+// saves the allocations and lets the garbage collector scan one object instead
+// of several. A block only holds its own container, so keeping the container
+// keeps nothing else alive. A block object has far fewer than indexThreshold
+// members, so it needs no index slot, see Value.index.
+type block[A any] struct {
+	v Value
+	e A
+}
+
+// newBlock returns an array or object Value, of the given kind, of a copy of
+// entries, which must be *Value elements for an array or Members for an
+// object, and fit in A.
+//
+// The entries are copied one by one: copy calls typedslicecopy, whose cost is
+// significant for the few entries of a block.
+func newBlock[A, T any](kind jsontext.Kind, entries []T) *Value {
+	b := new(block[A])
+	e := unsafe.Slice((*T)(unsafe.Pointer(&b.e)), len(entries))
+	for i, x := range entries {
+		e[i] = x
+	}
+	b.v = Value{kind: kind, l: uint32(len(e)), p: unsafe.Pointer(unsafe.SliceData(e))}
 	return &b.v
 }
 
@@ -1194,15 +1325,15 @@ func blockObject[A any](members []Member) *Value {
 // from scanning its concatenated names to a map too.
 const dupNameThreshold = 64
 
-// duplicateName reports whether key is already the name of a member of the
-// object being decoded, whose members start at index start, and otherwise
-// records it in *names, which holds the names of the object once it grows past
+// duplicateName reports whether key is already the name of one of members, the
+// members of the object being decoded so far, and otherwise records it in
+// *names, which holds the names of the object once it grows past
 // dupNameThreshold.
-func (d *valueDecoder) duplicateName(start int, key string, names *map[string]struct{}) bool {
+func duplicateName(members []Member, key string, names *map[string]struct{}) bool {
 	if *names == nil {
-		n := len(d.members) - start
+		n := len(members)
 		if n < dupNameThreshold {
-			for _, m := range d.members[start:] {
+			for _, m := range members {
 				if m.Name == key {
 					return true
 				}
@@ -1210,7 +1341,7 @@ func (d *valueDecoder) duplicateName(start int, key string, names *map[string]st
 			return false
 		}
 		m := make(map[string]struct{}, 2*n)
-		for _, mem := range d.members[start:] {
+		for _, mem := range members {
 			m[mem.Name] = struct{}{}
 		}
 		*names = m
@@ -1285,7 +1416,10 @@ func (d *valueDecoder) decodeObject(dec *jsontext.Decoder, names map[string]stru
 			}
 			continue
 		}
-		key := d.textOf(name)
+		if !fitsLen(len(d.members) - start + 1) {
+			return nil, errValueTooLong
+		}
+		key := d.nameOf(name)
 		val, err := d.value(dec)
 		if err != nil {
 			return nil, err
