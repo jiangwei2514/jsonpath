@@ -337,10 +337,10 @@ func (v *Value) float() float64 {
 	return v.num()
 }
 
-// Int64 returns the value of a number that is an integer representable as an
+// int64 returns the value of a number that is an integer representable as an
 // int64. Integers beyond the float64 precision are read from the original
 // text. It reports false for other values.
-func (v *Value) Int64() (int64, bool) {
+func (v *Value) int64() (int64, bool) {
 	if v == nil || v.kind != jsontext.KindNumber {
 		return 0, false
 	}
@@ -481,7 +481,7 @@ type Convertible interface {
 //   - float64, float32: a finite number in the range of T; precision may be
 //     lost
 //   - signed and unsigned integers: an integer number in the range of T; like
-//     [Value.Int64], large integers are read from the original text
+//     [Value.int64], large integers are read from the original text
 //   - *Value: any non-nil v
 //   - []*Value: the elements of an array (read-only, see [Value.Elems])
 //   - []Member: the members of an object (read-only, see [Value.Members])
@@ -539,7 +539,7 @@ func (v *Value) As[T Convertible]() (T, bool) {
 }
 
 func asSigned[I int | int8 | int16 | int32 | int64](v *Value, p *I) bool {
-	i, ok := v.Int64()
+	i, ok := v.int64()
 	if !ok || int64(I(i)) != i {
 		return false
 	}
@@ -556,7 +556,7 @@ func asUnsigned[U uint | uint8 | uint16 | uint32 | uint64](v *Value, p *U) bool 
 	return true
 }
 
-// uint64 is the unsigned counterpart of [Value.Int64].
+// uint64 is the unsigned counterpart of [Value.int64].
 func (v *Value) uint64() (uint64, bool) {
 	if v == nil || v.kind != jsontext.KindNumber {
 		return 0, false

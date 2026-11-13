@@ -1019,7 +1019,7 @@ func TestValueAccessors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, ok := v.Int64(); got != tt.want || ok != tt.ok {
+		if got, ok := v.int64(); got != tt.want || ok != tt.ok {
 			t.Errorf("Int64(%s) = %d, %v; want %d, %v", tt.src, got, ok, tt.want, tt.ok)
 		}
 	}
