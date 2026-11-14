@@ -159,18 +159,24 @@ func (q *query) countNodes(root, cur *Value) int {
 type walker struct {
 	root *Value // used by absolute queries inside filters
 	segs []*segment
-	// cur is the location of the node being visited when the locations are
-	// created as the nodes are visited, which is what a query without a
-	// descendant segment wants: every node it visits may be a result.
+	// track is how the locations of the nodes are built, as set by start. It
+	// is trackNone, the zero value, everywhere but Path.Query and Path.Stream.
+	track trackMode
+	// cur is the location of the node being visited when track is
+	// trackEager: the locations are created as the nodes are visited, which
+	// is what a query without a descendant segment wants, since every node it
+	// visits may be a result.
 	cur *location
 	// frames is the path from the start node down to the node being visited
-	// instead of cur when lazy is set (see frame). Both are nil when the
-	// locations are not tracked, i.e. everywhere but Path.Query and
-	// Path.Stream.
+	// when track is trackLazy (see frame). Its backing array is kept across
+	// calls to start, so that a walker that is started once per streamed
+	// value does not allocate a stack each time.
 	frames []frame
 	// lazy reports that the locations are created when a node is emitted
 	// instead of when it is visited. It is set for a query with a descendant
-	// segment, which visits far more nodes than it selects.
+	// segment, which visits far more nodes than it selects. Since it is set
+	// exactly when the query has a descendant segment, a tracked walk that
+	// reaches segment.descend is always in trackLazy mode.
 	lazy bool
 	// locs allocates the locations of the nodes.
 	locs locArena
@@ -201,18 +207,34 @@ type frame struct {
 	isName bool
 }
 
+// trackMode is how a walker builds the locations of the nodes it emits.
+type trackMode uint8
+
+const (
+	trackNone  trackMode = iota // no location is built
+	trackEager                  // a location per visited node, in walker.cur
+	trackLazy                   // a frame per visited node, in walker.frames
+)
+
 // start sets the node the walk starts at, whose location is loc. A nil location
-// means that the paths are not tracked, and then no frame is allocated at all.
+// means that the paths are not tracked, and then no frame is pushed at all.
+//
+// The backing array of the frame stack is kept: a walker that is started again,
+// such as the one Path.Stream starts once per streamed value, reuses it. The
+// frames above the first one are always pushed before they are read, so the
+// stale ones left by a previous walk are never seen.
 func (w *walker) start(loc *location) {
-	w.cur, w.frames = nil, nil
-	if loc == nil {
-		return
+	w.cur, w.frames = nil, w.frames[:0]
+	switch {
+	case loc == nil:
+		w.track = trackNone
+	case w.lazy:
+		w.track = trackLazy
+		w.frames = append(w.frames, frame{loc: loc})
+	default:
+		w.track = trackEager
+		w.cur = loc
 	}
-	if w.lazy {
-		w.frames = append(w.frames[:0], frame{loc: loc})
-		return
-	}
-	w.cur = loc
 }
 
 // tracked reports whether the walk builds the locations of the nodes it emits.
@@ -220,12 +242,12 @@ func (w *walker) start(loc *location) {
 // Selectors branch on it and call walk directly when it is false, so that the
 // walks that track nothing, such as QueryValues, keep exactly the call depth
 // they have always had: they run once per visited node of every query.
-func (w *walker) tracked() bool { return w.frames != nil || w.cur != nil }
+func (w *walker) tracked() bool { return w.track != trackNone }
 
 // walkStep walks v, the child the frame f leads to, through segments i, i+1,
-// ...
+// ... It must only be called when the walk is tracked.
 func (w *walker) walkStep(i int, v *Value, f frame) bool {
-	if w.frames != nil {
+	if w.track == trackLazy {
 		w.frames = append(w.frames, f)
 		ok := w.walk(i, v)
 		w.frames = w.frames[:len(w.frames)-1]
@@ -244,9 +266,10 @@ func (w *walker) walkStep(i int, v *Value, f frame) bool {
 
 // loc returns the location of the node being visited. It returns nil when the
 // paths are not tracked, and, in lazy mode, creates the locations of the steps
-// that follow the nearest frame that already has one.
+// that follow the nearest frame that already has one. The first frame always
+// has one (see start), so the search below stops there at the latest.
 func (w *walker) loc() *location {
-	if w.frames == nil {
+	if w.track != trackLazy {
 		return w.cur
 	}
 	k := len(w.frames) - 1
@@ -254,9 +277,6 @@ func (w *walker) loc() *location {
 		k--
 	}
 	l := w.frames[k].loc
-	if l == nil {
-		return nil
-	}
 	for k++; k < len(w.frames); k++ {
 		f := &w.frames[k]
 		if f.isName {
@@ -405,7 +425,7 @@ func (s *segment) descend(w *walker, i int, v *Value) bool {
 	// The descent is the part of a query that visits the most nodes, so the
 	// check for tracked paths is hoisted out of the loops: a walk that tracks
 	// nothing recurses directly.
-	tracked := w.frames != nil || w.cur != nil
+	tracked := w.tracked()
 	switch v.kind {
 	case jsontext.KindBeginArray:
 		for j, e := range v.arr() {
@@ -436,23 +456,15 @@ func (s *segment) descend(w *walker, i int, v *Value) bool {
 }
 
 // descendStep descends into v, the child the frame f leads to. The step only
-// goes on the frame stack, or costs a location when the paths are tracked
-// eagerly; either way a location is created only if a node is emitted.
+// goes on the frame stack, and a location is created only if a node is emitted.
+//
+// A tracked walk that descends is always in trackLazy mode, since walker.lazy
+// is set exactly for the queries that have a descendant segment, so there is
+// no eager case here.
 func (s *segment) descendStep(w *walker, i int, v *Value, f frame) bool {
-	if w.frames != nil {
-		w.frames = append(w.frames, f)
-		ok := s.descend(w, i, v)
-		w.frames = w.frames[:len(w.frames)-1]
-		return ok
-	}
-	prev := w.cur
-	if f.isName {
-		w.cur = prev.child(&w.locs, f.name)
-	} else {
-		w.cur = prev.elem(&w.locs, f.index)
-	}
+	w.frames = append(w.frames, f)
 	ok := s.descend(w, i, v)
-	w.cur = prev
+	w.frames = w.frames[:len(w.frames)-1]
 	return ok
 }
 

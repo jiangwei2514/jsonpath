@@ -1286,6 +1286,47 @@ func BenchmarkStreamModes(b *testing.B) {
 	}
 }
 
+// BenchmarkStreamDescendant measures Stream on queries with a descendant
+// segment, which is evaluated in memory with a lazily built path (see
+// walker.lazy). After a streamed prefix, the in-memory walker is started once
+// per value the prefix selects, which is what the reuse of its frame stack
+// helps; on the root it is started once.
+func BenchmarkStreamDescendant(b *testing.B) {
+	data := largeDocument(20000)
+	for _, tt := range []struct {
+		name, query string
+	}{
+		{"Root", `$..id`},                              // no streamed prefix, one walk
+		{"PerElement", `$.items[*]..id`},               // one walk per element
+		{"PerElementDeep", `$.skip[*]..*`},             // one walk per element, nested arrays
+		{"PerElementFilter", `$.items[*]..[?@ == 99]`}, // few results per walk
+	} {
+		p := MustParse(tt.query)
+		b.Run(tt.name+"/Stream", func(b *testing.B) {
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, err := range p.Stream(bytes.NewReader(data)) {
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+		b.Run(tt.name+"/StreamValues", func(b *testing.B) {
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, err := range p.StreamValues(bytes.NewReader(data)) {
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkRaw compares the raw entry points, which never decode the results,
 // with the ones that decode them, also when the results are then decoded into
 // a struct: through AppendJSON for a *Value, straight from the text otherwise.
