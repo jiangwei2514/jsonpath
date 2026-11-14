@@ -86,6 +86,7 @@ func (p *parser) skipS() {
 	}
 }
 
+// isDigit reports whether c is DIGIT = %x30-39.
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 // jsonpath-query = root-identifier segments
@@ -125,6 +126,12 @@ func hasDescendant(segs []*segment) bool {
 }
 
 // segments = *( S segment )
+// segment = child-segment / descendant-segment
+// child-segment = bracketed-selection / ( "." ( wildcard-selector / member-name-shorthand ) )
+// descendant-segment = ".." ( bracketed-selection / wildcard-selector / member-name-shorthand )
+//
+// Both alternatives of segment are parsed here: descendant reports the ".."
+// form, which is the only one that also allows a bracketed selection.
 func (p *parser) parseSegments() ([]*segment, error) {
 	var segs []*segment
 	for {
@@ -169,6 +176,8 @@ func (p *parser) parseSegments() ([]*segment, error) {
 	}
 }
 
+// isNameFirst reports whether r is name-first, one of the alternatives of the
+// member-name-shorthand rule: ALPHA / "_" / %x80-10FFFF.
 func isNameFirst(r rune) bool {
 	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_' || r >= 0x80
 }
@@ -210,6 +219,7 @@ func (p *parser) parseBracketed() ([]selector, error) {
 	}
 }
 
+// selector = name-selector / wildcard-selector / slice-selector / index-selector / filter-selector
 func (p *parser) parseSelector() (selector, error) {
 	switch c := p.peek(); {
 	case c == '\'' || c == '"':
@@ -313,7 +323,11 @@ func (p *parser) parseInt() (int64, error) {
 	return n, nil
 }
 
-// parseStringLiteral parses a single- or double-quoted string literal.
+// parseStringLiteral parses a single- or double-quoted string literal:
+// string-literal = %x22 *double-quoted %x22 / %x27 *single-quoted %x27
+// ("string" or 'string'). The two differ only in the quote that ends them, and
+// in that \" is only an escape in a double-quoted literal and \' only in a
+// single-quoted one; both accept the same escapable characters.
 func (p *parser) parseStringLiteral() (string, error) {
 	quote := p.src[p.pos]
 	p.pos++
@@ -367,7 +381,8 @@ func (p *parser) parseStringLiteral() (string, error) {
 	}
 }
 
-// parseUnicodeEscape parses hexchar after "\u", including surrogate pairs.
+// parseUnicodeEscape parses hexchar after "\u", including surrogate pairs:
+// hexchar = non-surrogate / ( high-surrogate "\" %x75 low-surrogate )
 func (p *parser) parseUnicodeEscape() (rune, error) {
 	start := p.pos - 2
 	hi, err := p.parseHex4()
@@ -394,6 +409,8 @@ func (p *parser) parseUnicodeEscape() (rune, error) {
 	return hi, nil
 }
 
+// parseHex4 parses 4HEXDIG, the digits shared by non-surrogate,
+// high-surrogate and low-surrogate.
 func (p *parser) parseHex4() (rune, error) {
 	if p.pos+4 > len(p.src) {
 		return 0, p.errorf(p.pos, "invalid unicode escape")
@@ -580,6 +597,7 @@ func (p *parser) parseBasic() (expr, error) {
 	return expr{kind: exprLogical, logical: compareExpr{op: op, left: l, right: r}}, nil
 }
 
+// comparison-op = "==" / "!=" / "<" / ">" / "<=" / ">="
 func (p *parser) parseCmpOp() (cmpOp, bool) {
 	rest := p.src[p.pos:]
 	for _, c := range [...]struct {
@@ -615,7 +633,10 @@ func (p *parser) parseParen() (expr, error) {
 	return expr{kind: exprLogical, logical: l}, nil
 }
 
-// parsePrimary parses a literal, a filter query or a function expression.
+// parsePrimary parses a literal, a filter query or a function expression, the
+// three things that both a comparable and a test-expr can be:
+// literal = number / string-literal / true / false / null
+// filter-query = rel-query / jsonpath-query
 func (p *parser) parsePrimary() (expr, error) {
 	start := p.pos
 	switch c := p.peek(); {
