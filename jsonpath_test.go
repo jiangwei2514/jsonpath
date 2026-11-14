@@ -127,6 +127,46 @@ func referencePointer(l *location) jsontext.Pointer {
 	return p
 }
 
+// TestStaticLocations checks the paths that the parser builds once (see
+// staticLocations), for a whole query and for the prefix of a query, against
+// the paths the walker builds for the same nodes: each reference query adds a
+// selector that selects nothing to every segment, which defeats staticStep.
+func TestStaticLocations(t *testing.T) {
+	names := []string{
+		"", "a", "it's", `a\b`, "a\tb", "a\x00b", "a\x1fb", "~", "/", "a~b/c", "héllo", "𝄞",
+	}
+	for _, name := range names {
+		lit := string(appendNormalizedName(nil, name)) // ['...']
+		lit = lit[1 : len(lit)-1]
+		doc := Object(Member{name, Array(Object(Member{name, newInt(1)}))})
+		for _, tt := range []struct {
+			query, ref string
+			whole      bool
+		}{
+			{"$[" + lit + "][0][" + lit + "]", "$[" + lit + ",'no such'][0,9][" + lit + ",'no such']", true},
+			{"$[" + lit + "][0].*", "$[" + lit + ",'no such'][0,9].*", false},
+		} {
+			p, ref := MustParse(tt.query), MustParse(tt.ref)
+			if whole := p.q.staticLoc != nil; whole != tt.whole || !whole && p.q.prefixLen != 2 {
+				t.Fatalf("%s: staticLoc = %v, prefixLen = %d", tt.query, p.q.staticLoc, p.q.prefixLen)
+			}
+			if ref.q.staticLoc != nil || ref.q.prefixLen != 0 {
+				t.Fatalf("%s: reference query has static locations", tt.ref)
+			}
+			got, want := p.Query(doc), ref.Query(doc)
+			if len(got) != 1 || len(want) != 1 {
+				t.Fatalf("%s: got %d nodes, reference %d", tt.query, len(got), len(want))
+			}
+			if g, w := got[0].NormalizedPath(), want[0].NormalizedPath(); g != w {
+				t.Errorf("%s: NormalizedPath = %q, want %q", tt.query, g, w)
+			}
+			if g, w := got[0].Pointer(), want[0].Pointer(); g != w {
+				t.Errorf("%s: Pointer = %q, want %q", tt.query, g, w)
+			}
+		}
+	}
+}
+
 // TestPaths checks NormalizedPath and Pointer for names that need escaping and
 // for deeply nested nodes, against the direct construction of the same paths.
 func TestPaths(t *testing.T) {

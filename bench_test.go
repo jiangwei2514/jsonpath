@@ -171,6 +171,36 @@ func BenchmarkFilterExpr(b *testing.B) {
 	}
 }
 
+// BenchmarkStoreFilter measures Query with a filter on the small document of
+// RFC 9535 Section 1.5, where the fixed cost of a query dominates: the
+// locations of the leading name segments are built by the parser (see
+// staticLocations) rather than for each evaluation.
+func BenchmarkStoreFilter(b *testing.B) {
+	doc, err := ParseJSON([]byte(`{"store":{"book":[
+		{"category":"reference","author":"Nigel Rees","title":"Sayings of the Century","price":8.95},
+		{"category":"fiction","author":"Evelyn Waugh","title":"Sword of Honour","price":12.99},
+		{"category":"fiction","author":"Herman Melville","title":"Moby Dick","isbn":"0-553-21311-3","price":8.99},
+		{"category":"fiction","author":"J. R. R. Tolkien","title":"The Lord of the Rings","isbn":"0-395-19395-8","price":22.99}],
+		"bicycle":{"color":"red","price":399}}}`))
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, query string
+	}{
+		{"filter-eq", `$.store.book[?@.category == 'fiction'].title`},
+		{"filter-num", `$.store.book[?@.price < 10].title`},
+	} {
+		p := MustParse(tt.query)
+		b.Run(tt.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				p.Query(doc)
+			}
+		})
+	}
+}
+
 // BenchmarkPaths measures the cost of the paths of 20000 results.
 func BenchmarkPaths(b *testing.B) {
 	p, doc := benchParsed(b, `$.items[*].id`)

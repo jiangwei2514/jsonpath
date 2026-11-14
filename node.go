@@ -2,7 +2,7 @@ package jsonpath
 
 import (
 	"encoding/json/jsontext"
-	"strconv"
+	"math"
 	"unicode/utf8"
 )
 
@@ -20,14 +20,14 @@ type location struct {
 	index  int
 	isName bool
 	// static holds the path of the node when it was selected by a query whose
-	// path does not depend on the document, see staticLoc. The fields above
-	// are then unused, and the node is not part of a linked list.
+	// path does not depend on the document, see staticLocations. The fields
+	// above are then unused, and the node is not part of a linked list.
 	static *staticPath
 }
 
-// staticPath is the location of a node selected by a query made only of name
-// selectors and non-negative index selectors. Such a path does not depend on
-// the document, so the parser builds it once and every node the query selects
+// staticPath is the location of a node selected by a query made only of
+// segments for which staticStep holds. Such a path does not depend on the
+// document, so the parser builds it once and every node the query selects
 // shares it.
 type staticPath struct {
 	normalized string           // Normalized Path (RFC 9535 Section 2.7)
@@ -36,44 +36,63 @@ type staticPath struct {
 
 var rootLocation = &location{}
 
-// staticLoc returns the location of the node that a query with the given
-// segments selects, or nil if that path depends on the document. Only name
-// selectors and non-negative index selectors give a path that is known at
-// parse time: a negative index is resolved against the length of the array,
-// and every other selector may select any child of a node.
+// staticStep reports whether the child that segment s selects is known at parse
+// time, and returns that step of the path (without its parent). This is the
+// only place that decides it: only a single name selector or a single
+// non-negative index selector qualifies. A negative index is resolved against
+// the length of the array, and every other selector may select any child.
+func staticStep(s *segment) (location, bool) {
+	if s.descendant || len(s.selectors) != 1 {
+		return location{}, false
+	}
+	switch sel := s.selectors[0].(type) {
+	case *nameSelector:
+		return location{name: sel.name, isName: true}, true
+	case *indexSelector:
+		// An index beyond the range of int cannot select an element.
+		if sel.index >= 0 && sel.index <= math.MaxInt {
+			return location{index: int(sel.index)}, true
+		}
+	}
+	return location{}, false
+}
+
+// staticLocations computes, once at parse time, the locations that a query
+// made of segs can share across evaluations, from the leading segments for
+// which staticStep holds:
 //
-// The returned location is immutable: it can be shared by every node the query
-// selects, across evaluations and across goroutines.
-func staticLoc(segs []*segment) *location {
-	if len(segs) == 0 {
-		return nil
-	}
-	np := []byte{'$'}
-	var ptr jsontext.Pointer
+//   - whole is the location of the node the query selects when all of segs
+//     are such segments (and there is at least one), and nil otherwise. It
+//     carries the precomputed paths (see staticPath).
+//   - Otherwise, prefixLen is the number of leading such segments and
+//     prefixLoc the location of the node they select from the root, or 0 and
+//     nil if there is none.
+//
+// The returned locations are immutable: they can be shared by every node and
+// every evaluation, across goroutines. The locations the walker creates below
+// prefixLoc only point to it.
+func staticLocations(segs []*segment) (whole *location, prefixLen int, prefixLoc *location) {
+	l := rootLocation
 	for _, s := range segs {
-		if s.descendant || len(s.selectors) != 1 {
-			return nil
+		step, ok := staticStep(s)
+		if !ok {
+			break
 		}
-		switch sel := s.selectors[0].(type) {
-		case *nameSelector:
-			np = appendNormalizedName(np, sel.name)
-			ptr = ptr.AppendToken(sel.name)
-		case *indexSelector:
-			if sel.index < 0 {
-				return nil
-			}
-			np = append(np, '[')
-			np = strconv.AppendInt(np, sel.index, 10)
-			np = append(np, ']')
-			ptr = ptr.AppendToken(strconv.FormatInt(sel.index, 10))
-		default:
-			return nil
-		}
+		step.parent = l
+		l = &step
+		prefixLen++
 	}
+	switch {
+	case prefixLen == 0:
+		return nil, 0, nil
+	case prefixLen < len(segs):
+		return nil, prefixLen, l
+	}
+	n := Node{loc: l}
 	return &location{static: &staticPath{
-		normalized: string(np),
-		pointer:    ptr,
-	}}
+		normalized: n.NormalizedPath(),
+		pointer:    n.Pointer(),
+	}}, 0, nil
 }
 
 // locArena allocates the locations of the nodes one evaluation visits.

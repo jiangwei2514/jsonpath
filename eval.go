@@ -12,11 +12,19 @@ import (
 type query struct {
 	relative bool
 	segments []*segment
-	// staticLoc is the location of the node q selects when q is made only of
-	// name selectors and non-negative index selectors, whose path the parser
-	// builds once (see staticLoc). It is nil otherwise, and always nil for a
+	// staticLoc is the location of the node q selects when every segment of q
+	// has a path known at parse time (see staticStep), built once by the
+	// parser (see staticLocations). It is nil otherwise, and always nil for a
 	// rel-query, whose path depends on the node it is evaluated at.
 	staticLoc *location
+	// prefixLen is the number of leading segments of an absolute query whose
+	// path is known at parse time, when q is not entirely made of them (then
+	// staticLoc is nil), and prefixLoc is the location of the node they
+	// select, built once by the parser (see staticLocations). collect
+	// evaluates them directly when paths are tracked, so that they cost
+	// neither a location nor a walker step.
+	prefixLen int
+	prefixLoc *location
 	// lazy reports that the locations of the nodes are created when a node is
 	// emitted instead of when it is visited; see walker.lazy. It is set when a
 	// segment of q is a descendant segment.
@@ -70,8 +78,19 @@ func (q *query) collect(root, cur *Value, loc *location) NodeList {
 		return nil
 	}
 	w := walker{root: root, segs: q.segments, lazy: q.lazy}
+	start := q.start(root, cur)
+	if q.prefixLen > 0 && loc != nil {
+		// As above, a non-nil loc means an absolute query at the root: the
+		// leading segments whose path is known at parse time are evaluated
+		// directly, and the walk starts below them with their location.
+		if start = evalSegments(start, q.segments[:q.prefixLen]); start == nil {
+			return nil
+		}
+		w.segs = q.segments[q.prefixLen:]
+		loc = q.prefixLoc
+	}
 	w.start(loc)
-	w.walk(0, q.start(root, cur))
+	w.walk(0, start)
 	return w.out
 }
 
@@ -292,14 +311,28 @@ func (w *walker) walk(i int, v *Value) bool {
 		w.count++
 		return w.count < w.limit
 	}
+	if w.out == nil {
+		// A nodelist grown from nil reallocates at 1, 2 and 4 nodes, which
+		// costs a query that selects a few nodes more than locating them.
+		w.out = make(NodeList, 0, minNodeListCap)
+	}
 	w.out = append(w.out, Node{Value: v, loc: w.loc()})
 	return w.limit == 0 || len(w.out) < w.limit
 }
 
+// minNodeListCap is the capacity of the nodelist a walker allocates for its
+// first result node.
+const minNodeListCap = 4
+
 // evalSingular evaluates a singular query, returning nil for Nothing.
 func (q *query) evalSingular(root, cur *Value) *Value {
-	v := q.start(root, cur)
-	for _, seg := range q.segments {
+	return evalSegments(q.start(root, cur), q.segments)
+}
+
+// evalSegments applies segs, which must each be made of a single name selector
+// or index selector, to v, returning nil for Nothing.
+func evalSegments(v *Value, segs []*segment) *Value {
+	for _, seg := range segs {
 		switch s := seg.selectors[0].(type) {
 		case *nameSelector:
 			v = v.Get(s.name)

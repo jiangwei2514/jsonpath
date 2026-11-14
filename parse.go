@@ -104,12 +104,13 @@ func (p *parser) parseQuery() (*query, error) {
 	if !p.eof() {
 		return nil, p.errorf(p.pos, "unexpected character %q", p.src[p.pos])
 	}
-	return &query{
-		segments:  segs,
-		staticLoc: staticLoc(segs),
-		lazy:      hasDescendant(segs),
-		singular:  isSingularQuery(segs),
-	}, nil
+	q := &query{
+		segments: segs,
+		lazy:     hasDescendant(segs),
+		singular: isSingularQuery(segs),
+	}
+	q.staticLoc, q.prefixLen, q.prefixLoc = staticLocations(segs)
+	return q, nil
 }
 
 // hasDescendant reports whether one of segs is a descendant segment, which is
