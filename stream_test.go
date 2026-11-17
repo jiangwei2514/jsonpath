@@ -66,9 +66,9 @@ func queryJSONRaw(p *Path, data []byte, opts ...jsontext.Options) ([]*Value, err
 // nodelist (values, order and paths) as in-memory evaluation for every valid
 // query of the compliance test suite.
 func TestStreamCompliance(t *testing.T) {
-	data, err := os.ReadFile("testdata/cts.json")
+	data, err := os.ReadFile("testdata/cts/cts.json")
 	if err != nil {
-		t.Skipf("compliance test suite not available: %v", err)
+		t.Fatalf("read compliance test suite: %v", err)
 	}
 	var suite struct {
 		Tests []ctsCase `json:"tests"`

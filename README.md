@@ -310,7 +310,7 @@ go test -race ./...            # requires cgo
 go test -bench . -benchmem     # benchmarks
 ```
 
-`TestCompliance` runs the bundled `testdata/cts.json` from the official [Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite). It skips if the file cannot be read. The CTS badge links to the suite; it is not a live CI status.
+`TestCompliance` runs the bundled `testdata/cts/cts.json` from the official [Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite). It fails if the file cannot be read. The CTS badge links to the suite; it is not a live CI status.
 
 ## Contributing
 
@@ -326,3 +326,23 @@ Issues and pull requests are welcome.
 - [RFC 9485: I-Regexp: An Interoperable Regular Expression Format](https://www.rfc-editor.org/rfc/rfc9485)
 - [RFC 6901: JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901)
 - [JSONPath Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite)
+
+## License
+
+Copyright 2026 Jiangwei. Released under the [BSD-2-Clause license](LICENSE). Redistributions must
+retain the copyright notice, the conditions and the disclaimer in [`LICENSE`](LICENSE).
+
+## Third-party notices
+
+`testdata/cts/cts.json` is an unmodified copy of `cts.json` from the
+[JSONPath Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite),
+Copyright 2020 VMware, Inc., licensed under the BSD-2-Clause license. The copyright notice and the
+license text are reproduced verbatim in [`testdata/cts/NOTICE`](testdata/cts/NOTICE) and
+[`testdata/cts/LICENSE`](testdata/cts/LICENSE); they must stay next to the data file when it is
+redistributed.
+
+All three files are byte-identical to upstream commit
+[`20ebdcce5008c8a777ee9c80ad853ecf606950b5`](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite/tree/20ebdcce5008c8a777ee9c80ad853ecf606950b5)
+(`cts.json` SHA-256 `f4ab5e3d3c17b40bf59cb0fa94425790b1401eb30c35a54902a119c65c851d36`).
+`.gitattributes` disables line-ending conversion for them. To update, replace `cts.json` and the
+two notice files together and update the commit and the hash above.

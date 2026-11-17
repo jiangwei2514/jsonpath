@@ -22,9 +22,9 @@ type ctsCase struct {
 }
 
 func TestCompliance(t *testing.T) {
-	data, err := os.ReadFile("testdata/cts.json")
+	data, err := os.ReadFile("testdata/cts/cts.json")
 	if err != nil {
-		t.Skipf("compliance test suite not available: %v", err)
+		t.Fatalf("read compliance test suite: %v", err)
 	}
 	var suite struct {
 		Tests []ctsCase `json:"tests"`
