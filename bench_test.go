@@ -6,8 +6,8 @@ import (
 	"testing"
 )
 
-// The benchmarks use largeDocument (see stream_test.go), a 2.25 MiB document
-// of 20000 objects, parsed once so that they measure query evaluation only.
+// The query benchmarks use largeDocument (see stream_test.go), a 1.38 MiB
+// document with two arrays of 20000 objects each, parsed once before evaluation.
 
 func benchParsed(b *testing.B, query string) (*Path, *Value) {
 	b.Helper()

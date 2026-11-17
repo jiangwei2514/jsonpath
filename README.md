@@ -3,30 +3,19 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/jiangwei2514/jsonpath.svg)](https://pkg.go.dev/github.com/jiangwei2514/jsonpath)
 [![Go Version](https://img.shields.io/badge/go-1.27%2B-00ADD8?logo=go)](https://go.dev/)
 [![RFC 9535](https://img.shields.io/badge/RFC-9535-blue)](https://www.rfc-editor.org/rfc/rfc9535)
-[![CTS](https://img.shields.io/badge/CTS-passing-brightgreen)](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite)
+[![CTS](https://img.shields.io/badge/CTS-suite-blue)](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite)
 
-A Go JSONPath library that implements [RFC 9535](https://www.rfc-editor.org/rfc/rfc9535) and can **evaluate queries on an `io.Reader` as a stream**.
-
-```go
-p := jsonpath.MustParse(`$.store.book[?@.price < 10].title`)
-
-// Read straight from a file or an HTTP body. Results are emitted as they are
-// found, and memory does not grow with the size of the document.
-for n, err := range p.Stream(f) {
-    if err != nil { return err }
-    fmt.Println(n.NormalizedPath(), n.Value)
-}
-```
+A Go JSONPath library implementing [RFC 9535](https://www.rfc-editor.org/rfc/rfc9535), with efficient streaming queries on an `io.Reader`. Unrelated values are skipped to reduce decoding and memory allocation overhead.
 
 ## Features
 
-- **Complete RFC 9535**: name, wildcard, index, slice and filter selectors; child and descendant (`..`) segments; logical and comparison operators; the `length()`, `count()`, `match()`, `search()` and `value()` functions with their type system. Passes every case of the official [Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite).
-- **Streaming evaluation**: `Stream` and `StreamDecoder` run directly on the token stream of `encoding/json/jsontext`. Irrelevant input is skipped and no syntax tree is built, so logs, NDJSON and `http.Response.Body` larger than memory can be queried.
-- **Location for every result**: Normalized Path (RFC 9535 §2.7) and JSON Pointer (RFC 6901).
-- **Faithful value model**: `*Value` is immutable, keeps the order of object members and the original text of numbers, and implements the `encoding/json/v2` marshaling interfaces.
-- **Raw JSON output**: `QueryJSONRaw` and `StreamRaw` return the JSON text of each result, ready to forward or to decode into a struct.
-- **Extensible**: register custom functions with `Parser.Register`.
-- **I-Regexp**: `match()` and `search()` use [RFC 9485](https://www.rfc-editor.org/rfc/rfc9485) I-Regexp, translated to Go's `regexp` syntax.
+- **RFC 9535**: all selectors, child and descendant segments, logical and comparison operators, and the five standard functions. Passes the bundled [Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite).
+- **Streaming**: query files, HTTP bodies and NDJSON through `encoding/json/jsontext`. Streamable queries avoid decoding unrelated values; memory use depends on selected values, candidates and buffering.
+- **Result locations**: Normalized Paths (RFC 9535 §2.7) and JSON Pointers (RFC 6901), with values-only APIs when locations are not needed.
+- **Immutable values**: `*Value` preserves object member order and number text, and supports `encoding/json/v2` marshaling.
+- **Raw JSON**: return result text for forwarding or decoding into structs.
+- **Custom functions**: extend the query language with `Parser.Register`.
+- **I-Regexp**: `match()` and `search()` support [RFC 9485](https://www.rfc-editor.org/rfc/rfc9485), using Go's `regexp` engine.
 
 ## Installation
 
@@ -38,7 +27,9 @@ go get github.com/jiangwei2514/jsonpath
 
 ## Quick start
 
-### Query a document in memory
+The first example is a complete program. Later examples are function snippets; add the imports used by each snippet.
+
+### Query JSON bytes
 
 ```go
 package main
@@ -72,43 +63,52 @@ $['store']['book'][0]['title'] "Sayings of the Century"
 $['store']['book'][2]['title'] "Moby Dick"
 ```
 
-### Stream a query
+### Stream from a reader
 
-`Stream` takes an `io.Reader` and returns an `iter.Seq2[Node, error]`. Each node is yielded as soon as it is found, in the same order as `Query`.
+`Stream` accepts an `io.Reader`, such as a file or HTTP response body, and returns an `iter.Seq2[Node, error]`. Results follow the same order as `Query`:
 
 ```go
-p, err := jsonpath.Parse(`$.store.book[?@.price < 10 && match(@.author, '.*Rees')].title`)
-if err != nil { /* *jsonpath.SyntaxError */ }
-
-for n, err := range p.Stream(r) { // r can be an *os.File, an http.Response.Body, ...
-    if err != nil { /* JSON error; some results may have been yielded before it */ }
-    fmt.Println(n.NormalizedPath(), n.Pointer(), n.Value)
+func printTitles(r io.Reader) error {
+    p, err := jsonpath.Parse(`$.store.book[?@.price < 10].title`)
+    if err != nil {
+        return err
+    }
+    for n, err := range p.Stream(r) {
+        if err != nil {
+            return err
+        }
+        fmt.Println(n.NormalizedPath(), n.Pointer(), n.Value)
+    }
+    return nil
 }
 ```
 
-If you only need values and not locations, use `StreamValues`. It skips building a location for every result:
+Use `StreamValues` to return `*Value` results without location tracking. Streaming may emit results before an input error is detected; stopping early leaves the remaining input unvalidated.
+
+### Query NDJSON
+
+Use `StreamDecoder` to query consecutive JSON values through one `jsontext.Decoder`. Check the final decoder read to distinguish EOF from malformed input:
 
 ```go
-for v, err := range p.StreamValues(f) {
-    if err != nil { return err }
-    fmt.Println(v) // *jsonpath.Value
-}
-```
-
-For NDJSON or any sequence of JSON values, read one value at a time from a shared `jsontext.Decoder` with `StreamDecoder`:
-
-```go
-p := jsonpath.MustParse(`$.user.name`)
-dec := jsontext.NewDecoder(strings.NewReader(`{"user":{"name":"alice"}}
+func printUsers() error {
+    p := jsonpath.MustParse(`$.user.name`)
+    dec := jsontext.NewDecoder(strings.NewReader(`{"user":{"name":"alice"}}
 {"user":{"name":"bob"}}
 {"other":1}
 `))
-
-for dec.PeekKind() != jsontext.KindInvalid {
-    for n, err := range p.StreamDecoder(dec) { // breaking early still consumes the current value; dec stays usable
-        if err != nil { return err }
-        fmt.Println(n.NormalizedPath(), n.Value)
+    for dec.PeekKind() != jsontext.KindInvalid {
+        for n, err := range p.StreamDecoder(dec) {
+            if err != nil {
+                return err
+            }
+            fmt.Println(n.NormalizedPath(), n.Value)
+        }
     }
+    _, err := dec.ReadToken()
+    if err == io.EOF {
+        return nil
+    }
+    return err
 }
 ```
 
@@ -121,56 +121,71 @@ $['user']['name'] "bob"
 
 | Use case | API | Notes |
 | --- | --- | --- |
-| Document already in memory, queried repeatedly | `ParseJSON` + `Query` | Decode once, query many times |
-| Values only, no locations | `QueryValues` / `StreamValues` | No location tracking: faster, fewer allocations |
-| A single result | `QueryOne` / `QueryFirst` | `QueryFirst` stops at the first match; `QueryOne` stops at the second and otherwise returns `ErrNoMatch` / `ErrMultipleMatches` |
-| Query a `[]byte` directly | `QueryJSON` | Streams when the first segment allows it, otherwise calls `ParseJSON` first |
-| Large document, few fields needed | `Stream(r)` | Does not build the whole `Value` tree |
-| Results to decode into structs or forward as-is | `QueryJSONRaw` / `StreamRaw` | Returns JSON text, no `*Value` |
-| Several consecutive values / NDJSON | `StreamDecoder` / `StreamDecoderRaw` | Share one `jsontext.Decoder` |
+| Repeated queries | `ParseJSON` + `Query` | Decode once; query the same tree many times |
+| Values without locations | `QueryValues` / `StreamValues` | Skip location tracking |
+| First match | `QueryFirst` | Returns a value and a boolean; stops at the first match |
+| Exactly one match | `QueryOne` | Returns `ErrNoMatch` for none or `ErrMultipleMatches` at the second match |
+| JSON bytes | `QueryJSON` | Uses a streamed prefix when available; otherwise decodes the document |
+| Reader input | `Stream` | Skips unrelated values where the query permits |
+| Raw result text | `QueryJSONRaw` / `StreamRaw` | Forward JSON or decode it into structs |
+| NDJSON / consecutive values | `StreamDecoder` / `StreamDecoderRaw` | Query one value at a time with a shared decoder |
 
 See [pkg.go.dev](https://pkg.go.dev/github.com/jiangwei2514/jsonpath) for the full documentation.
 
 ### Raw JSON text
 
-RFC 9535 specifies which nodes are selected, not how results are delivered (§2.1.2). When results are going to be decoded into structs or forwarded unchanged, use the `*Raw` APIs:
+The `*Raw` APIs select the same values, in the same order, as their decoded counterparts. Each result can be forwarded as JSON or passed directly to `json.Unmarshal`:
 
 ```go
-vals, err := p.QueryJSONRaw(data) // results reached directly are subslices of data: do not modify data while using them
-for _, v := range vals {
-    var b Book
-    if err := json.Unmarshal(v, &b); err != nil { return err }
-}
-
-for raw, err := range p.StreamRaw(f) { // raw is only valid during the iteration; bytes.Clone it to keep it
-    if err != nil { return err }
-    fmt.Println(string(raw))
+func printRaw(p *jsonpath.Path, r io.Reader) error {
+    for raw, err := range p.StreamRaw(r) {
+        if err != nil {
+            return err
+        }
+        fmt.Println(string(raw))
+    }
+    return nil
 }
 ```
 
-- Results and their order are the same as with `QueryValues` / `StreamValues`.
-- A result reached directly by the stream is the input text (without surrounding whitespace). A result selected by a segment that runs in memory is already decoded, so its compact encoding is returned. Both represent the same JSON value.
+- `QueryJSONRaw` results reached directly may alias the input slice. Do not modify the input while using them.
+- `StreamRaw` and `StreamDecoderRaw` results are read-only and valid until the next iteration. Use `bytes.Clone` to retain them.
+- Direct results preserve the input text without surrounding whitespace. Results evaluated in memory are re-encoded as compact JSON; formatting may differ, but the value is unchanged.
+- `QueryJSON` and `QueryJSONRaw` validate the full input and return no results on error; streaming iterators may have already emitted results.
 
 ### Custom functions
 
-```go
-p := jsonpath.NewParser()
-p.Register(&jsonpath.Function{
-    Name:   "upper",
-    Params: []jsonpath.Type{jsonpath.ValueType},
-    Result: jsonpath.ValueType,
-    Call: func(args []any) any {
-        v, _ := args[0].(*jsonpath.Value)
-        s, ok := v.As[string]()
-        if !ok { return nil } // Nothing
-        return jsonpath.String(strings.ToUpper(s))
-    },
-})
+Register a function before parsing queries that use it:
 
-path, _ := p.Parse(`$[?upper(@.name) == 'BOB']`)
-for n, err := range path.Stream(strings.NewReader(`[{"name":"alice"},{"name":"bob"},{"name":42}]`)) {
-    if err != nil { return err }
-    fmt.Println(n.NormalizedPath(), n.Value)
+```go
+func printUpperMatches() error {
+    parser := jsonpath.NewParser()
+    if err := parser.Register(&jsonpath.Function{
+        Name:   "upper",
+        Params: []jsonpath.Type{jsonpath.ValueType},
+        Result: jsonpath.ValueType,
+        Call: func(args []any) any {
+            v, _ := args[0].(*jsonpath.Value)
+            s, ok := v.As[string]()
+            if !ok {
+                return nil
+            }
+            return jsonpath.String(strings.ToUpper(s))
+        },
+    }); err != nil {
+        return err
+    }
+    path, err := parser.Parse(`$[?upper(@.name) == 'BOB']`)
+    if err != nil {
+        return err
+    }
+    for n, err := range path.Stream(strings.NewReader(`[{"name":"alice"},{"name":"bob"},{"name":42}]`)) {
+        if err != nil {
+            return err
+        }
+        fmt.Println(n.NormalizedPath(), n.Value)
+    }
+    return nil
 }
 ```
 
@@ -178,103 +193,114 @@ for n, err := range path.Stream(strings.NewReader(`[{"name":"alice"},{"name":"bo
 $[1] {"name":"bob"}
 ```
 
-The return value of `Call` must match the declared `Result` type: `*Value` for `ValueType`, `bool` for `LogicalType`, `NodeList` for `NodesType` (`ValueType` and `NodesType` may also return `nil`). Otherwise it panics with a descriptive message. `Register` copies the `Function` it is given.
+`Call` must return the declared type: `*Value` for `ValueType`, `bool` for `LogicalType`, or `NodeList` for `NodesType`. `ValueType` and `NodesType` also accept `nil`; for `ValueType`, this means Nothing, not JSON null. A type mismatch panics. `Register` validates and copies the function.
 
-### The Value model
+### Value model
 
-`*jsonpath.Value` is an immutable JSON value:
+`*jsonpath.Value` preserves object member order and number text. `Array` and `Object` copy their input slices; `ValueOf` converts Go values into JSON values.
 
-- It keeps the original order of object members and the original text of numbers.
-- It implements `MarshalJSONTo` / `UnmarshalJSONFrom` of `encoding/json/v2`. Unmarshaling only writes into a zero `Value`; otherwise it returns `ErrNotZeroValue`.
-- `Array` and `Object` copy the slices they are given. Any Go value can be converted with `jsonpath.ValueOf(x)`.
+`Value` implements `MarshalJSONTo` and `UnmarshalJSONFrom` for `encoding/json/v2`. Unmarshaling requires a zero `Value`; otherwise it returns `ErrNotZeroValue`.
 
 ## How streaming works
 
-A streamed query is split into a **streamed prefix** of segments and a **remaining part** that runs in memory. The prefix works directly on the token stream: values that do not match are skipped with `SkipValue` and never materialized. When the prefix ends, each selected value is decoded into a `*Value` and the remaining segments are evaluated on it.
+A query uses a **streamed prefix** to navigate the token stream and skip unrelated values with `SkipValue`. Remaining segments run on decoded values. Filters and buffered selectors may also evaluate part of the prefix in memory.
 
-`Path.StreamPrefix()` returns the number of streamed segments and the total number of segments. If the two are equal, the document is never parsed as a whole, but memory is not necessarily proportional to the results only: with a multi-selector, a value that matches before an earlier selector is decoded and kept until its turn, and the window of a negative index or bound also takes memory. How each segment is handled:
+`Path.StreamPrefix()` reports the streamable and total segment counts. It describes query capabilities, not a memory bound: selected values, filter candidates and buffered values may still need decoding, and selecting `$` requires the whole value.
 
 | Segment | Handling |
 | --- | --- |
-| `.name`, `['name']`, `*`, index `[3]`, multi-selectors `[0,1]` `['b','a']` `[-1,0]` | Streamed; parts that do not match are skipped. A multi-selector emits in selector order: a value that matches early but comes later in the order is fully decoded and kept until its turn |
-| Positive-step slices `[1:10:2]`, `[-3:]`, `[:-1]`, `[1:-1:2]` | Streamed. A negative bound needs the array length, so only the window of elements it can reach is kept. For a negative start the window holds raw text and only the selected elements are decoded once the array has been read; for a negative end the window is mostly results and holds decoded values |
-| Negative index `[-1]` | Same as a negative start: the tail of the array is kept as raw text and only the selected element is decoded at the end |
-| Filter `[?...]` (referring to `@` only) | Candidates are streamed and only the current element is parsed. Only members that the filter and the following segments refer to by name are decoded, the rest are skipped. With `..`, `*`, a slice, a use of `@` as a whole, or a filter in the last segment, the whole candidate is parsed |
-| `..`, negative-step slices `[::-1]`, multi-selectors mixed with wildcard / slice / filter | Only the current subtree is parsed into memory, then the remaining segments run on it |
-| A filter that refers to `$` | The whole document is parsed into memory |
+| Names, wildcards and non-negative indexes | Stream directly; skip unrelated values |
+| Multi-selectors such as `[0,1]`, `['b','a']`, `[-1,0]` | Preserve selector order; buffer early matches until their turn |
+| Positive-step slices such as `[1:10:2]` | Stream selected elements |
+| Negative indexes and slice starts, such as `[-1]`, `[-3:]` | Keep a tail window of raw values; resolve positions at the end of the array |
+| Negative slice ends, such as `[:-1]`, `[1:-1:2]` | Buffer a trailing window; emit eligible results as later elements arrive |
+| Filters using only `@` | Evaluate candidates one at a time; decode only needed top-level object members when possible |
+| Descendants `..`, negative-step slices, or mixed wildcard/slice/filter selectors | Decode the current subtree and evaluate the rest in memory |
+| Filters referring to `$` | Decode the whole document |
 
-The benefit is largest when the prefix can be skipped by streaming (for example `$.a.b[*].c`, `$[0].name`, `$['b','a'].c`). Filters parse candidates one by one, and everything after `..` is parsed into memory as a subtree, so for these the gain is only that unrelated siblings are not parsed, which is less than a pure projection. Negative indexes and bounds need the whole array before the result is known, so they cannot stop early; their memory depends on the window size and the size of the elements in it, not on the length of the array.
+Projections such as `$.a.b[*].c` benefit most from skipping unrelated values. Filters may need whole candidates; descendants may need whole subtrees. Tail-window memory depends on the window size and element sizes, and a large window can cover the entire array.
 
-### Comparison with other implementations
+Documents larger than memory can be queried when the input is streamed and the selected values, candidates, subtrees and buffers fit in memory. Retaining results adds to that cost.
 
-| | This library `Stream` | gjson | ojg / theory / ajson / PaesslerAG |
-| --- | --- | --- | --- |
-| Input | `io.Reader`, queried as it is read | Whole `[]byte` / `string` must be in memory | Must be decoded into a tree first |
-| Extra memory | O(matched results + kept values) | O(1) (results alias the buffer) | O(whole document) |
-| Documents larger than memory | Yes | No | No |
-| Full RFC 9535 syntax | Yes | No (own syntax, no `$..`) | Yes |
-| NormalizedPath / Pointer per result | Yes (`StreamValues` turns it off) | No (byte offset `Index` only) | Not all |
-| Stop reading early | Yes | Yes (but the document is already in memory) | No (document already read) |
+Stopping `Stream` early leaves the unread input unvalidated. `StreamDecoder` instead attempts to skip the rest of the current value; check the next decoder read for errors.
 
 ## Performance
 
-Decoding is almost always the dominant cost. For a 2.25 MiB document of 20000 objects, `ParseJSON` takes about 22 ms, while a single query takes only 0.7 to 2.1 ms. The numbers below come from `go test -bench` (see `bench_test.go`) and measure the query only, on an already parsed document:
+Measured on **2026-11-16** using revision `2f2e16f` plus the AsaiYusuke adapter:
 
-```text
-$.items[*].id   Query 2.1 ms / 111 allocs / 3.7 MB  ->  QueryValues 0.7 ms / 21 allocs / 761 KB
-```
-
-Streaming gain (`BenchmarkFilter`, query `$.items[?@.price == 99].id`): `ParseJSON` followed by `Query` takes 22 ms / 10.9 MB, `Stream` only 13 ms / 3.5 MB, and the gap widens as the document grows.
-
-Raw text paths (`BenchmarkRaw`):
-
-```text
-$.items[*]                QueryJSON 13.0 ms / 138k allocs  ->  QueryJSONRaw 5.6 ms / 43 allocs
-                          StreamValues 12.8 ms / 3.4 MB    ->  StreamRaw 5.9 ms / 9.6 KB
-$.skip (one large array)  QueryJSON 15.5 ms / 7.2 MB       ->  QueryJSONRaw 3.9 ms / 1.5 KB
-```
-
-Results depend on the hardware; run `go test -bench . -benchmem` to reproduce them on your machine.
+- **Environment**: Intel Core i7-10700 (8 cores / 16 threads), Go 1.27.1, windows/amd64, `GOMAXPROCS=16`.
+- **Method**: 52 cases run serially with `-benchtime=1s -count=8`; each metric is the median of eight samples. Time spread `(max - min) / median` was 3.3%–27.4%; small differences are not reliable rankings.
+- **Input**: 1,444,702 bytes (1.38 MiB), containing two arrays of 20000 objects each and a scalar `target`. Input generation is not timed.
+- **Metrics**: `B/op` is cumulative heap allocation per operation, not peak memory; `allocs/op` is the allocation count.
 
 ### Comparison with similar libraries
 
-The comparison code lives in [`benchmarks/`](benchmarks), a separate module so that the other libraries are not dependencies of this one. The document is 2.25 MiB and holds two arrays of 20000 objects each. Every case first checks that all libraries select the same number of nodes.
+[`benchmarks/`](benchmarks) is a separate module, keeping comparison dependencies out of this library. Each case checks the expected result count, not values or order.
 
-Environment: Intel i7-10700, Go 1.27.1, windows/amd64; median of `-count 8`, with a spread of 3% to 15%. Versions: ojg v1.28.9, theory/jsonpath v0.12.3, PaesslerAG/jsonpath v0.1.1. PaesslerAG does not implement RFC 9535, so the filter is rewritten in its syntax (`?(@.price == 99)`).
+Versions: AsaiYusuke/jsonpath/v2 **v2.2.0**, ojg v1.28.9, theory/jsonpath v0.12.3, PaesslerAG/jsonpath v0.1.1. AsaiYusuke, ojg and PaesslerAG use the parenthesized filter `?(@.price == 99)`.
 
-**End to end**: from `[]byte` to results, including decoding. Time / memory:
+The tables use these four scenarios. Row order is for presentation, not a performance ranking:
 
-| Query | This library `StreamValues` | This library `StreamRaw` | This library `ParseJSON`+`QueryValues` | ojg | theory | PaesslerAG |
-| --- | --- | --- | --- | --- | --- | --- |
-| `$.items[*].id` (20000 results) | 9.6 ms / 1.0 MiB | **7.4 ms / 9 KiB** | 15.4 ms / 11 MiB | 21.6 ms / 22 MiB | 64.6 ms / 24 MiB | 68.6 ms / 25 MiB |
-| `$.items[?@.price == 99].id` (200 results) | **14.1 ms / 3.5 MiB** | 15.9 ms / 3.5 MiB | 22.5 ms / 10 MiB | 23.7 ms / 19 MiB | 82.0 ms / 23 MiB | 72.8 ms / 24 MiB |
-| `$.target` (1 result) | **6.4 ms / 9 KiB** | 6.6 ms / 9 KiB | 18.0 ms / 10 MiB | 20.9 ms / 18 MiB | 66.9 ms / 22 MiB | 68.5 ms / 22 MiB |
-| `$..id` (40000 results) | 26.2 ms / 10.5 MiB | 26.7 ms / 10.5 MiB | **19.9 ms / 12 MiB** | 31.7 ms / 26 MiB | 84.6 ms / 31 MiB | 191 ms / 104 MiB |
+| Scenario | Query | Results |
+| --- | --- | --- |
+| Projection | `$.items[*].id` | 20000 |
+| Filter | `$.items[?@.price == 99].id` | 200 |
+| Single | `$.target` | 1 |
+| Descendant | `$..id` | 40000 |
 
-**Query only**: the document is already decoded, only the query is timed. Time / allocations:
+#### End to end
 
-| Query | This library `QueryValues` | This library `Query` | ojg | theory | PaesslerAG |
-| --- | --- | --- | --- | --- | --- |
-| `$.items[*].id` | **0.57 ms / 21** | 1.66 ms / 111 | 1.54 ms / 36 | 1.78 ms / 40k | 5.09 ms / 100k |
-| `$.items[?@.price == 99].id` | **0.47 ms / 9** | **0.45 ms / 21** | 1.79 ms / 20k | 2.02 ms / 60k | 5.22 ms / 80k |
-| `$.target` | 54 ns / 1 | **43 ns / 1** | 400 ns / 2 | 110 ns / 4 | 1155 ns / 18 |
-| `$..id` | **2.7 ms / 24** | 6.4 ms / 196 | 9.8 ms / 120k | 14.4 ms / 280k | 112 ms / 3M |
+From `[]byte` to results, including decoding. Each cell is time / allocated bytes (`B/op`):
 
-Conclusions and caveats:
+| Implementation | Projection | Filter | Single | Descendant |
+| --- | --- | --- | --- | --- |
+| This library `StreamValues` | 9.39 ms / 2.15 MiB | 12.51 ms / 2.70 MiB | 5.74 ms / 10.70 KiB | 25.45 ms / 8.83 MiB |
+| This library `StreamRaw` | 7.08 ms / 10.59 KiB | 11.35 ms / 2.70 MiB | 5.75 ms / 10.59 KiB | 25.52 ms / 8.83 MiB |
+| This library `ParseJSON` + `QueryValues` | 13.60 ms / 9.54 MiB | 14.27 ms / 8.82 MiB | 14.11 ms / 8.82 MiB | 19.13 ms / 10.42 MiB |
+| ojg | 21.61 ms / 21.61 MiB | 21.54 ms / 18.75 MiB | 18.69 ms / 18.32 MiB | 32.88 ms / 26.29 MiB |
+| theory | 63.96 ms / 23.76 MiB | 63.23 ms / 23.45 MiB | 58.70 ms / 22.21 MiB | 87.46 ms / 31.13 MiB |
+| AsaiYusuke | 59.58 ms / 23.99 MiB | 63.15 ms / 22.54 MiB | 61.18 ms / 22.21 MiB | 69.78 ms / 25.04 MiB |
+| PaesslerAG | 66.38 ms / 25.39 MiB | 68.55 ms / 24.32 MiB | 58.03 ms / 22.21 MiB | 176.89 ms / 104.23 MiB |
 
-- When the document is read once and few results are selected, streaming is clearly ahead in both time and memory (memory is one to three orders of magnitude lower than ojg and theory).
-- Streaming is not always the fastest: after `$..id` the subtree is parsed into memory, and an in-memory `ParseJSON` + `QueryValues` is faster (19.9 ms vs 26.2 ms); streaming only keeps its advantage in memory.
-- In the query-only table, `Query` (which tracks NormalizedPath / Pointer) is on par with ojg and theory on `$.items[*].id` and has no advantage there. It also uses more memory (3.5 MiB) than theory (1.5 MiB) and ojg (3.0 MiB). Use `QueryValues` when only values are needed.
-- The libraries use different decoders (this library uses `jsontext`, theory and PaesslerAG use `encoding/json`, ojg has its own parser), so the end-to-end numbers reflect the whole pipeline, not the evaluation engine alone. The query-only table removes the decoding difference.
-- Only one document shape was tested. With small documents (a few KB) the relative advantage of streaming is smaller.
+#### Query only
 
-## Differences from the specification
+Decoding is excluded. Each cell is time / allocation count (`allocs/op`); median counts can be fractional. PaesslerAG also parses the query in the timed loop (see caveats):
 
-- In I-Regexp, `^` and `$` outside a character class are treated as anchors, consistent with the CTS and with the major implementations.
-- `\p{Cn}` inside a character class is not supported, and `\p{C}` inside a character class does not match unassigned code points. Go's `unicode` package has no Cn table.
-- Filter expressions can be nested at most 1000 levels deep (parentheses, `@[?...]` inside a filter and function arguments each count as one level); beyond that `Parse` returns a `*SyntaxError`. RFC 9535 sets no limit, but without one a malicious query could exhaust the stack and crash the process.
-- An I-Regexp is limited like Go's `regexp`: at most 1000 nested groups and at most 1000 in a quantifier (`a{1000}` is accepted, `a{1001}` is not). RFC 9485 sets no limits, but the pattern is translated to Go's syntax, so a pattern beyond them is rejected instead of silently never matching. Patterns come from the query *and* from the document (`match(@, @.pattern)`), so both are bounded; without the bound a deeply nested pattern would overflow the stack, which cannot be recovered.
-- A JSON number outside the range of `float64` (such as `1e400`) is reported as an error by `ParseJSON`, `ReadJSON`, `DecodeValue` and the `*JSON` query methods, instead of being silently rounded to `+Inf` (which would make two different numbers compare equal). RFC 9535 Section 2.1 requires an indication of overflow. A number that underflows to zero (`1e-400`) is accepted, as IEEE 754 arithmetic rounds it.
+| Implementation | Projection | Filter | Single | Descendant |
+| --- | --- | --- | --- | --- |
+| This library `QueryValues` | 0.55 ms / 21 | 0.41 ms / 9 | 47.89 ns / 1 | 2.48 ms / 24 |
+| This library `Query` | 1.58 ms / 109 | 0.41 ms / 19 | 26.88 ns / 1 | 5.87 ms / 194 |
+| AsaiYusuke | 0.54 ms / 1 | 0.72 ms / 2 | 54.92 ns / 1 | 4.71 ms / 1 |
+| ojg | 1.58 ms / 36 | 1.41 ms / 20421 | 360.95 ns / 2 | 9.03 ms / 120047 |
+| theory | 1.74 ms / 40009 | 1.82 ms / 60410 | 93.82 ns / 4 | 12.81 ms / 280015 |
+| PaesslerAG | 4.66 ms / 99952 | 4.62 ms / 80766 | 1012 ns / 18 | 100.53 ms / 2999901.5 |
+
+### Findings and limitations
+
+- Streaming reduces end-to-end time and allocations for projection, filter and single-result queries in this sample. For `$.target`, it allocates about 10.6 KiB, versus 18.32 MiB for ojg and 22.21 MiB for theory.
+- Recursion can favor a decoded tree: `ParseJSON` + `QueryValues` takes 19.13 ms for `$..id`, versus 25.45 ms for `StreamValues`, which allocates less.
+- Use `QueryValues` when locations are unnecessary. In pure projection, AsaiYusuke is close in time (0.54 ms vs 0.55 ms) and allocates fewer times (1 vs 21); the timing gap is within the observed variation. Its filter and descendant queries are slower in this sample.
+- `Query` includes location tracking. Its projection allocates 3.55 MiB, versus 1.55 MiB for theory, 2.99 MiB for ojg and 320.02 KiB for AsaiYusuke.
+- End-to-end results include different decoders: `jsontext` here, `encoding/json` for AsaiYusuke, theory and PaesslerAG, and ojg's own parser. Queries are precompiled except PaesslerAG's `Get`, which parses on each iteration. AsaiYusuke uses no caller-supplied reusable result buffer.
+- Streaming consumes results without retaining them; other APIs collect slices. `StreamRaw` can also avoid result decoding. These are different output costs, not interchangeable workloads.
+- Only one in-memory input shape and size was tested. The measurements exclude file I/O and peak memory, and establish neither scaling trends nor performance on documents larger than memory.
+
+### Reproducing the results
+
+From the repository root:
+
+```bash
+cd benchmarks
+go test -mod=readonly -run "^$" -bench "^(BenchmarkEndToEnd|BenchmarkQueryOnly)$" -benchmem -benchtime=1s -count=8
+```
+
+## Specification notes and limits
+
+- **Anchors**: I-Regexp treats `^` and `$` outside character classes as anchors, consistent with the bundled CTS.
+- **Unicode classes**: inside character classes, `\p{Cn}` is unsupported and `\p{C}` excludes unassigned code points because Go has no Cn table.
+- **Filter depth**: nesting is limited to 1000 levels, counting parentheses, nested filters and function arguments. Deeper queries return `*SyntaxError` to prevent stack exhaustion.
+- **Regexp limits**: patterns allow at most 1000 nested groups and quantifier counts up to 1000, following Go's `regexp` limits. Larger patterns are rejected, whether they come from the query or the document.
+- **Numbers**: `ParseJSON`, `ReadJSON` and `DecodeValue` reject numbers outside the `float64` range, such as `1e400`. Streaming checks decoded numbers, not skipped numbers or direct raw results. Underflow to zero, such as `1e-400`, is accepted.
 
 ## Testing
 
@@ -284,15 +310,15 @@ go test -race ./...            # requires cgo
 go test -bench . -benchmem     # benchmarks
 ```
 
-`testdata/cts.json` comes from the official [JSONPath Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite); all of its cases currently pass.
+`TestCompliance` runs the bundled `testdata/cts.json` from the official [Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite). It skips if the file cannot be read. The CTS badge links to the suite; it is not a live CI status.
 
 ## Contributing
 
-Issues and pull requests are welcome:
+Issues and pull requests are welcome.
 
-1. When you find a bug or a deviation from the specification, please include a minimal reproduction (query, input document, expected and actual result).
-2. Before sending a PR, run `go vet ./...` and `go test ./...`, and add tests for new behavior.
-3. For performance changes, include before and after results of `go test -bench`.
+1. Include a minimal reproduction: query, input, expected result and actual result.
+2. Add tests for changed behavior and run `go vet ./...` and `go test ./...` before submitting.
+3. For performance changes, include before-and-after benchmarks with `-benchmem`.
 
 ## References
 

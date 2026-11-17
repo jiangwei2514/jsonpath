@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"testing"
 
+	asai "github.com/AsaiYusuke/jsonpath/v2"
 	paessler "github.com/PaesslerAG/jsonpath"
 	"github.com/jiangwei2514/jsonpath"
 	"github.com/ohler55/ojg/jp"
@@ -18,7 +19,7 @@ import (
 
 // document builds the document the benchmarks run on: two arrays of n objects
 // ("skip" is only skipped by the queries, "items" is queried) and one scalar.
-// For n = 20000 it is about 2.25 MiB.
+// For n = 20000 it is 1,444,702 bytes (about 1.38 MiB).
 func document(n int) []byte {
 	var b bytes.Buffer
 	b.WriteString(`{"skip":[`)
@@ -41,9 +42,9 @@ func document(n int) []byte {
 
 const docSize = 20000
 
-// bench is one query. The syntax differs a little between libraries (ojg and
-// PaesslerAG want parentheses around a filter), so each library has its own
-// text; all of them select the same nodes, which is checked by want.
+// bench is one query. The syntax differs a little between libraries: ojg,
+// AsaiYusuke and PaesslerAG use parentheses around a filter. AsaiYusuke uses
+// the ojg query text; want checks the number of selected nodes.
 type bench struct {
 	name    string
 	rfc     string // RFC 9535 syntax: this module and theory/jsonpath
@@ -165,6 +166,20 @@ var impls = []impl{
 			return len(x.Get(v)), nil
 		}, nil
 	}},
+	{"AsaiYusuke", func(b bench) (func([]byte) (int, error), error) {
+		p, err := asai.Parse(b.ojg)
+		if err != nil {
+			return nil, err
+		}
+		return func(data []byte) (int, error) {
+			var v any
+			if err := json.Unmarshal(data, &v); err != nil {
+				return 0, err
+			}
+			values, err := p(v)
+			return len(values), err
+		}, nil
+	}},
 	{"PaesslerAG", func(b bench) (func([]byte) (int, error), error) {
 		if b.noPaess {
 			return nil, nil
@@ -245,6 +260,10 @@ func BenchmarkQueryOnly(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
+		a, err := asai.Parse(bc.ojg)
+		if err != nil {
+			b.Fatal(err)
+		}
 		cases := []struct {
 			name string
 			run  func() int
@@ -253,6 +272,13 @@ func BenchmarkQueryOnly(b *testing.B) {
 			{"this/Query", func() int { return len(p.Query(root)) }},
 			{"theory", func() int { return len(t.Select(std)) }},
 			{"ojg", func() int { return len(x.Get(ojgDoc)) }},
+			{"AsaiYusuke", func() int {
+				values, err := a(std)
+				if err != nil {
+					b.Fatal(err)
+				}
+				return len(values)
+			}},
 		}
 		if !bc.noPaess {
 			cases = append(cases, struct {
