@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"unicode/utf8"
 	"unsafe"
@@ -356,20 +357,28 @@ func (v *Value) float() float64 {
 	return v.num()
 }
 
-// int64 returns the value of a number that is an integer representable as an
-// int64. Integers beyond the float64 precision are read from the original
-// text. It reports false for other values.
+// int64 returns the exact value of an integer number representable as an
+// int64, reading the original text even for decimal and exponent notation.
+// It reports false for other values.
 func (v *Value) int64() (int64, bool) {
 	if v == nil || v.kind != jsontext.KindNumber {
 		return 0, false
 	}
-	if i, err := strconv.ParseInt(v.str(), 10, 64); err == nil {
-		return i, true
+	s := v.str()
+	neg := s[0] == '-'
+	limit := uint64(math.MaxInt64)
+	if neg {
+		s = s[1:]
+		limit++
 	}
-	if f := v.num(); f == math.Trunc(f) && f >= -(1<<63) && f < 1<<63 {
-		return int64(f), true
+	u, ok := integerMagnitude(s, limit)
+	if !ok {
+		return 0, false
 	}
-	return 0, false
+	if neg {
+		return -int64(u), true
+	}
+	return int64(u), true
 }
 
 func (v *Value) text() string {
@@ -481,27 +490,27 @@ func (v *Value) Equal(o *Value) bool {
 	return false
 }
 
-// Convertible is the set of types supported by [Value.As].
+// Convertible is the set of scalar types supported by [Value.As].
 type Convertible interface {
 	bool | string |
 		float64 | float32 |
 		int | int8 | int16 | int32 | int64 |
-		uint | uint8 | uint16 | uint32 | uint64 |
-		*Value | []*Value | []Member
+		uint | uint8 | uint16 | uint32 | uint64
 }
 
-// As converts v to T. It reports false, returning the zero T, if v does not
-// hold a JSON value of the matching kind or the value does not fit in T:
+// As converts a scalar JSON value to T. It reports false, returning the zero T,
+// if v does not hold a JSON value of the matching kind or the value does not fit
+// in T:
 //
 //   - bool: true or false
 //   - string: a string
 //   - float64, float32: a finite number in the range of T; precision may be
 //     lost
-//   - signed and unsigned integers: an integer number in the range of T; like
-//     [Value.int64], large integers are read from the original text
-//   - *Value: any non-nil v
-//   - []*Value: the elements of an array (read-only, see [Value.Elems])
-//   - []Member: the members of an object (read-only, see [Value.Members])
+//   - signed and unsigned integers: an exact integer number in the range of T;
+//     decimal and exponent notation are supported without precision loss
+//
+// Null, arrays, objects, and nil or zero Values cannot be converted.
+// Use [Value.Elems] and [Value.Members] to access arrays and objects.
 //
 // For example:
 //
@@ -541,12 +550,6 @@ func (v *Value) As[T Convertible]() (T, bool) {
 		ok = asUnsigned(v, p)
 	case *uint64:
 		ok = asUnsigned(v, p)
-	case **Value:
-		*p, ok = v, v != nil
-	case *[]*Value:
-		*p, ok = v.Elems(), v.Kind() == jsontext.KindBeginArray
-	case *[]Member:
-		*p, ok = v.Members(), v.Kind() == jsontext.KindBeginObject
 	}
 	if !ok {
 		var zero T
@@ -578,13 +581,112 @@ func (v *Value) uint64() (uint64, bool) {
 	if v == nil || v.kind != jsontext.KindNumber {
 		return 0, false
 	}
-	if u, err := strconv.ParseUint(v.str(), 10, 64); err == nil {
-		return u, true
+	s := v.str()
+	neg := s[0] == '-'
+	if neg {
+		s = s[1:]
 	}
-	if f := v.num(); f == math.Trunc(f) && f >= 0 && f < 1<<64 {
-		return uint64(f), true
+	u, ok := integerMagnitude(s, math.MaxUint64)
+	if !ok || (neg && u != 0) {
+		return 0, false
 	}
-	return 0, false
+	return u, true
+}
+
+// integerMagnitude reads validated JSON number text without a sign and
+// reports whether its exact value is an integer at most limit.
+func integerMagnitude(s string, limit uint64) (uint64, bool) {
+	cutoff, remainder := limit/10, limit%10
+	var u uint64
+	for i := range len(s) {
+		d := uint64(s[i] - '0')
+		if d > 9 || u > cutoff || (u == cutoff && d > remainder) {
+			return decimalMagnitude(s, limit)
+		}
+		u = u*10 + d
+	}
+	return u, true
+}
+
+// decimalMagnitude handles decimal and exponent notation without allocating.
+// At most 20 significant integer digits are accumulated; any remaining
+// mantissa digits must be zeros, and the exponent is bounded by the text length.
+func decimalMagnitude(s string, limit uint64) (uint64, bool) {
+	e := strings.IndexByte(s, 'e')
+	if e < 0 {
+		e = strings.IndexByte(s, 'E')
+	}
+	mantissa := s
+	if e >= 0 {
+		mantissa = s[:e]
+	}
+	first := 0
+	for first < len(mantissa) && (mantissa[first] == '0' || mantissa[first] == '.') {
+		first++
+	}
+	if first == len(mantissa) {
+		return 0, true
+	}
+	var exp int64
+	if e >= 0 {
+		i := e + 1
+		neg := s[i] == '-'
+		if neg || s[i] == '+' {
+			i++
+		}
+		bound := int64(len(mantissa)) + 20
+		for ; i < len(s); i++ {
+			exp = exp*10 + int64(s[i]-'0')
+			if exp > bound {
+				return 0, false
+			}
+		}
+		if neg {
+			exp = -exp
+		}
+	}
+	point := strings.IndexByte(mantissa, '.')
+	digits := int64(len(mantissa) - first)
+	if point >= 0 {
+		exp -= int64(len(mantissa) - point - 1)
+		if point >= first {
+			digits--
+		}
+	}
+	width := digits + exp
+	if width <= 0 || width > 20 {
+		return 0, false
+	}
+	cutoff, remainder := limit/10, limit%10
+	var u uint64
+	i := first
+	for ; i < len(mantissa) && width > 0; i++ {
+		if i == point {
+			continue
+		}
+		d := uint64(mantissa[i] - '0')
+		if u > cutoff || (u == cutoff && d > remainder) {
+			return 0, false
+		}
+		u = u*10 + d
+		width--
+	}
+	if point >= i {
+		if tail := mantissa[i:point]; strings.Count(tail, "0") != len(tail) {
+			return 0, false
+		}
+		i = point + 1
+	}
+	if tail := mantissa[i:]; strings.Count(tail, "0") != len(tail) {
+		return 0, false
+	}
+	for ; width > 0; width-- {
+		if u > cutoff {
+			return 0, false
+		}
+		u *= 10
+	}
+	return u, true
 }
 
 // String returns the compact JSON encoding of v.

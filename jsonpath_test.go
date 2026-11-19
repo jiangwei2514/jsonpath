@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"runtime"
 	"slices"
 	"strconv"
@@ -879,8 +880,8 @@ func TestValueUnion(t *testing.T) {
 	if e := mustParseJSON(t, []byte(`[]`)).Elems(); e == nil || len(e) != 0 {
 		t.Errorf("Elems() of [] = %#v, want non-nil empty slice", e)
 	}
-	if e, ok := Array().As[[]*Value](); !ok || e == nil {
-		t.Errorf("Array().As[[]*Value]() = %#v, %v", e, ok)
+	if e := Array().Elems(); e == nil || len(e) != 0 {
+		t.Errorf("Array().Elems() = %#v, want non-nil empty slice", e)
 	}
 	if !String("").Equal(mustParseJSON(t, []byte(`""`))) || String("").Equal(String("a")) {
 		t.Error("empty string equality")
@@ -1146,36 +1147,264 @@ func TestAs(t *testing.T) {
 	u64, ok = parse(`-0`).As[uint64]()
 	check("-0.As[uint64]", u64, ok, uint64(0), true)
 
-	arr := parse(`[1,2]`)
-	if elems, ok := arr.As[[]*Value](); !ok || len(elems) != 2 {
-		t.Errorf("[1,2].As[[]*Value] = %v, %v", elems, ok)
-	}
-	if elems, ok := parse(`{}`).As[[]*Value](); ok || elems != nil {
-		t.Errorf("{}.As[[]*Value] = %v, %v", elems, ok)
-	}
-	if ms, ok := parse(`{"a":1}`).As[[]Member](); !ok || len(ms) != 1 || ms[0].Name != "a" {
-		t.Errorf(`{"a":1}.As[[]Member] = %v, %v`, ms, ok)
-	}
-	if ms, ok := arr.As[[]Member](); ok || ms != nil {
-		t.Errorf("[1,2].As[[]Member] = %v, %v", ms, ok)
-	}
-	if x, ok := arr.As[*Value](); !ok || x != arr {
-		t.Errorf("As[*Value] = %v, %v", x, ok)
-	}
-
 	// Missing members yield a nil *Value; As must handle nil receivers.
 	if f, ok := parse(`{}`).Get("price").As[float64](); ok || f != 0 {
 		t.Errorf("missing.As[float64] = %v, %v", f, ok)
 	}
-	for _, v := range []*Value{nil, new(Value)} {
-		if _, ok := v.As[*Value](); ok != (v != nil) {
-			t.Errorf("(%#v).As[*Value] ok = %v", v, ok)
+	for _, v := range []*Value{
+		nil, new(Value), Null(), Array(), Array(newInt(1)), Object(), Object(Member{"a", newInt(1)}),
+	} {
+		checkAsRejected[bool](t, v)
+		checkAsRejected[string](t, v)
+		checkAsRejected[float32](t, v)
+		checkAsRejected[float64](t, v)
+		checkAsIntegers(t, v, 0, false, 0, false)
+	}
+}
+
+func checkAsRejected[T Convertible](t *testing.T, v *Value) {
+	t.Helper()
+	var zero T
+	if got, ok := v.As[T](); ok || got != zero {
+		t.Errorf("%s.As[%T]() = %v, %v; want %v, false", v, zero, got, ok, zero)
+	}
+}
+
+func checkAsSigned[I int | int8 | int16 | int32 | int64](t *testing.T, v *Value, want int64, wantOK bool) {
+	t.Helper()
+	wantOK = wantOK && int64(I(want)) == want
+	if !wantOK {
+		want = 0
+	}
+	if got, ok := v.As[I](); int64(got) != want || ok != wantOK {
+		t.Errorf("%s.As[%T]() = %d, %v; want %d, %v", v, I(0), got, ok, want, wantOK)
+	}
+}
+
+func checkAsUnsigned[U uint | uint8 | uint16 | uint32 | uint64](t *testing.T, v *Value, want uint64, wantOK bool) {
+	t.Helper()
+	wantOK = wantOK && uint64(U(want)) == want
+	if !wantOK {
+		want = 0
+	}
+	if got, ok := v.As[U](); uint64(got) != want || ok != wantOK {
+		t.Errorf("%s.As[%T]() = %d, %v; want %d, %v", v, U(0), got, ok, want, wantOK)
+	}
+}
+
+func checkAsIntegers(t *testing.T, v *Value, i int64, iok bool, u uint64, uok bool) {
+	t.Helper()
+	checkAsSigned[int](t, v, i, iok)
+	checkAsSigned[int8](t, v, i, iok)
+	checkAsSigned[int16](t, v, i, iok)
+	checkAsSigned[int32](t, v, i, iok)
+	checkAsSigned[int64](t, v, i, iok)
+	checkAsUnsigned[uint](t, v, u, uok)
+	checkAsUnsigned[uint8](t, v, u, uok)
+	checkAsUnsigned[uint16](t, v, u, uok)
+	checkAsUnsigned[uint32](t, v, u, uok)
+	checkAsUnsigned[uint64](t, v, u, uok)
+}
+
+func checkAsBigRat(t *testing.T, v *Value, text string) {
+	t.Helper()
+	r, ok := new(big.Rat).SetString(text)
+	if !ok {
+		t.Fatalf("big.Rat cannot parse %q", text)
+	}
+	n := r.Num()
+	checkAsIntegers(t, v, n.Int64(), r.IsInt() && n.IsInt64(), n.Uint64(), r.IsInt() && n.IsUint64())
+}
+
+func TestAsIntegersAgainstBigRat(t *testing.T) {
+	for _, digits := range []string{
+		`1`, `10`, `100`, `120`, `9007199254740993`, `9223372036854775807`,
+		`9223372036854775808`, `9223372036854775809`, `18446744073709551615`,
+		`18446744073709551616`, `999999999999999999900`, `10000000000000000000001`,
+	} {
+		for point := 0; point <= len(digits); point++ {
+			mantissa := digits[:point] + "." + digits[point:]
+			if point == 0 {
+				mantissa = "0" + mantissa
+			}
+			if point == len(digits) {
+				mantissa += "0"
+			}
+			for exp := -25; exp <= 25; exp++ {
+				for _, sign := range []string{"", "-"} {
+					text := fmt.Sprintf("%s%sE%+d", sign, mantissa, exp)
+					v := mustParseJSON(t, []byte(text))
+					checkAsBigRat(t, v, text)
+				}
+			}
 		}
-		if _, ok := v.As[bool](); ok {
-			t.Errorf("(%#v).As[bool] ok = true", v)
+	}
+}
+
+func FuzzAsIntegers(f *testing.F) {
+	for _, text := range []string{
+		`0`, `-0.0e+300`, `1e-400`, `42`, `1.0000000000000000001`,
+		`4503599627370496.5`, `9007199254740993.0`, `9.007199254740993e15`,
+		`9223372036854775807.0`, `-9223372036854775809`, `0.00100e3`,
+		`18446744073709551615.0`, `184467440737095516150e-1`, `1e19`,
+	} {
+		f.Add(text)
+	}
+	f.Fuzz(func(t *testing.T, text string) {
+		if len(text) == 0 || len(text) > 256 {
+			return
 		}
-		if _, ok := v.As[int](); ok {
-			t.Errorf("(%#v).As[int] ok = true", v)
+		v, err := ParseJSON([]byte(text))
+		if err != nil || v.Kind() != jsontext.KindNumber {
+			return
+		}
+		text = v.str()
+		if e := strings.IndexAny(text, "eE"); e >= 0 {
+			exp, err := strconv.ParseInt(text[e+1:], 10, 64)
+			if err != nil || exp < -1024 || exp > 1024 {
+				return
+			}
+		}
+		checkAsBigRat(t, v, text)
+	})
+}
+
+func TestAsExactIntegers(t *testing.T) {
+	for _, tt := range []struct {
+		text string
+		i    int64
+		iok  bool
+		u    uint64
+		uok  bool
+	}{
+		{`0`, 0, true, 0, true},
+		{`-0`, 0, true, 0, true},
+		{`-0.0e+999999999999999999999999`, 0, true, 0, true},
+		{`0e-999999999999999999999999`, 0, true, 0, true},
+		{`1e0000000000000000000000000001`, 10, true, 10, true},
+		{`1e-0000000000000000000000000000`, 1, true, 1, true},
+		{`127`, 127, true, 127, true},
+		{`128`, 128, true, 128, true},
+		{`-128.0`, -128, true, 0, false},
+		{`-129`, -129, true, 0, false},
+		{`255`, 255, true, 255, true},
+		{`256`, 256, true, 256, true},
+		{`32767`, 32767, true, 32767, true},
+		{`32768`, 32768, true, 32768, true},
+		{`-32768`, -32768, true, 0, false},
+		{`-32769`, -32769, true, 0, false},
+		{`65535`, 65535, true, 65535, true},
+		{`65536`, 65536, true, 65536, true},
+		{`2147483647`, 2147483647, true, 2147483647, true},
+		{`2147483648`, 2147483648, true, 2147483648, true},
+		{`-2147483648`, -2147483648, true, 0, false},
+		{`-2147483649`, -2147483649, true, 0, false},
+		{`4294967295`, 4294967295, true, 4294967295, true},
+		{`4294967296`, 4294967296, true, 4294967296, true},
+		{`9223372036854775807`, math.MaxInt64, true, math.MaxInt64, true},
+		{`9223372036854775807.0`, math.MaxInt64, true, math.MaxInt64, true},
+		{`9.223372036854775807e18`, math.MaxInt64, true, math.MaxInt64, true},
+		{`9223372036854775808`, 0, false, 1 << 63, true},
+		{`-9223372036854775808`, math.MinInt64, true, 0, false},
+		{`-9223372036854775808.0`, math.MinInt64, true, 0, false},
+		{`-9.223372036854775808E+18`, math.MinInt64, true, 0, false},
+		{`-9223372036854775809`, 0, false, 0, false},
+		{`-9223372036854776000`, 0, false, 0, false},
+		{`-9223372036854775808.1`, 0, false, 0, false},
+		{`9007199254740993`, 9007199254740993, true, 9007199254740993, true},
+		{`9007199254740993.0`, 9007199254740993, true, 9007199254740993, true},
+		{`9.007199254740993e15`, 9007199254740993, true, 9007199254740993, true},
+		{`4503599627370496.5`, 0, false, 0, false},
+		{`1.0000000000000000001`, 0, false, 0, false},
+		{`1e-400`, 0, false, 0, false},
+		{`-1e-400`, 0, false, 0, false},
+		{`1e-999999999999999999999999`, 0, false, 0, false},
+		{`1e19`, 0, false, 10000000000000000000, true},
+		{`18446744073709551615`, 0, false, math.MaxUint64, true},
+		{`18446744073709551615.0`, 0, false, math.MaxUint64, true},
+		{`1.8446744073709551615E+19`, 0, false, math.MaxUint64, true},
+		{`184467440737095516150e-1`, 0, false, math.MaxUint64, true},
+		{`18446744073709551616`, 0, false, 0, false},
+		{`18446744073709551615.1`, 0, false, 0, false},
+		{`999999999999999999900e-2`, 0, false, 9999999999999999999, true},
+		{`1000e-3`, 1, true, 1, true},
+		{`1000e-4`, 0, false, 0, false},
+		{`0.00100e3`, 1, true, 1, true},
+		{`0.00012e5`, 12, true, 12, true},
+		{`12.00e-1`, 0, false, 0, false},
+		{`1.20e1`, 12, true, 12, true},
+		{`1e308`, 0, false, 0, false},
+	} {
+		t.Run(tt.text, func(t *testing.T) {
+			v := mustParseJSON(t, []byte(tt.text))
+			checkAsIntegers(t, v, tt.i, tt.iok, tt.u, tt.uok)
+			v, err := DecodeValue(jsontext.NewDecoder(strings.NewReader(tt.text)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkAsIntegers(t, v, tt.i, tt.iok, tt.u, tt.uok)
+		})
+	}
+}
+
+func TestAsLongNumbers(t *testing.T) {
+	zeros := strings.Repeat("0", 1<<20)
+	for _, tt := range []struct {
+		name, text string
+		want       int64
+		ok         bool
+	}{
+		{"Integer", "1." + zeros, 1, true},
+		{"Fraction", "1." + zeros + "1", 0, false},
+		{"ScaledInteger", "1" + strings.Repeat("0", 4096) + "e-4096", 1, true},
+		{"ScaledFraction", "1" + strings.Repeat("0", 4096) + "e-4097", 0, false},
+		{"TinyFraction", "0." + zeros + "1", 0, false},
+		{"Zero", "-0." + zeros + "e999999999999999999999", 0, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			v, err := ParseJSON([]byte(tt.text))
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkAsIntegers(t, v, tt.want, tt.ok, uint64(tt.want), tt.ok)
+			if allocs := testing.AllocsPerRun(10, func() {
+				v.As[int64]()
+				v.As[uint64]()
+			}); allocs != 0 {
+				t.Errorf("integer conversions allocate %g times, want zero", allocs)
+			}
+		})
+	}
+}
+
+func TestAsFloatBoundaries(t *testing.T) {
+	for _, tt := range []struct {
+		text string
+		want float32
+		ok   bool
+	}{
+		{`3.4028234663852886e38`, math.MaxFloat32, true},
+		{`-3.4028234663852886e38`, -math.MaxFloat32, true},
+		{`3.40282356e38`, math.MaxFloat32, true},
+		{`3.4028236e38`, 0, false},
+		{`-3.4028236e38`, 0, false},
+		{`1e308`, 0, false},
+		{`1.401298464324817e-45`, math.SmallestNonzeroFloat32, true},
+		{`1e-50`, 0, true},
+	} {
+		v := mustParseJSON(t, []byte(tt.text))
+		if got, ok := v.As[float32](); got != tt.want || ok != tt.ok {
+			t.Errorf("%s.As[float32]() = %g, %v; want %g, %v", tt.text, got, ok, tt.want, tt.ok)
+		}
+	}
+	for _, text := range []string{`9007199254740993`, `1.7976931348623157e308`, `-1e-400`} {
+		v := mustParseJSON(t, []byte(text))
+		want, err := strconv.ParseFloat(text, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := v.As[float64](); !ok || math.Float64bits(got) != math.Float64bits(want) {
+			t.Errorf("%s.As[float64]() = %g, %v; want %g, true", text, got, ok, want)
 		}
 	}
 }

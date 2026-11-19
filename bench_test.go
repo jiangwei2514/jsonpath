@@ -3,6 +3,7 @@ package jsonpath
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -237,6 +238,53 @@ func BenchmarkGet(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				obj.Get(name)
+			}
+		})
+	}
+}
+
+func BenchmarkAsNumber(b *testing.B) {
+	for _, tt := range []struct {
+		name, text string
+	}{
+		{"SmallInt", `42`},
+		{"MaxInt64", `9223372036854775807`},
+		{"MinInt64Overflow", `-9223372036854775809`},
+		{"MaxUint64", `18446744073709551615`},
+		{"DecimalInteger", `9007199254740993.0`},
+		{"ExponentInteger", `9.007199254740993e15`},
+		{"Fraction", `3.14`},
+		{"Underflow", `1e-400`},
+		{"Float32Overflow", `1e39`},
+		{"LongFraction", "1." + strings.Repeat("0", 1<<20) + "1"},
+		{"LongInteger", "1." + strings.Repeat("0", 1<<20)},
+	} {
+		v, err := ParseJSON([]byte(tt.text))
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(tt.name+"/Int64", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				v.As[int64]()
+			}
+		})
+		b.Run(tt.name+"/Uint64", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				v.As[uint64]()
+			}
+		})
+		b.Run(tt.name+"/Float64", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				v.As[float64]()
+			}
+		})
+		b.Run(tt.name+"/Float32", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				v.As[float32]()
 			}
 		})
 	}
