@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: local
+  GOWORK: "off"
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Go ${{ matrix.go }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        go: ["1.27.0", stable]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache-dependency-path: benchmarks/go.sum
+
+      - name: Test library
+        run: go test -mod=readonly -count=1 -timeout=10m -cover ./...
+
+      - name: Vet library
+        run: go vet -mod=readonly ./...
+
+      - name: Test benchmark module
+        working-directory: benchmarks
+        run: go test -mod=readonly -count=1 -timeout=10m ./...
+
+      - name: Vet benchmark module
+        working-directory: benchmarks
+        run: go vet -mod=readonly ./...
+
+  safety:
+    name: Race and pointer checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: benchmarks/go.sum
+
+      - name: Race detector
+        run: go test -mod=readonly -race -count=1 -timeout=10m ./...
+
+      - name: Pointer checks
+        run: go test -mod=readonly -gcflags=all=-d=checkptr=2 -count=1 -timeout=10m ./...
+
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [FuzzValue, FuzzAsIntegers]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: benchmarks/go.sum
+
+      - name: Fuzz
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+        run: go test -mod=readonly -run='^$' -fuzz="^${FUZZ_TARGET}$" -fuzztime=30s -parallel=4 -timeout=5m
+
+      - name: Upload failing fuzz inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-failures-${{ matrix.target }}
+          path: testdata/fuzz/
+          if-no-files-found: ignore
+          retention-days: 14
