@@ -145,11 +145,11 @@ func (p *parser) parseSegments() ([]*segment, error) {
 		p.skipS()
 		switch p.peek() {
 		case '[':
-			sels, err := p.parseBracketed()
+			sels, space, err := p.parseBracketed()
 			if err != nil {
 				return nil, err
 			}
-			segs = append(segs, &segment{selectors: sels})
+			segs = append(segs, &segment{selectors: sels, bracketSpace: space})
 		case '.':
 			descendant := p.pos+1 < len(p.src) && p.src[p.pos+1] == '.'
 			if descendant {
@@ -161,7 +161,7 @@ func (p *parser) parseSegments() ([]*segment, error) {
 			switch {
 			case descendant && p.peek() == '[':
 				var err error
-				if sels, err = p.parseBracketed(); err != nil {
+				if sels, _, err = p.parseBracketed(); err != nil {
 					return nil, err
 				}
 			case p.peek() == '*':
@@ -202,25 +202,30 @@ func (p *parser) parseShorthand() (string, bool) {
 }
 
 // bracketed-selection = "[" S selector *( S "," S selector ) S "]"
-func (p *parser) parseBracketed() ([]selector, error) {
+func (p *parser) parseBracketed() ([]selector, bool, error) {
 	p.pos++
 	var sels []selector
+	var space bool
 	for {
+		start := p.pos
 		p.skipS()
+		space = space || p.pos != start
 		sel, err := p.parseSelector()
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		sels = append(sels, sel)
+		start = p.pos
 		p.skipS()
+		space = space || p.pos != start
 		switch p.peek() {
 		case ',':
 			p.pos++
 		case ']':
 			p.pos++
-			return sels, nil
+			return sels, space, nil
 		default:
-			return nil, p.errorf(p.pos, "expected ',' or ']'")
+			return nil, false, p.errorf(p.pos, "expected ',' or ']'")
 		}
 	}
 }

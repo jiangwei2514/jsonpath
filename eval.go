@@ -38,7 +38,7 @@ type query struct {
 // (RFC 9535 Section 2.3.5.1).
 func isSingularQuery(segs []*segment) bool {
 	for _, s := range segs {
-		if s.descendant || len(s.selectors) != 1 {
+		if s.descendant || s.bracketSpace || len(s.selectors) != 1 {
 			return false
 		}
 		switch s.selectors[0].(type) {
@@ -429,8 +429,9 @@ func evalSegments(v *Value, segs []*segment) *Value {
 
 // segment is a child segment or a descendant segment.
 type segment struct {
-	descendant bool
-	selectors  []selector
+	descendant   bool
+	bracketSpace bool
+	selectors    []selector
 }
 
 // apply applies segment i (s) to v and passes each selected node on to

@@ -2,6 +2,7 @@ package jsonpath
 
 import (
 	"bytes"
+	"encoding/json/jsontext"
 	"fmt"
 	"strings"
 	"testing"
@@ -41,6 +42,49 @@ func BenchmarkDecode(b *testing.B) {
 			}
 		}
 	})
+}
+
+// BenchmarkDuplicateNameChecks compares the default Member-based check with
+// jsontext's check on the same valid input. Explicit false changes the checking
+// strategy, not whether duplicate names are rejected.
+func BenchmarkDuplicateNameChecks(b *testing.B) {
+	data := largeDocument(20000)
+	p := MustParse(`$..id`)
+	for _, check := range []struct {
+		name string
+		opts []jsontext.Options
+	}{
+		{"Default", nil},
+		{"Decoder", []jsontext.Options{jsontext.AllowDuplicateNames(false)}},
+	} {
+		for _, tc := range []struct {
+			name string
+			run  func() error
+		}{
+			{"ParseJSON", func() error { _, err := ParseJSON(data, check.opts...); return err }},
+			{"ReadJSON", func() error { _, err := ReadJSON(bytes.NewReader(data), check.opts...); return err }},
+			{"QueryJSON", func() error {
+				values, err := p.Values(FromJSON(data, check.opts...)).Collect()
+				if err == nil && len(values) != 40000 {
+					return fmt.Errorf("selected %d values, want 40000", len(values))
+				}
+				return err
+			}},
+		} {
+			b.Run(tc.name+"/"+check.name, func(b *testing.B) {
+				if err := tc.run(); err != nil {
+					b.Fatal(err)
+				}
+				b.SetBytes(int64(len(data)))
+				b.ReportAllocs()
+				for b.Loop() {
+					if err := tc.run(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
 }
 
 // BenchmarkQuery compares the cost of tracking node locations (Query) with

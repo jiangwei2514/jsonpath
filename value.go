@@ -422,6 +422,8 @@ func Array(elems ...*Value) *Value {
 }
 
 // Object returns a JSON object. members is copied; nil values become null.
+// It panics if a member name is not valid UTF-8 or there are more than
+// [math.MaxUint32] members. Names are never normalized.
 // If names are duplicated, lookups return the first matching member.
 func Object(members ...Member) *Value {
 	if len(members) == 0 {
@@ -429,6 +431,9 @@ func Object(members ...Member) *Value {
 	}
 	v, ms := newObject(len(members))
 	for i, m := range members {
+		if !utf8.ValidString(m.Name) {
+			panic("jsonpath: object member name is not valid UTF-8")
+		}
 		if m.Value == nil {
 			m.Value = nullValue
 		}
@@ -983,30 +988,22 @@ func DecodeValue(dec *jsontext.Decoder) (*Value, error) {
 	return decodeValue(dec, false, false)
 }
 
-// newDecoder returns a decoder for a single JSON text read from r, and whether
-// the value decoder must reject duplicate object member names itself.
-//
-// jsontext remembers the names of every object it tokenizes in order to
-// detect duplicates, which costs about 15% of a parse (measured on a 2.25 MiB
-// document of 20000 objects), while matching the names of the decoded
-// [Member]s is nearly free: they are already copied out of the token stream,
-// and the comparison usually fails on the length. That is only done for the
-// default options, since opts may allow duplicate names or otherwise change
-// the decoding, in which case the check stays in jsontext.
-func newDecoder(r io.Reader, opts []jsontext.Options) (dec *jsontext.Decoder, checkNames bool) {
+// newDecoder leaves duplicate name checking to the value decoder only with
+// default options. The decoded Members already hold the names, so checking
+// those avoids maintaining a second set of names in jsontext. Explicit options
+// keep jsontext's checks and semantics, including allowing duplicate names.
+func newDecoder(r io.Reader, opts []jsontext.Options) (*jsontext.Decoder, bool) {
 	if len(opts) == 0 {
 		return jsontext.NewDecoder(r, jsontext.AllowDuplicateNames(true)), true
 	}
 	return jsontext.NewDecoder(r, opts...), false
 }
 
-// decodeValue reads a single JSON value from dec, rejecting duplicate object
-// member names if checkNames is set; see newDecoder. buffered reports that dec
-// reads from a byte slice, see valueDecoder.value.
+// decodeValue reads a single JSON value from dec. checkNames enables the check
+// delegated by newDecoder. buffered reports that dec reads from a byte slice,
+// see valueDecoder.value.
 func decodeValue(dec *jsontext.Decoder, checkNames, buffered bool) (*Value, error) {
-	var d valueDecoder
-	d.checkNames = checkNames
-	d.buffered = buffered
+	d := valueDecoder{checkNames: checkNames, buffered: buffered}
 	return d.decode(dec)
 }
 
@@ -1044,9 +1041,7 @@ const maxTextSlab = 16 << 10
 // entries of the shared stacks are cleared so that a reused decoder does not
 // keep earlier values alive.
 type valueDecoder struct {
-	// checkNames reports that duplicate object member names must be rejected
-	// here, because the decoder was created with jsontext's check turned off;
-	// see newDecoder.
+	// checkNames is only set when newDecoder delegates duplicate detection.
 	checkNames bool
 	// buffered reports that the decoder reads from a byte slice, so that a
 	// value can be read as text without holding it in memory twice, see
@@ -1120,8 +1115,8 @@ func (d *valueDecoder) leaf() *Value {
 //
 // With a buffered decoder, the value is read as text with ReadValue, which
 // validates it with a byte scan and aliases the input, and is then decoded
-// from that text by rawValue without any further check. That is faster than
-// reading it token by token: the bookkeeping of every token costs more than
+// from that text by rawValue, including any delegated name check. That is faster
+// than reading it token by token: the bookkeeping of every token costs more than
 // the scan, and every string token is copied into a string of its own. On a
 // stream, ReadValue would have to hold the whole value in memory on top of
 // the decoded one, so it is read token by token instead.
@@ -1137,6 +1132,14 @@ func (d *valueDecoder) value(dec *jsontext.Decoder) (*Value, error) {
 		return nil, err
 	}
 	v, _, err := d.rawValue(raw, 0)
+	if err == jsontext.ErrDuplicateName {
+		// Re-scan only rejected input to obtain jsontext's full relative location.
+		_, err = jsontext.NewDecoder(bytes.NewBuffer(raw)).ReadValue()
+		if e, ok := err.(*jsontext.SyntacticError); ok {
+			e.ByteOffset += dec.InputOffset() - int64(len(raw))
+			e.JSONPointer = dec.StackPointer() + e.JSONPointer
+		}
+	}
 	return v, err
 }
 
@@ -1214,7 +1217,11 @@ func (d *valueDecoder) tokenObject(dec *jsontext.Decoder) (*Value, error) {
 		}
 		key := d.nameOf(d.unquote(q, true))
 		if d.checkNames && duplicateName(s.entries(d.members), key, &names) {
-			return nil, duplicateNameError(key)
+			return nil, &jsontext.SyntacticError{
+				ByteOffset:  dec.InputOffset() - int64(len(q)),
+				JSONPointer: dec.StackPointer(),
+				Err:         jsontext.ErrDuplicateName,
+			}
 		}
 		val, err := d.token(dec)
 		if err != nil {
@@ -1230,8 +1237,8 @@ func (d *valueDecoder) tokenObject(dec *jsontext.Decoder) (*Value, error) {
 
 // rawValue decodes the JSON value that starts at b[i], and returns it together
 // with the index right after it. b is text that a jsontext.Decoder has already
-// validated, so it is scanned without any check; the result is the value that
-// reading it token by token would give, with the decoder's options. The text
+// validated for syntax, so only any delegated name check is needed; the result
+// is the value that reading it token by token would give. The text
 // of the value is copied, so b may be reused afterwards.
 func (d *valueDecoder) rawValue(b []byte, i int) (*Value, int, error) {
 	switch b[i] {
@@ -1294,7 +1301,7 @@ func (d *valueDecoder) rawObject(b []byte, i int, names map[string]struct{}) (*V
 		}
 		key := d.nameOf(name)
 		if d.checkNames && duplicateName(s.entries(d.members), key, &seen) {
-			return nil, 0, duplicateNameError(key)
+			return nil, 0, jsontext.ErrDuplicateName
 		}
 		v, end, err := d.rawValue(b, i)
 		if err != nil {
@@ -1412,8 +1419,7 @@ func (s *stage[T]) add(spill *[]T, e T) {
 	s.n++
 }
 
-// entries returns the entries collected so far, given the shared stack that
-// add spills onto.
+// entries returns the collected entries from the local stage or shared stack.
 func (s *stage[T]) entries(spill []T) []T {
 	if s.n <= len(s.small) {
 		return s.small[:s.n]
@@ -1560,18 +1566,6 @@ func duplicateName(members []Member, key string, names *map[string]struct{}) boo
 	}
 	(*names)[key] = struct{}{}
 	return false
-}
-
-// duplicateNameError reports a duplicate object member name found by
-// [valueDecoder]. It wraps [jsontext.ErrDuplicateName] like jsontext does, but
-// the JSON pointer only holds the name: unlike jsontext, valueDecoder does not
-// track the path of the enclosing object, so for a nested object the message
-// lacks the "within" part.
-func duplicateNameError(name string) error {
-	return &jsontext.SyntacticError{
-		JSONPointer: jsontext.Pointer("").AppendToken(name),
-		Err:         jsontext.ErrDuplicateName,
-	}
 }
 
 // decodeObject reads the next JSON value from dec as an object, keeping only the

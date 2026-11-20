@@ -44,6 +44,12 @@ jobs:
       - name: Vet library
         run: go vet -mod=readonly ./...
 
+      - name: Test 32-bit library
+        env:
+          GOARCH: "386"
+          CGO_ENABLED: "0"
+        run: go test -mod=readonly -count=1 -timeout=10m ./...
+
       - name: Test benchmark module
         working-directory: benchmarks
         run: go test -mod=readonly -count=1 -timeout=10m ./...
@@ -83,7 +89,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [FuzzValue, FuzzAsIntegers]
+        target: [FuzzValue, FuzzAsIntegers, FuzzParse, FuzzIRegexp, FuzzStreamQuery]
     steps:
       - name: Checkout
         uses: actions/checkout@v7

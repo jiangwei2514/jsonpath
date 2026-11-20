@@ -5,17 +5,17 @@
 [![RFC 9535](https://img.shields.io/badge/RFC-9535-blue)](https://www.rfc-editor.org/rfc/rfc9535)
 [![CTS](https://img.shields.io/badge/CTS-suite-blue)](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite)
 
-A Go JSONPath library implementing [RFC 9535](https://www.rfc-editor.org/rfc/rfc9535), with efficient streaming queries on an `io.Reader`. Unrelated values are skipped to reduce decoding and memory allocation overhead.
+A Go JSONPath library based on [RFC 9535](https://www.rfc-editor.org/rfc/rfc9535), with efficient streaming queries on an `io.Reader`. Unrelated values are skipped to reduce decoding and memory allocation overhead. See [Important limits](#important-limits) for the standards profile, including the CTS-compatible regexp anchor behavior; passing the bundled CTS is not a claim of unrestricted RFC conformance.
 
 ## Features
 
-- **RFC 9535**: all selectors, child and descendant segments, logical and comparison operators, and the five standard functions. Passes the bundled [Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite).
+- **RFC 9535**: all selectors, child and descendant segments, logical and comparison operators, and the five standard functions. Passes the bundled [Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite), subject to the documented standards profile.
 - **Streaming**: query files, HTTP bodies and NDJSON through `encoding/json/jsontext`. Streamable queries avoid decoding unrelated values; memory use depends on selected values, candidates and buffering.
 - **Result locations**: Normalized Paths (RFC 9535 §2.7) and JSON Pointers (RFC 6901), with values-only APIs when locations are not needed.
 - **Immutable values**: `*Value` preserves object member order and number text, and supports `encoding/json/v2` marshaling.
 - **Raw JSON**: return result text for forwarding or decoding into structs.
 - **Custom functions**: extend the query language with `Parser.Register`.
-- **I-Regexp**: `match()` and `search()` support [RFC 9485](https://www.rfc-editor.org/rfc/rfc9485), using Go's `regexp` engine.
+- **I-Regexp**: `match()` and `search()` support [RFC 9485](https://www.rfc-editor.org/rfc/rfc9485) syntax and Unicode properties through Go's `regexp` engine, with the anchor behavior and resource limits documented below.
 
 ## Installation
 
@@ -24,6 +24,15 @@ Requires Go 1.27 or later (`encoding/json/jsontext` and `encoding/json/v2` are s
 ```bash
 go get github.com/jiangwei2514/jsonpath
 ```
+
+## Compatibility policy for 1.x
+
+- **Go API**: exported names, signatures and documented behavior for supported inputs remain source-compatible within 1.x. This includes result ordering, ownership, input-consumption rules and `errors.Is` classifications. Deprecated APIs remain available throughout 1.x, with replacements documented before removal in a major release.
+- **Toolchains**: the current minimum is Go 1.27. CI tests the minimum and latest stable Go releases without experimental flags. Patch releases will not raise the minimum; a minor release may raise it, with the requirement and migration impact recorded in its release notes.
+- **Platforms**: Linux/amd64 and Windows/amd64 are the primary supported targets. Other Go OS/architecture combinations are best effort; successful cross-compilation is not a runtime-test guarantee. No ABI, struct layout or `unsafe` representation is promised.
+- **Standards corrections**: fixes for incorrect results, accepted invalid queries, RFC errata or security issues may change affected behavior in patch or minor releases and will be called out in release notes. Code must not rely on behavior outside the documented standards profile.
+- **Unicode**: regexp categories follow the Unicode version in the selected Go toolchain. Category membership can change with a Go upgrade; pin the toolchain if identical Unicode-dependent results are required.
+- **Implementation details**: execution plans, the exact `Streamable()` answer, allocations, timing and error-message wording are not stability guarantees. Error locations describe the failing operation but may vary with the decoder's read strategy; use error types and `errors.Is`, not string matching.
 
 ## Quick start
 
@@ -277,6 +286,7 @@ See the [Function](https://pkg.go.dev/github.com/jiangwei2514/jsonpath#Function)
 ### Values and reuse
 
 - Values preserve object member order and number text. `Array` and `Object` copy input slices but share child values; `Int`, `Uint`, `Float` and `Number` build numbers; `ValueOf` converts Go values into JSON.
+- `Object` requires valid UTF-8 member names and panics on invalid names; it never normalizes names. Duplicate names are permitted with first-match lookup semantics, but use unique names for unambiguous node locations. JSON decoding rejects invalid UTF-8 and duplicate names by default; `jsontext.AllowInvalidUTF8(true)` explicitly enables replacement of malformed UTF-8.
 - Values and the internal slices returned by `Elems` and `Members` are read-only. Query results may share values with the input tree. Use `Null()` for JSON null; a nil `*Value` means a missing value.
 - Create reusable paths with `Parse` or `MustParse`; they can be queried concurrently against immutable values. Do not share Reader/Decoder inputs concurrently.
 
@@ -325,16 +335,16 @@ Documents larger than memory can be queried when selected values, candidates, su
 
 These tables are a historical snapshot, not a live ranking. Streaming consumes results without retaining them, while other APIs collect them; measurements exclude file I/O and peak memory. See the details below before comparing implementations.
 
-Table labels show the current `Source` and `Results` calls: `p` is a compiled path, `r` is an `io.Reader`, and `v` is a decoded `*Value`. Historical benchmark identifiers are retained internally to read saved results. The figures below have not been remeasured for this API refactor and are not v1.0.0 performance measurements; they do not establish performance equivalence between the measured revision and the current implementation.
+Table labels show the `Source` and `Results` calls: `p` is a compiled path, `r` is an `io.Reader`, and `v` is a decoded `*Value`. Historical benchmark identifiers are retained internally to read saved results. The figures apply only to the revision recorded below, not to a tagged v1.0.0 release. Changes after that revision, including the release-hardening fixes, have not been remeasured; the tables do not establish performance equivalence with the current working tree.
 
 <details>
 <summary>Measurement environment, library versions and scenarios</summary>
 
 <!-- BEGIN BENCHMARK METADATA -->
-Measured on **2026-11-20** using revision `f602ca5` with uncommitted working-tree changes:
+Measured on **2026-11-20** using revision `7c77dc7`:
 
 - **Environment**: Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz, go1.27.0, windows/amd64, `GOMAXPROCS=16`.
-- **Method**: 52 cases run serially with `-benchtime=1s -count=8`; each metric is the median of 8 samples. Time spread `(max - min) / median` was 1.9%–49.3%; small differences are not reliable rankings.
+- **Method**: 52 cases run serially with `-benchtime=1s -count=8`; each metric is the median of 8 samples. Time spread `(max - min) / median` was 0.9%–32.6%; small differences are not reliable rankings.
 <!-- END BENCHMARK METADATA -->
 
 - **Input**: 1,444,702 bytes (1.38 MiB), containing two arrays of 20000 objects each and a scalar `target`. Input generation is not timed.
@@ -342,7 +352,7 @@ Measured on **2026-11-20** using revision `f602ca5` with uncommitted working-tre
 
 ### Comparison with similar libraries
 
-[`benchmarks/`](benchmarks) is a separate module, keeping comparison dependencies out of this library. Each case checks the expected result count, not values or order.
+[`benchmarks/`](benchmarks) is a separate module, keeping comparison dependencies out of this library. The current tooling and `TestBenchmarkResults` check counts, selected integer values and projection/filter order outside the timed loops. Descendant results are compared as multisets with duplicates, because map-backed libraries may traverse object members in different orders. The historical snapshot below predates this strengthened value validation.
 
 <!-- BEGIN BENCHMARK VERSIONS -->
 Versions: AsaiYusuke/jsonpath/v2 v2.2.0, ojg v1.28.9, theory/jsonpath v0.12.3, PaesslerAG/jsonpath v0.1.1.
@@ -368,13 +378,13 @@ From `[]byte` to results, including decoding. Each cell is time / allocated byte
 <!-- BEGIN BENCHMARK END-TO-END -->
 | Implementation | Projection | Filter | Single | Descendant |
 | --- | --- | --- | --- | --- |
-| This library `p.Values(FromReader(r)).All()` | 9.28 ms / 2.15 MiB | 10.92 ms / 2.70 MiB | 5.61 ms / 10.70 KiB | 20.60 ms / 8.83 MiB |
-| This library `p.Raw(FromReader(r)).All()` | 7.02 ms / 10.59 KiB | 11.11 ms / 2.70 MiB | 5.35 ms / 10.59 KiB | 20.65 ms / 8.83 MiB |
-| This library `ParseJSON` + `p.Values(FromValue(v)).Collect()` | 13.49 ms / 9.54 MiB | 13.57 ms / 8.82 MiB | 13.05 ms / 8.82 MiB | 14.99 ms / 10.42 MiB |
-| ojg | 20.63 ms / 21.59 MiB | 20.29 ms / 18.75 MiB | 18.10 ms / 18.32 MiB | 27.54 ms / 26.23 MiB |
-| theory | 59.77 ms / 23.76 MiB | 60.68 ms / 23.46 MiB | 57.82 ms / 22.21 MiB | 70.96 ms / 31.13 MiB |
-| AsaiYusuke | 59.03 ms / 24.03 MiB | 58.44 ms / 22.54 MiB | 58.06 ms / 22.21 MiB | 63.77 ms / 25.29 MiB |
-| PaesslerAG | 61.95 ms / 25.39 MiB | 62.59 ms / 24.32 MiB | 58.00 ms / 22.21 MiB | 158.94 ms / 104.23 MiB |
+| This library `p.Values(FromReader(r)).All()` | 9.09 ms / 2.15 MiB | 10.95 ms / 2.70 MiB | 5.13 ms / 10.82 KiB | 19.71 ms / 8.83 MiB |
+| This library `p.Raw(FromReader(r)).All()` | 6.94 ms / 10.73 KiB | 10.74 ms / 2.70 MiB | 5.11 ms / 10.73 KiB | 20.29 ms / 8.83 MiB |
+| This library `ParseJSON` + `p.Values(FromValue(v)).Collect()` | 13.50 ms / 9.54 MiB | 13.04 ms / 8.82 MiB | 12.40 ms / 8.82 MiB | 14.93 ms / 10.42 MiB |
+| ojg | 19.26 ms / 21.59 MiB | 19.44 ms / 18.74 MiB | 17.39 ms / 18.32 MiB | 26.47 ms / 26.28 MiB |
+| theory | 57.16 ms / 23.76 MiB | 57.66 ms / 23.45 MiB | 55.43 ms / 22.21 MiB | 67.67 ms / 31.13 MiB |
+| AsaiYusuke | 56.75 ms / 23.96 MiB | 56.26 ms / 22.54 MiB | 54.88 ms / 22.21 MiB | 60.64 ms / 25.26 MiB |
+| PaesslerAG | 60.19 ms / 25.39 MiB | 59.81 ms / 24.32 MiB | 55.82 ms / 22.21 MiB | 152.48 ms / 104.23 MiB |
 <!-- END BENCHMARK END-TO-END -->
 
 <details>
@@ -387,12 +397,12 @@ Decoding is excluded. Each cell is time / allocation count (`allocs/op`); median
 <!-- BEGIN BENCHMARK QUERY-ONLY -->
 | Implementation | Projection | Filter | Single | Descendant |
 | --- | --- | --- | --- | --- |
-| This library `p.Values(FromValue(v)).Collect()` | 473.93 µs / 21 | 371.90 µs / 9 | 22.27 ns / 1 | 2.27 ms / 24 |
-| This library `p.Nodes(FromValue(v)).Collect()` | 1.45 ms / 109 | 381.88 µs / 19 | 26.41 ns / 1 | 5.88 ms / 194 |
-| AsaiYusuke | 484.13 µs / 1 | 704.04 µs / 2 | 53.03 ns / 1 | 4.47 ms / 1 |
-| ojg | 1.46 ms / 36 | 1.32 ms / 20421 | 337.20 ns / 2 | 9.20 ms / 120047 |
-| theory | 1.45 ms / 40009 | 1.72 ms / 60410 | 94.65 ns / 4 | 13.31 ms / 280015 |
-| PaesslerAG | 4.40 ms / 99952 | 4.66 ms / 80766 | 1.01 µs / 18 | 105.23 ms / 2999903 |
+| This library `p.Values(FromValue(v)).Collect()` | 463.89 µs / 21 | 338.59 µs / 9 | 22.26 ns / 1 | 2.12 ms / 24 |
+| This library `p.Nodes(FromValue(v)).Collect()` | 1.39 ms / 109 | 349.76 µs / 19 | 25.84 ns / 1 | 5.52 ms / 191 |
+| AsaiYusuke | 423.36 µs / 1 | 607.11 µs / 2 | 47.60 ns / 1 | 4.17 ms / 1 |
+| ojg | 1.32 ms / 36 | 1.24 ms / 20421 | 319.75 ns / 2 | 8.48 ms / 120047 |
+| theory | 1.35 ms / 40009 | 1.60 ms / 60410 | 86.09 ns / 4 | 11.91 ms / 280015 |
+| PaesslerAG | 4.13 ms / 99952 | 4.24 ms / 80766 | 957.05 ns / 18 | 94.30 ms / 2999901 |
 <!-- END BENCHMARK QUERY-ONLY -->
 
 ### Findings and limitations
@@ -421,14 +431,16 @@ To regenerate the performance tables, run `go run ./cmd/benchreadme` from `bench
 
 - **Numbers**: comparisons and `Equal` use `float64`; distinct large integers may compare equal, even though `As[int64]` can convert their original text exactly. Decoding rejects overflow such as `1e400` with `ErrNumberOutOfRange` but accepts underflow to zero. Streaming range-checks decoded numbers, not skipped numbers or direct raw results.
 - **Errors**: `FromJSON` and `FromReader` reject trailing input when the document is fully consumed; early stopping follows the [source-specific validation rules](#validation-and-early-stopping). `FromDecoder` consumes only the next value, allowing consecutive documents. Use `errors.Is` and `errors.As` to identify errors.
+- **Duplicate names**: default `ParseJSON` and `ReadJSON` check names already stored in decoded members rather than maintaining a second name set in `jsontext`. Duplicate errors include the full JSON Pointer and the repeated name's byte offset. Byte-slice input is re-scanned for that diagnostic only after a duplicate is found; Reader input obtains the location from its decoder without re-reading or retaining the whole document. Explicit decoding options leave name checking to `jsontext`.
 
 <details>
 <summary>RFC and parser limits</summary>
 
-- **Anchors**: I-Regexp treats `^` and `$` outside character classes as anchors, consistent with the bundled CTS.
-- **Unicode classes**: inside character classes, `\p{Cn}` is unsupported and `\p{C}` excludes unassigned code points because Go has no Cn table.
+- **Anchors**: for compatibility with the bundled CTS, `^` and `$` outside character classes are anchors. This intentionally differs from strict RFC 9485 I-Regexp, where those characters are literals; use `\^` and `[$]` for literal matching. This is a standards-profile deviation, not a resource limit.
+- **Unicode classes**: `\p{Cn}`, `\P{Cn}`, `\p{C}` and their complements work both inside and outside character classes, including unions and negated classes. They use the Unicode category tables in the selected Go toolchain; `C` includes unassigned code points.
+- **Singular queries**: RFC 9535 singular-query syntax does not allow whitespace immediately inside name/index brackets. `$[ 0 ]` is a valid general query but `IsSingular()` is false; in a filter, `@[ 0 ] == 1` is rejected. Use `@[0] == 1`, or explicitly convert with `value(@[ 0 ])`.
 - **Filter depth**: nesting is limited to 1000 levels, counting parentheses, nested filters and function arguments. Deeper queries return `*SyntaxError` to prevent stack exhaustion.
-- **Regexp limits**: patterns allow at most 1000 nested groups and quantifier counts up to 1000, following Go's `regexp` limits. Larger patterns are rejected, whether they come from the query or the document.
+- **Regexp limits**: patterns allow at most 1000 nested groups and quantifier counts up to 1000, following Go's `regexp` limits, including limits on compositions of repetitions. Zero-padded counts such as `{01}` are accepted and normalized. Invalid or resource-limited patterns make `match()` and `search()` return false, whether the pattern comes from the query or the document; they are not JSONPath syntax errors.
 
 </details>
 
@@ -437,10 +449,20 @@ To regenerate the performance tables, run `go run ./cmd/benchreadme` from `bench
 ```bash
 go test ./...
 go test -race ./...            # requires cgo
-go test -bench . -benchmem     # benchmarks
+go test -gcflags=all=-d=checkptr=2 ./...
+go test -bench . -benchmem     # library benchmarks
+go test -run '^$' -fuzz '^FuzzParse$' -fuzztime=30s
+go test -run '^$' -fuzz '^FuzzIRegexp$' -fuzztime=30s
+go test -run '^$' -fuzz '^FuzzStreamQuery$' -fuzztime=30s
 ```
 
 `TestCompliance` runs the bundled `testdata/cts/cts.json` from the official [Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite). It fails if the file cannot be read. The CTS badge links to the suite; it is not a live CI status.
+
+CI runs the minimum and latest stable Go versions on Linux and Windows, including 32-bit tests, plus race/pointer checks and all five fuzz targets. In addition to `FuzzValue` and `FuzzAsIntegers`, `FuzzParse` mutates query text, `FuzzIRegexp` checks constant/dynamic patterns, and `FuzzStreamQuery` jointly mutates queries, documents and reader chunk sizes. The streaming fuzz compares bounded result prefixes and verifies the decoder position after completion or early stopping; its input/result caps are test resource bounds, not library limits.
+
+From `benchmarks/`, also run `go test ./...` to validate all compared implementations' selected values and the README generator. Benchmark correctness checks run outside timed loops.
+
+The library's `BenchmarkDuplicateNameChecks` compares default member-based checking with explicit `jsontext.AllowDuplicateNames(false)` on the same input, covering byte-slice parsing, Reader parsing and a JSON query requiring a decoded tree. Use repeated `-benchmem` runs to evaluate the tradeoff rather than assuming either strategy is performance-neutral.
 
 ## Contributing
 

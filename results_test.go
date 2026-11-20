@@ -14,6 +14,139 @@ import (
 	"testing/iotest"
 )
 
+func checkDuplicateNameError(t *testing.T, err error, want *jsontext.SyntacticError) {
+	t.Helper()
+	var got *jsontext.SyntacticError
+	if !errors.Is(err, jsontext.ErrDuplicateName) || !errors.As(err, &got) {
+		t.Fatalf("error = %v, want duplicate-name *jsontext.SyntacticError", err)
+	}
+	if got.JSONPointer != want.JSONPointer || got.ByteOffset != want.ByteOffset {
+		t.Errorf("duplicate location = %q at %d, want %q at %d", got.JSONPointer, got.ByteOffset, want.JSONPointer, want.ByteOffset)
+	}
+}
+
+func checkDuplicateNameResults[T Node | *Value | jsontext.Value](t *testing.T, makeResults func() Results[T], want *jsontext.SyntacticError) {
+	t.Helper()
+	_, err := makeResults().Collect()
+	checkDuplicateNameError(t, err, want)
+	_, err = makeResults().One()
+	checkDuplicateNameError(t, err, want)
+	_, _, err = makeResults().First()
+	checkDuplicateNameError(t, err, want)
+	var allErr error
+	for _, err := range makeResults().All() {
+		if err != nil {
+			allErr = err
+		}
+	}
+	checkDuplicateNameError(t, allErr, want)
+}
+
+func TestDuplicateNameLocations(t *testing.T) {
+	for _, tc := range []struct {
+		doc, pointer string
+	}{
+		{`{"outer":{"x":1,"x":2}}`, "/outer/x"},
+		{`{"outer":[{"x":1,"x":2}]}`, "/outer/0/x"},
+		{`{"~/":{"a/b":1,"a\u002fb":2}}`, "/~0~1/a~1b"},
+		{`{"outer":[` + wideObject(68, true) + `]}`, "/outer/0/k0"},
+		{" \n\t{\"previous\":0,\"é/~\":[0,{\"x\":1,\"\\u0078\":2}]}", "/é~1~0/1/x"},
+		{`{"previous":"` + strings.Repeat("z", 8192) + `","outer":[{"a/b":1,"a\u002fb":2}]}`, "/outer/0/a~1b"},
+		{`{"outer":{"\u0000":1,"\u0000":2}}`, "/outer/\x00"},
+		{`{"outer":{"":1,"":2}}`, "/outer/"},
+	} {
+		t.Run(tc.pointer, func(t *testing.T) {
+			data := []byte(tc.doc)
+			_, err := jsontext.NewDecoder(bytes.NewReader(data)).ReadValue()
+			var want *jsontext.SyntacticError
+			if !errors.As(err, &want) || want.JSONPointer != jsontext.Pointer(tc.pointer) || want.ByteOffset <= 0 {
+				t.Fatalf("reference duplicate error = %v", err)
+			}
+			for _, opts := range [][]jsontext.Options{nil, {jsontext.AllowDuplicateNames(false)}, {jsontext.AllowInvalidUTF8(true)}} {
+				_, err := ParseJSON(data, opts...)
+				checkDuplicateNameError(t, err, want)
+				_, err = ReadJSON(bytes.NewReader(data), opts...)
+				checkDuplicateNameError(t, err, want)
+				_, err = ReadJSON(iotest.OneByteReader(bytes.NewReader(data)), opts...)
+				checkDuplicateNameError(t, err, want)
+				_, err = DecodeValue(jsontext.NewDecoder(iotest.OneByteReader(bytes.NewReader(data)), opts...))
+				checkDuplicateNameError(t, err, want)
+				p := MustParse(`$`)
+				for _, source := range []struct {
+					name string
+					make func() Source
+				}{
+					{"JSON", func() Source { return FromJSON(data, opts...) }},
+					{"Reader", func() Source { return FromReader(bytes.NewReader(data), opts...) }},
+					{"Decoder", func() Source { return FromDecoder(jsontext.NewDecoder(bytes.NewReader(data), opts...)) }},
+					{"OneByteReader", func() Source { return FromReader(iotest.OneByteReader(bytes.NewReader(data)), opts...) }},
+				} {
+					t.Run(source.name, func(t *testing.T) {
+						checkDuplicateNameResults(t, func() Results[Node] { return p.Nodes(source.make()) }, want)
+						checkDuplicateNameResults(t, func() Results[*Value] { return p.Values(source.make()) }, want)
+						checkDuplicateNameResults(t, func() Results[jsontext.Value] { return p.Raw(source.make()) }, want)
+					})
+				}
+			}
+		})
+	}
+}
+
+func TestDuplicateNameBufferedLocations(t *testing.T) {
+	for _, tc := range []struct {
+		name, doc      string
+		values, tokens int
+	}{
+		{"Nested", " \n{\"before\":\"é\",\"~/\":[true,{\"outer\":{\"x\":1,\"\\u0078\":2}}],\"tail\":3}", 0, 6},
+		{"Consecutive", "{\"before\":1} \n {\"outer\":{\"x\":1,\"x\":2}}", 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefix := func(dec *jsontext.Decoder) {
+				for range tc.values {
+					if _, err := dec.ReadValue(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for range tc.tokens {
+					if _, err := dec.ReadToken(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			ref := jsontext.NewDecoder(strings.NewReader(tc.doc))
+			prefix(ref)
+			_, err := ref.ReadValue()
+			var want *jsontext.SyntacticError
+			if !errors.As(err, &want) || !errors.Is(err, jsontext.ErrDuplicateName) {
+				t.Fatalf("reference error = %v", err)
+			}
+			dec, checkNames := newDecoder(bytes.NewBufferString(tc.doc), nil)
+			if !checkNames {
+				t.Fatal("default decoder did not delegate duplicate name checking")
+			}
+			prefix(dec)
+			_, err = decodeValue(dec, checkNames, true)
+			checkDuplicateNameError(t, err, want)
+		})
+	}
+}
+
+func TestReadJSONDuplicateStopsAtName(t *testing.T) {
+	prefix := `{"outer":{"x":1,"x"`
+	data := []byte(prefix + `:"` + strings.Repeat("z", 8192) + `"}}`)
+	_, err := jsontext.NewDecoder(bytes.NewReader(data)).ReadValue()
+	var want *jsontext.SyntacticError
+	if !errors.As(err, &want) || !errors.Is(err, jsontext.ErrDuplicateName) {
+		t.Fatalf("reference error = %v", err)
+	}
+	r := &countingReader{r: iotest.OneByteReader(bytes.NewReader(data))}
+	_, err = ReadJSON(r)
+	checkDuplicateNameError(t, err, want)
+	if r.n > len(prefix)+1 {
+		t.Fatalf("ReadJSON read %d bytes after detecting a duplicate at %d", r.n, len(prefix))
+	}
+}
+
 func resultText[T Node | *Value | jsontext.Value](t *testing.T, result T) string {
 	t.Helper()
 	switch v := any(result).(type) {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -114,6 +115,48 @@ func TestQueryValuesSingular(t *testing.T) {
 	}
 }
 
+func TestSingularQueryWhitespace(t *testing.T) {
+	for _, query := range []string{`$`, `$ [0]`, `$['a b']`, `$['a\tb']`, `$ .a [0]`, `$[-1]`} {
+		if !MustParse(query).IsSingular() {
+			t.Errorf("%q is not singular", query)
+		}
+	}
+	for _, space := range []string{" ", "\t", "\r", "\n"} {
+		for _, selector := range []string{"0", "-1", "'x'", `"a b"`} {
+			for _, segment := range []string{"[" + space + selector + "]", "[" + selector + space + "]"} {
+				query := "$" + segment
+				p := MustParse(query)
+				if p.IsSingular() {
+					t.Errorf("%q is singular despite bracket whitespace", query)
+				}
+				for _, root := range []*Value{Array(Int(1)), Object(Member{"x", Int(1)}, Member{"a b", Int(2)})} {
+					checkResultMatrix(t, p, []byte(root.String()), root)
+				}
+				for _, invalid := range []string{
+					"$[?@" + segment + " == 1]",
+					"$[?1 == @" + segment + "]",
+					"$[?length(@" + segment + ") == 1]",
+				} {
+					var se *SyntaxError
+					if _, err := Parse(invalid); !errors.As(err, &se) {
+						t.Errorf("Parse(%q) = %v, want *SyntaxError", invalid, err)
+					}
+				}
+				for _, valid := range []string{
+					"$[?@" + segment + "]",
+					"$[?count(@" + segment + ") == 1]",
+					"$[?value(@" + segment + ") == 1]",
+					"$[?@[?@" + segment + "] && @[0] == 1]",
+				} {
+					if _, err := Parse(valid); err != nil {
+						t.Errorf("Parse(%q): %v", valid, err)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestLocations(t *testing.T) {
 	doc, _ := ParseJSON([]byte(`{"a":[{"x'\\y\u0001/~":1}]}`))
 	nodes := mustNodes(MustParse(`$.a[0].*`).Nodes(FromValue(doc)).Collect())
@@ -211,16 +254,63 @@ func TestStaticLocations(t *testing.T) {
 	}
 }
 
+func TestObjectUTF8Names(t *testing.T) {
+	for _, name := range []string{"\xff", "a\xffb", "\xc0\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80"} {
+		t.Run(fmt.Sprintf("%x", name), func(t *testing.T) {
+			func() {
+				defer func() {
+					if recover() == nil {
+						t.Error("Object accepted an invalid UTF-8 member name")
+					}
+				}()
+				Object(Member{name, Int(1)}, Member{"\ufffd", Int(2)})
+			}()
+			data := []byte("{\"" + name + "\":1}")
+			for _, parse := range []func([]byte, ...jsontext.Options) (*Value, error){
+				ParseJSON,
+				func(data []byte, opts ...jsontext.Options) (*Value, error) {
+					return ReadJSON(bytes.NewReader(data), opts...)
+				},
+			} {
+				if _, err := parse(data); err == nil {
+					t.Error("default decoding accepted an invalid UTF-8 name")
+				}
+				root, err := parse(data, jsontext.AllowInvalidUTF8(true))
+				if err != nil {
+					t.Fatal(err)
+				}
+				n := mustNodes(MustParse(`$.*`).Nodes(FromValue(root)).Collect())[0]
+				if !utf8.ValidString(n.NormalizedPath()) || !utf8.ValidString(string(n.Pointer())) {
+					t.Error("permissive decoding produced an invalid location")
+				}
+				selected := mustNodes(MustParse(n.NormalizedPath()).Nodes(FromValue(root)).Collect())
+				if len(selected) != 1 || selected[0].Value != n.Value || selected[0].Pointer() != n.Pointer() {
+					t.Error("normalized location does not reselect its node")
+				}
+			}
+		})
+	}
+}
+
 // TestPaths checks NormalizedPath and Pointer for names that need escaping and
 // for deeply nested nodes, against the direct construction of the same paths.
 func TestPaths(t *testing.T) {
 	names := []string{
 		"", "a", "a b", "it's", `a\b`, `a"b`, "a\tb", "a\nb", "a\rb", "a\bb", "a\fb",
 		"a\x00b", "a\x1fb", "~", "/", "~/", "a~b/c", "héllo", "日本語", "𝄞",
-		"\xff", "a\xffb", "\ufffd",
+		"\ufffd", "a\ufffdb", "\u0378", "\U0010ffff",
 	}
 	for _, name := range names {
-		n := mustNodes(MustParse(`$.*`).Nodes(FromValue(Object(Member{name, newInt(1)}))).Collect())[0]
+		root := Object(Member{name, newInt(1)})
+		n := mustNodes(MustParse(`$.*`).Nodes(FromValue(root)).Collect())[0]
+		p, err := Parse(n.NormalizedPath())
+		if err != nil {
+			t.Fatalf("NormalizedPath(%q) is not parseable: %v", name, err)
+		}
+		selected := mustNodes(p.Nodes(FromValue(root)).Collect())
+		if len(selected) != 1 || selected[0].Value != n.Value || selected[0].Pointer() != n.Pointer() {
+			t.Fatalf("NormalizedPath(%q) does not reselect its node", name)
+		}
 		if got, want := n.NormalizedPath(), referencePath(n.loc); got != want {
 			t.Errorf("NormalizedPath(%q) = %q, want %q", name, got, want)
 		}
@@ -773,6 +863,9 @@ func TestIRegexp(t *testing.T) {
 		{`b`, "abc", false, true},
 		{`(ab|cd)+`, "abcdab", true, true},
 		{`\.`, "x", true, false},
+		{`\^`, "^", true, true},
+		{`[$]`, "$", true, true},
+		{`\^[$]`, "^$", true, true},
 	}
 	for _, tt := range tests {
 		re, err := compileIRegexp(tt.pattern, tt.full)
@@ -793,6 +886,74 @@ func TestIRegexp(t *testing.T) {
 		re, err := compileIRegexp(pat, true)
 		if err != nil || !re.MatchString(strings.Repeat("a", 1000)) {
 			t.Errorf("compileIRegexp(%s) = %v, %v", pat, re, err)
+		}
+	}
+}
+
+func TestIRegexpQueryRegressions(t *testing.T) {
+	inputs := []string{"", "a", "aa", "aaa", "a{01}", "xay", "abab", "\u0378", "a\u0378", "\n", "\ue000", "\U0010ffff", strings.Repeat("a", 1000)}
+	for _, tt := range []struct {
+		pattern, canonical string
+	}{
+		{`a{01}`, `a{1}`},
+		{`a{000}`, `a{0}`},
+		{`a{1,02}`, `a{1,2}`},
+		{`a{00,02}`, `a{0,2}`},
+		{`a{001,}`, `a{1,}`},
+		{`(ab){02}`, `(ab){2}`},
+		{`a{00001000}`, `a{1000}`},
+		{`a{00001000,}`, `a{1000,}`},
+		{`\p{Cn}`, `\p{Cn}`},
+		{`[\p{Cn}]`, `\p{Cn}`},
+		{`[a\p{Cn}]`, `[a\p{Cn}]`},
+		{`[\p{Cn}a]`, `[\p{Cn}a]`},
+		{`[^\p{Cn}]`, `\P{Cn}`},
+		{`[\P{Cn}]`, `\P{Cn}`},
+		{`[^\P{Cn}]`, `\p{Cn}`},
+		{`\p{C}`, `\p{C}`},
+		{`[\p{C}]`, `\p{C}`},
+		{`[\P{C}]`, `\P{C}`},
+		{`[\p{Cn}\P{Cn}]`, `[\p{Cn}\P{Cn}]`},
+	} {
+		for _, full := range []bool{true, false} {
+			name, pattern := "search", "(?:"+tt.canonical+")"
+			if full {
+				name, pattern = "match", `\A(?:`+tt.canonical+`)\z`
+			}
+			t.Run(name+"/"+tt.pattern, func(t *testing.T) {
+				ref := regexp.MustCompile(pattern)
+				re, err := compileIRegexp(tt.pattern, full)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var values, objects, want []*Value
+				for _, input := range inputs {
+					v := String(input)
+					values = append(values, v)
+					objects = append(objects, Object(Member{"s", v}, Member{"p", String(tt.pattern)}))
+					matched := ref.MatchString(input)
+					if got := re.MatchString(input); got != matched {
+						t.Errorf("%q on %q = %t, want %t", tt.pattern, input, got, matched)
+					}
+					if matched {
+						want = append(want, v)
+					}
+				}
+				for _, tc := range []struct {
+					query string
+					root  *Value
+				}{
+					{fmt.Sprintf("$[?%s(@, %s)]", name, strconv.Quote(tt.pattern)), Array(values...)},
+					{fmt.Sprintf("$[?%s(@.s, @.p)].s", name), Array(objects...)},
+				} {
+					p := MustParse(tc.query)
+					got := mustResult(p.Values(FromValue(tc.root)).Collect())
+					if !Array(got...).Equal(Array(want...)) {
+						t.Fatalf("%s = %v, want %v", tc.query, got, want)
+					}
+					checkResultMatrix(t, p, []byte(tc.root.String()), tc.root)
+				}
+			})
 		}
 	}
 }
@@ -821,6 +982,87 @@ func TestIRegexpNesting(t *testing.T) {
 	if got := mustResult(MustParse(`$[?match(@.s, @.p)]`).Values(FromValue(mustParseJSON(t, []byte(doc)))).Collect()); len(got) != 0 {
 		t.Fatalf("match with an over-deep document pattern selected %d nodes, want 0", len(got))
 	}
+}
+
+func FuzzParse(f *testing.F) {
+	for _, query := range []string{
+		`$`, `$[0]`, `$[ 0 ]`, `$['a b']`, `$..*`, `$[?@[0] == 1]`, `$[?@[ 0 ] == 1]`,
+		`$[?length(@[ 'x' ]) == 1]`, `$[?count(@[ 'x' ]) == 1]`, `$[?match(@, 'a{01}')]`,
+		`$[?match(@, '[\\p{Cn}]')]`, `$[`, `$[?(`, `$.\ufffd`, "$\xff", "",
+	} {
+		f.Add(query)
+	}
+	f.Fuzz(func(t *testing.T, query string) {
+		if len(query) > 4096 {
+			t.Skip()
+		}
+		p, err := Parse(query)
+		if err != nil {
+			var se *SyntaxError
+			if !errors.As(err, &se) || se.Query != query || se.Offset < 0 || se.Offset > len(query) {
+				t.Fatalf("Parse(%q) returned an invalid syntax error: %v", query, err)
+			}
+			return
+		}
+		if p == nil || p.String() != query {
+			t.Fatalf("Parse(%q) did not preserve the query", query)
+		}
+		if p.IsSingular() {
+			root := Object(Member{"a", Array(Int(1), Int(2))}, Member{"x", String("a")})
+			got := mustResult(p.Values(FromValue(root)).Collect())
+			if len(got) > 1 {
+				t.Fatalf("singular query %q selected %d nodes", query, len(got))
+			}
+		}
+	})
+}
+
+func FuzzIRegexp(f *testing.F) {
+	for _, tc := range []struct{ pattern, input string }{
+		{`a{01}`, "a"}, {`a{01}`, "a{01}"}, {`a{00,02}`, "aa"}, {`a{001,}`, "aaa"},
+		{`[\p{Cn}]`, "\u0378"}, {`[^\p{Cn}]`, "a"}, {`[a\P{Cn}]`, "\n"},
+		{`\p{C}`, "\u0378"}, {`a.c`, "a\nc"}, {`^a$`, "a"}, {`[a-z]+`, "abc"}, {`[`, ""},
+	} {
+		f.Add(tc.pattern, tc.input)
+	}
+	f.Fuzz(func(t *testing.T, pattern, input string) {
+		if len(pattern) > 512 || len(input) > 2048 || !utf8.ValidString(pattern) || !utf8.ValidString(input) {
+			t.Skip()
+		}
+		quoted, err := json.Marshal(pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fullMatch, searchMatch bool
+		for _, full := range []bool{true, false} {
+			name := "search"
+			if full {
+				name = "match"
+			}
+			re, err := compileIRegexp(pattern, full)
+			matched := err == nil && re.MatchString(input)
+			if full {
+				fullMatch = matched
+			} else {
+				searchMatch = matched
+			}
+			for _, tc := range []struct {
+				query string
+				root  *Value
+			}{
+				{fmt.Sprintf("$[?%s(@, %s)]", name, quoted), Array(String(input))},
+				{fmt.Sprintf("$[?%s(@.s, @.p)]", name), Array(Object(Member{"s", String(input)}, Member{"p", String(pattern)}))},
+			} {
+				got := mustResult(MustParse(tc.query).Values(FromValue(tc.root)).Collect())
+				if (len(got) == 1) != matched {
+					t.Fatalf("%s on %q selected %d nodes, want match=%t", tc.query, input, len(got), matched)
+				}
+			}
+		}
+		if fullMatch && !searchMatch {
+			t.Fatalf("pattern %q matches all of %q but search fails", pattern, input)
+		}
+	})
 }
 
 func TestValueJSON(t *testing.T) {
@@ -878,8 +1120,7 @@ func TestParseJSONDoesNotModifyInput(t *testing.T) {
 }
 
 // wideObject returns an object of n members named k0, k1, ... . With dup, the
-// name of the last member repeats the first one, which exercises both the scan
-// and the map that duplicateName uses.
+// name of the last member repeats the first one.
 func wideObject(n int, dup bool) string {
 	var b strings.Builder
 	b.WriteByte('{')
@@ -897,8 +1138,6 @@ func wideObject(n int, dup bool) string {
 	return b.String()
 }
 
-// TestParseJSONDuplicateNames covers the duplicate name check that ParseJSON
-// and ReadJSON do themselves instead of leaving it to jsontext, see newDecoder.
 func TestParseJSONDuplicateNames(t *testing.T) {
 	for _, tt := range []struct {
 		doc string
@@ -906,15 +1145,15 @@ func TestParseJSONDuplicateNames(t *testing.T) {
 	}{
 		{`{"a":1,"a":2}`, true},
 		{`{"a":1,"b":2}`, false},
-		{`{"a":{"b":1,"b":2}}`, true},                // nested object
-		{`{"a":1,"\u0061":2}`, true},                 // the same name once unquoted
-		{`{"a":1,"A":2}`, false},                     // names are case sensitive
-		{`[{"a":1,"a":2}]`, true},                    // inside an array
-		{`{"a":1,"a":{}}`, true},                     // before the value is read
-		{wideObject(dupNameThreshold, true), true},   // last member scanned
-		{wideObject(dupNameThreshold, false), false}, // no map yet
-		{wideObject(dupNameThreshold+4, true), true}, // duplicate found in the map
-		{wideObject(dupNameThreshold+4, false), false},
+		{`{"a":{"b":1,"b":2}}`, true},
+		{`{"a":1,"\u0061":2}`, true},
+		{`{"a":1,"A":2}`, false},
+		{`[{"a":1,"a":2}]`, true},
+		{`{"a":1,"a":{}}`, true},
+		{wideObject(64, true), true},
+		{wideObject(64, false), false},
+		{wideObject(68, true), true},
+		{wideObject(68, false), false},
 	} {
 		for _, parse := range []struct {
 			name string
@@ -931,20 +1170,20 @@ func TestParseJSONDuplicateNames(t *testing.T) {
 		if tt.dup {
 			continue
 		}
-		// Any option leaves the check to jsontext, which must accept a
-		// valid document on that path too.
 		if _, err := ParseJSON([]byte(tt.doc), jsontext.AllowInvalidUTF8(true)); err != nil {
 			t.Errorf("ParseJSON(%.40q) with options: %v", tt.doc, err)
 		}
 	}
-	if _, err := ParseJSON([]byte(`{"a":1,"a":2}`), jsontext.AllowDuplicateNames(true)); err != nil {
-		t.Errorf("ParseJSON with AllowDuplicateNames: %v", err)
-	}
-	// At the top level the error reads like jsontext's; nested objects lack
-	// the "within" path, see duplicateNameError.
-	_, err := ParseJSON([]byte(`{"a":1,"a":2}`))
-	if err == nil || err.Error() != `jsontext: duplicate object member name "a"` {
-		t.Errorf("duplicate name error = %v", err)
+	for _, parse := range []func([]byte, ...jsontext.Options) (*Value, error){
+		ParseJSON,
+		func(data []byte, opts ...jsontext.Options) (*Value, error) {
+			return ReadJSON(bytes.NewReader(data), opts...)
+		},
+	} {
+		v, err := parse([]byte(`{"a":1,"a":2}`), jsontext.AllowDuplicateNames(true))
+		if err != nil || v.Len() != 2 || v.Get("a").String() != "1" {
+			t.Errorf("with AllowDuplicateNames: value=%v, error=%v", v, err)
+		}
 	}
 }
 

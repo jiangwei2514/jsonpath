@@ -1,5 +1,9 @@
-// Package jsonpath implements JSONPath as specified in RFC 9535
-// (https://www.rfc-editor.org/rfc/rfc9535).
+// Package jsonpath provides JSONPath queries based on RFC 9535
+// (https://www.rfc-editor.org/rfc/rfc9535) and passes the bundled Compliance
+// Test Suite. Its standards profile includes float64 number comparisons and
+// bounded filter and regexp nesting. For compatibility with that suite, regexp
+// ^ and $ outside character classes are anchors, rather than literal characters
+// as in strict RFC 9485 I-Regexp. See the README's Important limits section.
 //
 // JSON text is decoded and encoded with the standard library package
 // encoding/json/jsontext (Go 1.27+). Decoded documents are

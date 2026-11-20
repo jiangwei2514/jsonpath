@@ -3,6 +3,7 @@ package jsonpath
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -13,18 +14,9 @@ import (
 //   - "." matches any character except LF and CR: [^\n\r]
 //   - "^" and "$" outside character classes are anchors at the start and end
 //     of the input (matching the JSONPath Compliance Test Suite)
-//   - \p{Cn} and \p{C} include unassigned code points, which Go does not
-//     provide a table for; they are expressed as complements of the assigned
-//     categories. \p{Cn} is not supported inside character class expressions,
-//     and \p{C} there does not cover unassigned code points.
+//   - Unicode properties, including Cn, use Go's Unicode category tables
 //   - group nesting and quantifier bounds are limited to what Go's regexp
 //     accepts; see maxRegexpNesting and maxRegexpQuantifier.
-
-// assignedCategories lists the general categories of assigned code points.
-const (
-	assignedNonOther = `\p{L}\p{M}\p{N}\p{P}\p{S}\p{Z}`
-	assignedAll      = assignedNonOther + `\p{Cc}\p{Cf}\p{Co}\p{Cs}`
-)
 
 var iregexpCategories = map[string]bool{
 	"L": true, "Ll": true, "Lm": true, "Lo": true, "Lt": true, "Lu": true,
@@ -147,11 +139,11 @@ func (t *reTranslator) piece() error {
 		if !ok {
 			return t.errorf("quantifier %s out of range", lo)
 		}
-		t.out.WriteString("{" + lo)
+		t.out.WriteString("{" + strconv.Itoa(l))
 		if r, _ := t.peek(); r == ',' {
 			t.pos++
 			hi := t.digits()
-			t.out.WriteString("," + hi)
+			t.out.WriteByte(',')
 			if hi != "" {
 				h, ok := quantifierValue(hi)
 				if !ok {
@@ -160,6 +152,7 @@ func (t *reTranslator) piece() error {
 				if h < l {
 					return t.errorf("invalid quantifier range")
 				}
+				t.out.WriteString(strconv.Itoa(h))
 			}
 		}
 		if r, _ := t.peek(); r != '}' {
@@ -217,7 +210,7 @@ func (t *reTranslator) atom() error {
 			if err != nil {
 				return err
 			}
-			t.out.WriteString(propertyOutsideClass(name, neg))
+			t.out.WriteString(regexpProperty(name, neg))
 			return nil
 		}
 		v, ok := singleCharEsc(r)
@@ -294,38 +287,11 @@ func (t *reTranslator) property() (name string, neg bool, err error) {
 	return name, neg, nil
 }
 
-func propertyOutsideClass(name string, neg bool) string {
-	switch name {
-	case "Cn":
-		if neg {
-			return "[" + assignedAll + "]"
-		}
-		return "[^" + assignedAll + "]"
-	case "C":
-		if neg {
-			return "[" + assignedNonOther + "]"
-		}
-		return "[^" + assignedNonOther + "]"
-	}
+func regexpProperty(name string, neg bool) string {
 	if neg {
 		return `\P{` + name + `}`
 	}
 	return `\p{` + name + `}`
-}
-
-func (t *reTranslator) propertyInsideClass(name string, neg bool) (string, error) {
-	switch {
-	case name == "Cn" && neg:
-		return assignedAll, nil
-	case name == "C" && neg:
-		return assignedNonOther, nil
-	case name == "Cn":
-		return "", t.errorf(`\p{Cn} inside a character class is not supported`)
-	}
-	if neg {
-		return `\P{` + name + `}`, nil
-	}
-	return `\p{` + name + `}`, nil
 }
 
 // class parses
@@ -361,11 +327,7 @@ func (t *reTranslator) class() error {
 			if err != nil {
 				return err
 			}
-			s, err := t.propertyInsideClass(name, neg)
-			if err != nil {
-				return err
-			}
-			t.out.WriteString(s)
+			t.out.WriteString(regexpProperty(name, neg))
 			first = false
 			continue
 		}

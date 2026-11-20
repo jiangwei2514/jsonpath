@@ -1143,6 +1143,107 @@ func (g streamGen) query() string {
 	return b.String()
 }
 
+type fuzzChunkReader struct {
+	r     io.Reader
+	chunk int
+}
+
+func (r *fuzzChunkReader) Read(p []byte) (int, error) {
+	if len(p) > r.chunk {
+		p = p[:r.chunk]
+	}
+	return r.r.Read(p)
+}
+
+func fuzzResultPrefix[T Node | *Value | jsontext.Value](t *testing.T, r Results[T]) []T {
+	t.Helper()
+	var got []T
+	for v, err := range r.All() {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if raw, ok := any(v).(jsontext.Value); ok {
+			v = any(jsontext.Value(bytes.Clone(raw))).(T)
+		}
+		got = append(got, v)
+		if len(got) == 256 {
+			break
+		}
+	}
+	return got
+}
+
+func FuzzStreamQuery(f *testing.F) {
+	for _, tc := range []struct{ query, doc string }{
+		{`$`, `{"a":[1,2,3],"b":true}`},
+		{`$.a[-2:]`, `{"a":[1,2,3,4],"tail":{"x":1}}`},
+		{`$.a[-1,0,2,0]`, `{"a":[1,2,3,4]}`},
+		{`$.a[ : : -1 ]`, `{"a":[1,2,3,4]}`},
+		{`$..*`, `{"a":[{"x":1},{"x":2}],"b":{"x":3}}`},
+		{`$.a[?@.x == $.target].x`, `{"a":[{"x":1},{"x":2}],"target":2}`},
+		{`$.items[?match(@.s, @.p)].s`, `{"items":[{"s":"a","p":"a{01}"},{"s":"\u0378","p":"[\\p{Cn}]"}]}`},
+	} {
+		f.Add(tc.query, []byte(tc.doc), uint8(1))
+	}
+	r := rand.New(rand.NewPCG(2026, 100))
+	g := streamGen{r: r}
+	for range 30 {
+		f.Add(g.query(), []byte(g.doc(3)), uint8(1+r.IntN(64)))
+	}
+	f.Fuzz(func(t *testing.T, query string, data []byte, chunk uint8) {
+		if len(query) > 512 || len(data) > 4096 {
+			t.Skip()
+		}
+		p, err := Parse(query)
+		if err != nil {
+			return
+		}
+		root, err := ParseJSON(data)
+		if err != nil {
+			return
+		}
+		reader := func() io.Reader { return &fuzzChunkReader{r: bytes.NewReader(data), chunk: 1 + int(chunk)%64} }
+		want := fuzzResultPrefix(t, p.Nodes(FromValue(root)))
+		for _, source := range []struct {
+			name string
+			make func() Source
+		}{
+			{"JSON", func() Source { return FromJSON(data) }},
+			{"Reader", func() Source { return FromReader(reader()) }},
+			{"Decoder", func() Source { return FromDecoder(jsontext.NewDecoder(reader())) }},
+		} {
+			got := fuzzResultPrefix(t, p.Nodes(source.make()))
+			if len(got) != len(want) {
+				t.Fatalf("%s/%s returned %d nodes, want %d", query, source.name, len(got), len(want))
+			}
+			for i, n := range got {
+				if !n.Value.Equal(want[i].Value) || n.NormalizedPath() != want[i].NormalizedPath() || n.Pointer() != want[i].Pointer() {
+					t.Fatalf("%s/%s node %d differs from in-memory evaluation", query, source.name, i)
+				}
+			}
+			values := fuzzResultPrefix(t, p.Values(source.make()))
+			if !Array(values...).Equal(Array(nodeValues(want)...)) {
+				t.Fatalf("%s/%s values differ from in-memory evaluation", query, source.name)
+			}
+			raw := fuzzResultPrefix(t, p.Raw(source.make()))
+			if len(raw) != len(want) {
+				t.Fatalf("%s/%s returned %d raw values, want %d", query, source.name, len(raw), len(want))
+			}
+			for i, v := range raw {
+				if !mustParseJSON(t, v).Equal(want[i].Value) {
+					t.Fatalf("%s/%s raw value %d differs from in-memory evaluation", query, source.name, i)
+				}
+			}
+		}
+		dec := jsontext.NewDecoder(&fuzzChunkReader{r: io.MultiReader(bytes.NewReader(data), strings.NewReader(` {"next":1}`)), chunk: 1 + int(chunk)%64})
+		fuzzResultPrefix(t, p.Nodes(FromDecoder(dec)))
+		next, err := DecodeValue(dec)
+		if err != nil || !next.Equal(Object(Member{"next", Int(1)})) {
+			t.Fatalf("%s left the decoder at the wrong position: %v, %v", query, next, err)
+		}
+	})
+}
+
 // TestStreamDifferential compares streaming with in-memory evaluation on
 // random documents and queries: the full result, the results before stopping
 // early (and the position of the decoder after it), and the results before a
