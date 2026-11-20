@@ -965,6 +965,9 @@ func TestValueUnion(t *testing.T) {
 func FuzzValue(f *testing.F) {
 	for _, s := range []string{
 		`null`, `true`, `0`, `-1.5e300`, `""`, `"a\u00e9\n"`, `[]`, `{}`,
+		`1e400`, `-1e400`, `[[1e309]]`, `{"a":1e400}`,
+		`1.7976931348623157e308`, `1e-400`, `-1e-400`,
+		`1e400 0`, `[1e400,]`, `{"a":1e400,"a":2}`,
 		`[1,[2,[]],{"a":"b"}]`, `{"a":{"b":[1,2,3]},"c":"d","e":[{"f":1}]}`,
 		`{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"j":10}`,
 	} {
@@ -976,7 +979,7 @@ func FuzzValue(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		v, err := ParseJSON(data)
-		if valid := jsontext.Value(data).IsValid(); (err == nil) != valid {
+		if valid := jsontext.Value(data).IsValid(); (err == nil) != valid && !errors.Is(err, errNumberOutOfRange) {
 			t.Fatalf("ParseJSON error = %v, IsValid = %v", err, valid)
 		}
 		if err != nil {
