@@ -171,6 +171,19 @@ func checkResultErrors[T Node | *Value | jsontext.Value](t *testing.T, selectRes
 			}
 		})
 	}
+	for _, data := range []string{`{"a":[],"tail":}`, `{"a":[1],"tail":}`, `{"a":[1,],"tail":true}`} {
+		for _, src := range []Source{
+			FromJSON([]byte(data)),
+			FromReader(iotest.OneByteReader(strings.NewReader(data))),
+			FromDecoder(jsontext.NewDecoder(iotest.OneByteReader(strings.NewReader(data)))),
+		} {
+			v, err := selectResults(src).One()
+			var syntax *jsontext.SyntacticError
+			if !errors.As(err, &syntax) || !reflect.ValueOf(&v).Elem().IsZero() {
+				t.Fatalf("One(%s) = %v, %v; want zero and input error", data, v, err)
+			}
+		}
+	}
 	for _, data := range []string{`{"a":[1]} {}`, `{"a":[1,2]} {}`, `{"a":[] } {}`} {
 		if _, _, err := selectResults(FromJSON([]byte(data))).First(); !errors.Is(err, ErrTrailingData) {
 			t.Fatalf("First(%s): %v, want trailing input error", data, err)
@@ -247,9 +260,36 @@ func TestResultsRawRetention(t *testing.T) {
 		}
 	}
 	for _, query := range []string{`$[0]`, `$[-3]`} {
-		raw, ok, err := MustParse(query).Raw(FromJSON(data)).First()
-		if !ok || err != nil || string(raw) != first || &raw[0] != &data[1] || cap(raw) != len(raw) {
-			t.Fatalf("JSON First did not preserve borrowed text: %s, %v, %v", raw, ok, err)
+		for _, terminal := range []string{"Collect", "One", "First"} {
+			t.Run("JSON/"+query+"/"+terminal, func(t *testing.T) {
+				results := MustParse(query).Raw(FromJSON(data))
+				var raw jsontext.Value
+				switch terminal {
+				case "Collect":
+					values := mustResult(results.Collect())
+					if len(values) != 1 {
+						t.Fatalf("Collect returned %d results, want 1", len(values))
+					}
+					raw = values[0]
+				case "One":
+					raw = mustResult(results.One())
+				case "First":
+					var ok bool
+					var err error
+					raw, ok, err = results.First()
+					if !ok || err != nil {
+						t.Fatalf("First: %v, %v", ok, err)
+					}
+				}
+				if string(raw) != first || &raw[0] != &data[1] || cap(raw) != len(raw) {
+					t.Fatalf("JSON %s did not preserve borrowed text: %s", terminal, raw)
+				}
+				detached := bytes.Clone(raw)
+				detached[1] = 'F'
+				if string(raw) != first {
+					t.Fatal("cloned Raw result still shares input storage")
+				}
+			})
 		}
 	}
 }
@@ -270,11 +310,12 @@ func TestResultsSourceReuse(t *testing.T) {
 
 	dec := jsontext.NewDecoder(strings.NewReader(`[1,2] [3] []`))
 	results = p.Values(FromDecoder(dec))
+	copied := results
 	if _, ok, err := results.First(); !ok || err != nil {
 		t.Fatalf("First: %v, %v", ok, err)
 	}
-	if v, err := results.One(); err != nil || v.String() != "3" {
-		t.Fatalf("One: %v, %v", v, err)
+	if v, err := copied.One(); err != nil || v.String() != "3" {
+		t.Fatalf("copied One: %v, %v", v, err)
 	}
 	if _, err := results.One(); err != ErrNoMatch {
 		t.Fatal(err)
@@ -423,6 +464,108 @@ func TestResultsValueFirstAllocs(t *testing.T) {
 		})
 		if allocs != 0 {
 			t.Fatalf("One=%t: %v allocations, want zero", one, allocs)
+		}
+	}
+}
+
+func TestResultsRawRoot(t *testing.T) {
+	data := []byte(`{"number":1e400, "text":"a\u0020b"}`)
+	p := MustParse(`$`)
+	for _, input := range []struct {
+		name string
+		make func() Source
+	}{
+		{"JSON", func() Source { return FromJSON(data) }},
+		{"Reader", func() Source { return FromReader(iotest.OneByteReader(bytes.NewReader(data))) }},
+		{"Decoder", func() Source { return FromDecoder(jsontext.NewDecoder(iotest.OneByteReader(bytes.NewReader(data)))) }},
+	} {
+		t.Run(input.name, func(t *testing.T) {
+			for _, terminal := range []string{"Collect", "One", "First", "All"} {
+				t.Run(terminal, func(t *testing.T) {
+					results := p.Raw(input.make())
+					var raw jsontext.Value
+					switch terminal {
+					case "Collect":
+						values, err := results.Collect()
+						if err != nil || len(values) != 1 {
+							t.Fatalf("Collect = %v, %v", values, err)
+						}
+						raw = values[0]
+					case "One":
+						raw = mustResult(results.One())
+					case "First":
+						var ok bool
+						var err error
+						raw, ok, err = results.First()
+						if !ok || err != nil {
+							t.Fatalf("First: %v, %v", ok, err)
+						}
+					case "All":
+						count := 0
+						for value, err := range results.All() {
+							if err != nil {
+								t.Fatal(err)
+							}
+							raw = bytes.Clone(value)
+							count++
+						}
+						if count != 1 {
+							t.Fatalf("All yielded %d results, want 1", count)
+						}
+					}
+					if !bytes.Equal(raw, data) {
+						t.Fatalf("Raw did not preserve root text: %s", raw)
+					}
+				})
+			}
+			if _, err := p.Values(input.make()).One(); !errors.Is(err, ErrNumberOutOfRange) {
+				t.Fatalf("Values One error = %v, want ErrNumberOutOfRange", err)
+			}
+			if _, err := p.Nodes(input.make()).One(); !errors.Is(err, ErrNumberOutOfRange) {
+				t.Fatalf("Nodes One error = %v, want ErrNumberOutOfRange", err)
+			}
+		})
+	}
+}
+
+func TestResultsRawAllRetention(t *testing.T) {
+	first := `"first\u0020value"`
+	data := []byte(`[{"v":` + first + `},{"v":"` + strings.Repeat("x", 1<<16) + `"}]`)
+	for _, query := range []string{`$[*].v`, `$..v`} {
+		for _, stop := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stop=%t", query, stop), func(t *testing.T) {
+				dec := jsontext.NewDecoder(io.MultiReader(
+					iotest.OneByteReader(bytes.NewReader(data)),
+					strings.NewReader(` {"next":true}`),
+				))
+				var retained []jsontext.Value
+				for raw, err := range MustParse(query).Raw(FromDecoder(dec)).All() {
+					if err != nil {
+						t.Fatal(err)
+					}
+					retained = append(retained, bytes.Clone(raw))
+					if stop {
+						break
+					}
+				}
+				want := 2
+				if stop {
+					want = 1
+				}
+				if len(retained) != want {
+					t.Fatalf("All yielded %d results, want %d", len(retained), want)
+				}
+				if next, err := dec.ReadValue(); err != nil || string(next) != `{"next":true}` {
+					t.Fatalf("next value = %s, %v", next, err)
+				}
+				wantFirst := first
+				if query == `$..v` {
+					wantFirst = `"first value"`
+				}
+				if string(retained[0]) != wantFirst {
+					t.Fatalf("retained Raw = %s, want %s", retained[0], wantFirst)
+				}
+			})
 		}
 	}
 }

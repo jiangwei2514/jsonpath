@@ -130,35 +130,72 @@ Compose input, output and delivery independently:
 | Input | `FromJSON(data, opts...)` | Query JSON bytes without copying the input |
 | Input | `FromReader(r, opts...)` | Consume a single JSON document from a reader |
 | Input | `FromDecoder(dec)` | Consume the next value, including nested values or NDJSON |
-| Output | `p.Nodes(src)` | `Results[Node]`, with Normalized Paths and JSON Pointers |
-| Output | `p.Values(src)` | `Results[*Value]`, without location tracking |
-| Output | `p.Raw(src)` | `Results[jsontext.Value]`, avoiding result decoding where possible |
+| Output | `p.Nodes(src)` | `Results[Node]`; collect as `[]Node` when locations are needed |
+| Output | `p.Values(src)` | `Results[*Value]`; collect as `[]*Value` without tracking locations |
+| Output | `p.Raw(src)` | `Results[jsontext.Value]`; collect as `[]jsontext.Value`, avoiding result decoding where possible |
 | Delivery | `All()` | `iter.Seq2[T, error]`; lazy, incremental iteration |
 | Delivery | `Collect()` | `([]T, error)`; no partial results on error |
-| Delivery | `One()` | `(T, error)`; `ErrNoMatch` or `ErrMultipleMatches` for wrong cardinality |
-| Delivery | `First()` | `(T, bool, error)`; the first match, if any |
+| Delivery | `One()` | `(T, error)`; require exactly one match |
+| Delivery | `First()` | `(T, bool, error)`; take the first match without requiring uniqueness |
 
-For example, `p.Values(jsonpath.FromJSON(data)).One()` selects exactly one value from JSON bytes. `p.Raw(jsonpath.FromReader(r)).Collect()` collects retainable JSON texts from a reader. Constructing a `Source` or `Results` does not start evaluation.
+Choose `Nodes` for values with Normalized Paths and JSON Pointers, `Values` when only decoded values are needed, or `Raw` for JSON text to forward or decode into Go structs. Use `All` to process results incrementally, `Collect` to retain them all, `One` to enforce uniqueness, or `First` when later matches are irrelevant.
 
-All four inputs work with all three outputs and all four delivery operations. `FromValue` never returns an input error. Convert `[]Node` to `jsonpath.NodeList` to use its `Values()` and `NormalizedPaths()` helpers.
+All four inputs work with all three outputs and all four delivery operations. For example, `p.Values(jsonpath.FromJSON(data)).One()` selects exactly one value from JSON bytes, and `p.Raw(jsonpath.FromReader(r)).Collect()` collects retainable JSON texts from a reader. `FromValue` never returns an input error; the error return is kept consistent across sources.
 
-This is a breaking API change: the former `Query*` and `Stream*` methods have been removed. Choose a source, an output and a delivery operation instead.
+`Results` is a lazy query, not a cached result set. Constructing or copying a `Source` or `Results` does not start evaluation, copy the input or reset its position. Each call to `Collect`, `One` or `First`, and each iteration of `All`, evaluates the query anew:
+
+| Source | Repeated evaluation | Concurrent evaluation |
+| --- | --- | --- |
+| `FromValue` | Query the same immutable tree again | Safe while the input remains immutable |
+| `FromJSON` | Query the same JSON bytes from the beginning | Safe while the input remains immutable |
+| `FromReader` | Consume the reader at its current position; no replay | Do not share the reader between consumers |
+| `FromDecoder` | Consume the next JSON value | Do not share the decoder between consumers |
+
+Copies share the underlying input. In particular, calling `First()` and then `Collect()` on the same Reader or Decoder query does not collect the results of the first evaluation. To reuse query results, retain the output of `Collect()` instead.
+
+`Nodes(...).Collect()` returns `[]Node`, matching the generic `Collect() ([]T, error)` signature and the `NodesType` representation used by function extensions. Iterate over the slice to read each node's `Value`, `NormalizedPath()` or `Pointer()`; no conversion is needed.
 
 See [pkg.go.dev](https://pkg.go.dev/github.com/jiangwei2514/jsonpath) for the full documentation.
+
+### Single matches
+
+`One()` returns `ErrNoMatch` for zero matches and `ErrMultipleMatches` for more than one. Check input errors as well as cardinality errors:
+
+```go
+func printUniqueName(data []byte) error {
+    p := jsonpath.MustParse(`$.users[*].name`)
+    value, err := p.Values(jsonpath.FromJSON(data)).One()
+    switch {
+    case errors.Is(err, jsonpath.ErrNoMatch):
+        fmt.Println("no name found")
+        return nil
+    case errors.Is(err, jsonpath.ErrMultipleMatches):
+        return err
+    case err != nil:
+        return err
+    }
+    fmt.Println(value)
+    return nil
+}
+```
+
+`First()` returns `(result, found, err)` instead: check `err` before `found`; zero matches are not an error, and multiple matches are allowed. `Nodes(src).One()` and `Nodes(src).First()` return a `Node`; the corresponding `Raw` calls return `jsontext.Value`. `IsSingular()` classifies the query grammar, not whether the input contains a match. See [validation and early stopping](#validation-and-early-stopping) for source-specific completion rules.
 
 ### Raw JSON text
 
 `p.Raw(src)` returns JSON text for forwarding or decoding with `json.Unmarshal`, in the same result order as decoded outputs.
 
-- `All()` yields read-only text valid only until the next iteration; use `bytes.Clone` to retain it.
-- `Collect()`, `One()` and `First()` return retainable text. Reader and Decoder results are copied; direct `FromJSON` results may borrow the input buffer. Keep borrowed results and their input read-only, or clone the results to detach them.
+- All Raw text is read-only. `All()` guarantees validity only during the yield call or range-loop body. Use `bytes.Clone(raw)` inside that body before retaining a result, breaking early or passing it to another goroutine.
+- `Collect()`, `One()` and `First()` return retainable text, not necessarily independently owned text. Reader and Decoder results are copied; direct `FromJSON` results may borrow the input buffer. Keep borrowed results and their input read-only, or clone the results to detach them. Even a small borrowed result can keep the whole input buffer alive.
 - Direct results preserve input formatting; results selected in memory, including all `FromValue` results, are re-encoded as compact JSON.
-- `FromJSON` with `Collect()`, `One()` or `First()` validates the full input, even after enough matches have been found. Input errors take precedence over cardinality errors. `All()` may emit results before reporting an error.
+- Whole-input validation checks JSON syntax, not whether every number can be represented as a `Value`. Raw selections and skipped values need not decode numbers; `ErrNumberOutOfRange` is reported only for numbers that evaluation decodes.
 
 <details>
-<summary>Custom function example</summary>
+<summary>Custom functions: values and node slices</summary>
 
-Register functions before parsing queries that use them. Use `Function[T]` with a non-nil `Func` callback; `T` must be `*Value`, `bool` or `NodeList`, corresponding to `ValueType`, `LogicalType` or `NodesType`. `Register` infers `T` from the function. Callbacks must be safe for concurrent use:
+Register functions before parsing queries that use them. Use `Function[T]` with a non-nil `Func` callback; `T` must be `*Value`, `bool` or `[]Node`, corresponding to `ValueType`, `LogicalType` or `NodesType`. Aliases of these types are supported, but newly defined types with the same underlying type are not. `Register` infers `T` from the function. Read parameters using `Args.Value`, `Args.Logical` or `Args.Nodes`, according to the declared parameter type. Callbacks must be safe for concurrent use:
+
+#### Value-returning function
 
 ```go
 func printUpperMatches() error {
@@ -194,6 +231,45 @@ func printUpperMatches() error {
 $[1] {"name":"bob"}
 ```
 
+#### Node-returning function
+
+`NodesType` uses `[]Node` both for arguments and return values. This extension selects the first node of its argument; a nil slice means an empty nodelist:
+
+```go
+func printFirstTagMatches() error {
+    parser := jsonpath.NewParser()
+    if err := parser.Register(&jsonpath.Function[[]jsonpath.Node]{
+        Name:   "first",
+        Params: []jsonpath.Type{jsonpath.NodesType},
+        Func: func(args jsonpath.Args) []jsonpath.Node {
+            nodes := args.Nodes(0)
+            if len(nodes) == 0 {
+                return nil
+            }
+            return nodes[:1]
+        },
+    }); err != nil {
+        return err
+    }
+    path := parser.MustParse(`$[?value(first(@.tags[*])) == 'go'].name`)
+    data := []byte(`[{"name":"alice","tags":["go","json"]},{"name":"bob","tags":[]}]`)
+    nodes, err := path.Nodes(jsonpath.FromJSON(data)).Collect()
+    if err != nil {
+        return err
+    }
+    for _, node := range nodes {
+        fmt.Println(node.Value)
+    }
+    return nil
+}
+```
+
+```text
+"alice"
+```
+
+Argument node slices are read-only and must be copied with `slices.Clone` to retain them after the callback returns. Their nodes and immutable values may be retained. A returned slice may reuse an argument slice, as above, but must not be modified after return.
+
 See the [Function](https://pkg.go.dev/github.com/jiangwei2514/jsonpath#Function) and [Parser.Register](https://pkg.go.dev/github.com/jiangwei2514/jsonpath#Parser.Register) documentation for callback ownership, types and registration rules.
 
 </details>
@@ -208,11 +284,22 @@ See [Value](https://pkg.go.dev/github.com/jiangwei2514/jsonpath#Value) for scala
 
 ## Streaming behavior
 
-Queries stream a prefix to skip unrelated values, then evaluate remaining segments in memory. Memory use depends on selected values, filter candidates and buffering; selecting `$` or using a root-dependent filter requires the whole decoded value. How a query is split between streaming and in-memory evaluation is an implementation detail and may change between versions.
+Queries stream a prefix to skip unrelated values, then evaluate remaining segments in memory. Streaming is an execution strategy, not a constant-memory guarantee. Memory use depends on selected values, filter candidates, decoded subtrees and buffering. Selecting `$` with `Nodes` or `Values` requires the whole decoded value; `Raw` can return the whole JSON text without constructing a `Value` tree, but still holds that entire text in memory. A root-dependent filter requires the whole decoded document. `Collect()` additionally retains all results. How a query is split between streaming and in-memory evaluation is an implementation detail and may change between versions.
 
-Stopping early with `FromReader` leaves unread input unvalidated. `FromDecoder` instead attempts to skip the rest of the current value, which may perform more I/O. `One()` and `First()` report cleanup errors; after breaking out of `All()`, check the next decoder read for them. Recovery after an error is not guaranteed. `FromJSON` validates the whole document for terminal operations other than an early-stopped `All()`.
+### Validation and early stopping
 
-Reader sources consume their input and are not replayable. Each evaluation of a Decoder source consumes the next JSON value. Value and JSON sources can be evaluated repeatedly and concurrently while their inputs remain immutable. Copying a Source or Results does not copy the underlying input or reset its position. Decoded results may be retained; raw results follow the ownership rules above.
+| Source | Complete consumption (`Collect` or fully consumed `All`) | `First` or `One` stopping early |
+| --- | --- | --- |
+| `FromValue` | No input error | No input validation needed |
+| `FromJSON` | Validate the whole text, including trailing input | Validate the whole text, even after enough matches are found |
+| `FromReader` | Validate the single document through EOF | Stop after the first match (`First`) or second match (`One`); unread input is not validated |
+| `FromDecoder` | Consume one value, not following values | Attempt to skip the remainder of the current value; report skip errors |
+
+`One()` gives input errors encountered during evaluation or required completion checks precedence over cardinality errors. This does not promise validation of unread Reader input: querying `$.a[*]` in `{"a":[1,2],"tail":}` returns `ErrMultipleMatches` with `FromReader`, but an input error with `FromJSON` or `FromDecoder`.
+
+`All()` may yield successful results before a final input error; check every yielded error. Stopping `All()` early leaves remaining `FromJSON` and `FromReader` input unvalidated. A Reader's decoder may read ahead, so its position is not guaranteed to support resuming the document or reading the next one; use `FromDecoder` for consecutive values. Reader sources do not close the reader.
+
+Stopping `All()` early with `FromDecoder` still attempts to skip the rest of the current value, which may perform more I/O. Cleanup errors cannot be delivered after the consumer has stopped; check the next decoder read if continuing to use it. `One()` and `First()` report cleanup errors. Recovery after a decoder error is not guaranteed.
 
 <details>
 <summary>How selectors are streamed and buffered</summary>
@@ -238,7 +325,7 @@ Documents larger than memory can be queried when selected values, candidates, su
 
 These tables are a historical snapshot, not a live ranking. Streaming consumes results without retaining them, while other APIs collect them; measurements exclude file I/O and peak memory. See the details below before comparing implementations.
 
-Historical `Query*` / `Stream*` benchmark identifiers and table labels are retained for revision comparisons. The benchmark code now uses the equivalent `Source` and `Results` combinations described above. The figures below have not been remeasured for this API refactor.
+Table labels show the current `Source` and `Results` calls: `p` is a compiled path, `r` is an `io.Reader`, and `v` is a decoded `*Value`. Historical benchmark identifiers are retained internally to read saved results. The figures below have not been remeasured for this API refactor and are not v1.0.0 performance measurements; they do not establish performance equivalence between the measured revision and the current implementation.
 
 <details>
 <summary>Measurement environment, library versions and scenarios</summary>
@@ -281,9 +368,9 @@ From `[]byte` to results, including decoding. Each cell is time / allocated byte
 <!-- BEGIN BENCHMARK END-TO-END -->
 | Implementation | Projection | Filter | Single | Descendant |
 | --- | --- | --- | --- | --- |
-| This library `StreamValues` | 9.28 ms / 2.15 MiB | 10.92 ms / 2.70 MiB | 5.61 ms / 10.70 KiB | 20.60 ms / 8.83 MiB |
-| This library `StreamRaw` | 7.02 ms / 10.59 KiB | 11.11 ms / 2.70 MiB | 5.35 ms / 10.59 KiB | 20.65 ms / 8.83 MiB |
-| This library `ParseJSON` + `QueryValues` | 13.49 ms / 9.54 MiB | 13.57 ms / 8.82 MiB | 13.05 ms / 8.82 MiB | 14.99 ms / 10.42 MiB |
+| This library `p.Values(FromReader(r)).All()` | 9.28 ms / 2.15 MiB | 10.92 ms / 2.70 MiB | 5.61 ms / 10.70 KiB | 20.60 ms / 8.83 MiB |
+| This library `p.Raw(FromReader(r)).All()` | 7.02 ms / 10.59 KiB | 11.11 ms / 2.70 MiB | 5.35 ms / 10.59 KiB | 20.65 ms / 8.83 MiB |
+| This library `ParseJSON` + `p.Values(FromValue(v)).Collect()` | 13.49 ms / 9.54 MiB | 13.57 ms / 8.82 MiB | 13.05 ms / 8.82 MiB | 14.99 ms / 10.42 MiB |
 | ojg | 20.63 ms / 21.59 MiB | 20.29 ms / 18.75 MiB | 18.10 ms / 18.32 MiB | 27.54 ms / 26.23 MiB |
 | theory | 59.77 ms / 23.76 MiB | 60.68 ms / 23.46 MiB | 57.82 ms / 22.21 MiB | 70.96 ms / 31.13 MiB |
 | AsaiYusuke | 59.03 ms / 24.03 MiB | 58.44 ms / 22.54 MiB | 58.06 ms / 22.21 MiB | 63.77 ms / 25.29 MiB |
@@ -300,8 +387,8 @@ Decoding is excluded. Each cell is time / allocation count (`allocs/op`); median
 <!-- BEGIN BENCHMARK QUERY-ONLY -->
 | Implementation | Projection | Filter | Single | Descendant |
 | --- | --- | --- | --- | --- |
-| This library `QueryValues` | 473.93 µs / 21 | 371.90 µs / 9 | 22.27 ns / 1 | 2.27 ms / 24 |
-| This library `Query` | 1.45 ms / 109 | 381.88 µs / 19 | 26.41 ns / 1 | 5.88 ms / 194 |
+| This library `p.Values(FromValue(v)).Collect()` | 473.93 µs / 21 | 371.90 µs / 9 | 22.27 ns / 1 | 2.27 ms / 24 |
+| This library `p.Nodes(FromValue(v)).Collect()` | 1.45 ms / 109 | 381.88 µs / 19 | 26.41 ns / 1 | 5.88 ms / 194 |
 | AsaiYusuke | 484.13 µs / 1 | 704.04 µs / 2 | 53.03 ns / 1 | 4.47 ms / 1 |
 | ojg | 1.46 ms / 36 | 1.32 ms / 20421 | 337.20 ns / 2 | 9.20 ms / 120047 |
 | theory | 1.45 ms / 40009 | 1.72 ms / 60410 | 94.65 ns / 4 | 13.31 ms / 280015 |
@@ -333,7 +420,7 @@ To regenerate the performance tables, run `go run ./cmd/benchreadme` from `bench
 ## Important limits
 
 - **Numbers**: comparisons and `Equal` use `float64`; distinct large integers may compare equal, even though `As[int64]` can convert their original text exactly. Decoding rejects overflow such as `1e400` with `ErrNumberOutOfRange` but accepts underflow to zero. Streaming range-checks decoded numbers, not skipped numbers or direct raw results.
-- **Errors**: single-document APIs reject trailing input. Use `errors.Is` and `errors.As` to identify errors; see the API documentation for specific types.
+- **Errors**: `FromJSON` and `FromReader` reject trailing input when the document is fully consumed; early stopping follows the [source-specific validation rules](#validation-and-early-stopping). `FromDecoder` consumes only the next value, allowing consecutive documents. Use `errors.Is` and `errors.As` to identify errors.
 
 <details>
 <summary>RFC and parser limits</summary>

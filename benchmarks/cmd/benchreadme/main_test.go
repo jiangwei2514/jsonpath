@@ -77,6 +77,52 @@ func TestParseAndRender(t *testing.T) {
 	}
 }
 
+func TestTableAPILabels(t *testing.T) {
+	raw, m := fixture(2, 16)
+	r, err := parseReport(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sections := renderSections(r, m)
+	for _, group := range []struct {
+		section string
+		rows    []row
+		want    []row
+	}{
+		{
+			section: "END-TO-END",
+			rows:    endToEndRows,
+			want: []row{
+				{"this/Stream", "This library `p.Values(FromReader(r)).All()`"},
+				{"this/StreamRaw", "This library `p.Raw(FromReader(r)).All()`"},
+				{"this/ParseJSON+Query", "This library `ParseJSON` + `p.Values(FromValue(v)).Collect()`"},
+			},
+		},
+		{
+			section: "QUERY-ONLY",
+			rows:    queryOnlyRows,
+			want: []row{
+				{"this/QueryValues", "This library `p.Values(FromValue(v)).Collect()`"},
+				{"this/Query", "This library `p.Nodes(FromValue(v)).Collect()`"},
+			},
+		},
+	} {
+		t.Run(group.section, func(t *testing.T) {
+			if len(group.rows) < len(group.want) {
+				t.Fatalf("got %d rows, want at least %d", len(group.rows), len(group.want))
+			}
+			for i, want := range group.want {
+				if got := group.rows[i]; got != want {
+					t.Errorf("row %d = %+v, want %+v", i, got, want)
+				}
+				if !strings.Contains(sections[group.section], "| "+want.label+" |") {
+					t.Errorf("table missing current API label %q", want.label)
+				}
+			}
+		})
+	}
+}
+
 func TestRejectInvalidReports(t *testing.T) {
 	raw, m := fixture(2, 16)
 	text := string(raw)

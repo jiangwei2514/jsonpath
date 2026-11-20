@@ -18,9 +18,15 @@ const (
 	resultRaw
 )
 
-// Results is a lazy, typed query bound to a Source. Obtain it from Path.Nodes,
-// Path.Values or Path.Raw; its zero value is not usable. Each terminal operation
-// evaluates the query anew, subject to the Source's replay and concurrency rules.
+// Results is a lazy, typed query bound to a Source, not a cached result set.
+// Obtain it from Path.Nodes, Path.Values or Path.Raw; its zero value is not usable.
+// Constructing or copying Results does not evaluate the query or copy its input.
+// Each call to Collect, One or First, and each iteration of All, evaluates anew.
+// Value and JSON sources are replayable while their inputs remain immutable.
+// Reader sources are not replayable; Decoder sources consume the next value on
+// each evaluation. Copies share the input and its position. Results may be used
+// concurrently only with immutable Value or JSON sources; Reader and Decoder
+// sources must not be shared by concurrent consumers.
 type Results[T Node | *Value | jsontext.Value] struct {
 	path *Path
 	src  Source
@@ -38,7 +44,8 @@ var ErrMultipleMatches = errors.New("jsonpath: query selected more than one node
 // invalid JSON; an error is yielded last, with a zero result, and ends iteration.
 // Stopping early follows the Source's input-consumption rules.
 // Nodes and Values may be retained. Raw text is read-only and only guaranteed
-// valid until the next iteration; use bytes.Clone to keep it.
+// valid during the yield call or range-loop body. Use bytes.Clone there before
+// retaining it, including before an early break or passing it to another goroutine.
 func (r Results[T]) All() iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
 		if r.src.isValue() {
@@ -57,10 +64,12 @@ func (r Results[T]) All() iter.Seq2[T, error] {
 
 // Collect returns all results, or nil and an error if evaluation fails. Empty
 // results have length zero; callers should not depend on whether they are nil.
-// The slice belongs to the caller; Nodes and Values remain immutable.
-// Raw results can be retained: Reader and Decoder results are copied, whereas
-// directly selected JSON results borrow the read-only input buffer. Clone those
-// results to detach them; even a small result can keep the whole buffer alive.
+// The slice belongs to the caller; Values remain immutable and may share input
+// Values. Node results are []Node; read each Node's Value and location directly.
+// Raw text is read-only and can be retained, but is not necessarily independently
+// owned: Reader and Decoder results are copied, whereas directly selected JSON
+// results borrow the input buffer. Use bytes.Clone to detach borrowed results;
+// even a small result can keep the whole buffer alive.
 func (r Results[T]) Collect() ([]T, error) {
 	if r.src.isValue() {
 		// Fast paths: a decoded value is the common case of a small query, so
@@ -71,7 +80,7 @@ func (r Results[T]) Collect() ([]T, error) {
 			case resultValues:
 				return any(r.path.q.collectValues(root, root, 0)).([]T), nil
 			case resultNodes:
-				return any([]Node(r.path.q.collect(root, root, rootLocation))).([]T), nil
+				return any(r.path.q.collect(root, root, rootLocation)).([]T), nil
 			}
 			return r.collectValue(root), nil
 		}
@@ -96,10 +105,13 @@ func (r Results[T]) Collect() ([]T, error) {
 }
 
 // One returns the only result, ErrNoMatch if there are none, or
-// ErrMultipleMatches if there are several. Evaluation stops at the second
-// match, then validates or skips remaining input as required by the Source.
-// Input errors take precedence over cardinality errors. On error the result
-// is zero. Raw ownership is the same as for Collect.
+// ErrMultipleMatches if there are several. Evaluation stops at the second match.
+// Input errors encountered during evaluation or required completion checks take
+// precedence over cardinality errors. FromJSON validates the whole text;
+// FromDecoder skips the rest of the current value and reports skip errors.
+// FromReader stops without validating unread input after a second match, so
+// ErrMultipleMatches may be returned even if later input is invalid.
+// On error the result is zero. Raw ownership is the same as for Collect.
 func (r Results[T]) One() (T, error) {
 	var v T
 	var n int
@@ -135,9 +147,11 @@ func (r Results[T]) One() (T, error) {
 }
 
 // First returns the first result and whether one exists. Evaluation stops at
-// the first match, then validates or skips input as required by the Source.
-// On error it returns a zero result and false. Raw ownership is the same as
-// for Collect. FromValue never produces an input error.
+// the first match. FromJSON then validates the whole text; FromDecoder skips the
+// rest of the current value and reports skip errors. FromReader stops without
+// validating unread input, so a match may be returned even if later input is
+// invalid. On error it returns a zero result and false. Raw ownership is the same
+// as for Collect. FromValue never produces an input error.
 func (r Results[T]) First() (T, bool, error) {
 	if r.src.isValue() {
 		// Fast path, as in One.
@@ -186,7 +200,7 @@ func (r Results[T]) collectValue(root *Value) []T {
 	}
 	switch r.kind {
 	case resultNodes:
-		return any([]Node(r.path.q.collect(root, root, rootLocation))).([]T)
+		return any(r.path.q.collect(root, root, rootLocation)).([]T)
 	case resultValues:
 		return any(r.path.q.collectValues(root, root, 0)).([]T)
 	default:

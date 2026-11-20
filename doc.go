@@ -20,6 +20,41 @@
 //		fmt.Println(n.NormalizedPath(), n.Value)
 //	}
 //
+// # Query lifecycle and errors
+//
+// [Source] chooses the input; [Path.Nodes], [Path.Values] and [Path.Raw] choose
+// the output; [Results] chooses iteration, collection or a single match.
+// Results is a lazy query, not a cache. Each terminal operation evaluates anew.
+// [FromValue] and [FromJSON] can be evaluated repeatedly and concurrently while
+// their inputs remain immutable. [FromReader] consumes its reader without replay;
+// [FromDecoder] consumes the next JSON value on each evaluation. Copying a Source
+// or Results shares the input and does not reset its position.
+//
+// Collect returns no partial results on error. All may yield successful results
+// before a final input error; consumers must check each yielded error. One reports
+// [ErrNoMatch] or [ErrMultipleMatches] for wrong cardinality, unless an input error
+// is encountered during evaluation or required completion checks.
+// FromJSON validates the whole text for Collect, One and First. FromReader stops
+// reading when First finds a match or One finds a second match; unread input is
+// not validated, and decoder read-ahead prevents reliable resumption. FromDecoder
+// instead attempts to skip the rest of the current value; One and First report
+// skip errors, but All cannot report them after its consumer has stopped. After
+// a decoder error, recovery is not guaranteed.
+//
+// # Result ownership
+//
+// Nodes and Values may be retained but their Values remain immutable and may be
+// shared with the input. Collect returns []Node for node results; read each
+// Node's Value, NormalizedPath or Pointer directly.
+//
+// Raw text is read-only. All guarantees its validity only during the yield call
+// or range-loop body; use bytes.Clone there before retaining it, including before
+// an early break. Collect, One and First return retainable Raw text: Reader and
+// Decoder results are copied, but directly selected JSON results may borrow the
+// input buffer. Clone borrowed text to detach it; a small result can otherwise
+// keep the whole input alive. Direct selections preserve input formatting;
+// values evaluated in memory are encoded as compact JSON.
+//
 // # Supported features
 //
 //   - root identifier "$" and current node identifier "@"
@@ -60,7 +95,15 @@
 // Some segments, such as descendant segments and slices with a negative step,
 // are evaluated in memory, together with the segments after them, on the
 // value they apply to, and a filter that refers to the root ($) decodes the
-// whole document. How a query is split between streaming and in-memory
-// evaluation is not part of the API and may change; it affects memory use and
-// speed, not which values are selected.
+// whole document. Selecting $ with Nodes or Values requires the whole decoded
+// value; Raw can return the whole input text without decoding a Value tree, but
+// still retains that entire text in memory. Streaming does not guarantee constant
+// memory: selected values, candidates, subtrees and buffers must fit in memory,
+// and Collect additionally retains all results.
+//
+// How a query is split between streaming and in-memory evaluation is not part of
+// the API and may change. Whole-input validation does not decode every number:
+// Raw selections and skipped values may succeed for numbers that cannot be
+// represented as a Value. [ErrNumberOutOfRange] is reported only for numbers that
+// evaluation decodes.
 package jsonpath

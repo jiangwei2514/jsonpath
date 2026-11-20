@@ -53,11 +53,11 @@ func TestCompliance(t *testing.T) {
 			}
 			checkResultMatrix(t, p, tc.Document, doc)
 			nodes := mustNodes(p.Nodes(FromValue(doc)).Collect())
-			if vals := mustResult(p.Values(FromValue(doc)).Collect()); !slices.Equal(vals, nodes.Values()) {
+			if vals := mustResult(p.Values(FromValue(doc)).Collect()); !slices.Equal(vals, nodeValues(nodes)) {
 				t.Errorf("QueryValues(%q) differs from Query", tc.Selector)
 			}
-			got := Array(nodes.Values()...)
-			gotPaths := nodes.NormalizedPaths()
+			got := Array(nodeValues(nodes)...)
+			gotPaths := nodePaths(nodes)
 
 			if tc.Result != nil {
 				want := mustParseJSON(t, tc.Result)
@@ -91,12 +91,24 @@ func mustResult[T any](v T, err error) T {
 	return v
 }
 
-func mustNodes(nodes []Node, err error) NodeList {
-	return mustResult(NodeList(nodes), err)
+func mustNodes(nodes []Node, err error) []Node {
+	return mustResult(nodes, err)
 }
 
-func nodeResults(nodes []Node, err error) (NodeList, error) {
-	return NodeList(nodes), err
+func nodeValues(nodes []Node) []*Value {
+	values := make([]*Value, len(nodes))
+	for i, node := range nodes {
+		values[i] = node.Value
+	}
+	return values
+}
+
+func nodePaths(nodes []Node) []string {
+	paths := make([]string, len(nodes))
+	for i, node := range nodes {
+		paths[i] = node.NormalizedPath()
+	}
+	return paths
 }
 
 func mustParseJSON(t *testing.T, data []byte) *Value {

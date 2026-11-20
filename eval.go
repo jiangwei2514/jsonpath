@@ -62,9 +62,9 @@ func (q *query) start(root, cur *Value) *Value {
 }
 
 // collect evaluates q and returns all the resulting nodes.
-func (q *query) collect(root, cur *Value, loc *location) NodeList {
+func (q *query) collect(root, cur *Value, loc *location) []Node {
 	if len(q.segments) == 0 {
-		return NodeList{{Value: q.start(root, cur), loc: loc}}
+		return []Node{{Value: q.start(root, cur), loc: loc}}
 	}
 	if q.staticLoc != nil && loc != nil {
 		// The path of the node is known at parse time, and q is singular, so
@@ -73,7 +73,7 @@ func (q *query) collect(root, cur *Value, loc *location) NodeList {
 		// are tracked, and then an absolute query starts at the root, which is
 		// the node q.staticLoc is relative to.
 		if v := q.evalSingular(root, cur); v != nil {
-			return NodeList{{Value: v, loc: q.staticLoc}}
+			return []Node{{Value: v, loc: q.staticLoc}}
 		}
 		return nil
 	}
@@ -221,7 +221,7 @@ type walker struct {
 	// yield receives the result nodes and returns false to stop. If yield is
 	// nil, the result nodes are collected according to mode.
 	yield func(Node) bool
-	out   NodeList
+	out   []Node
 	vals  []*Value
 	limit int // stop after this many results (0 means no limit)
 	mode  walkMode
@@ -340,7 +340,7 @@ func (w *walker) loc() *location {
 type walkMode uint8
 
 const (
-	collectNodeList   walkMode = iota // append nodes to out
+	collectNodes      walkMode = iota // append nodes to out
 	collectValueNodes                 // append values to vals, skipping the nodelist
 	stopAtFirst                       // report that a node was reached, then stop
 	countOnly                         // count the nodes
@@ -387,15 +387,15 @@ func (w *walker) walk(i int, v *Value) bool {
 	if w.out == nil {
 		// A nodelist grown from nil reallocates at 1, 2 and 4 nodes, which
 		// costs a query that selects a few nodes more than locating them.
-		w.out = make(NodeList, 0, minNodeListCap)
+		w.out = make([]Node, 0, minNodesCap)
 	}
 	w.out = append(w.out, Node{Value: v, loc: w.loc()})
 	return w.limit == 0 || len(w.out) < w.limit
 }
 
-// minNodeListCap is the capacity of the nodelist a walker allocates for its
+// minNodesCap is the capacity of the nodelist a walker allocates for its
 // first result node.
-const minNodeListCap = 4
+const minNodesCap = 4
 
 // minFrames is the capacity of the frame stack a lazy walker allocates when it
 // starts, which covers the depth of most documents.
@@ -864,18 +864,18 @@ func (e funcValueExpr) value(root, cur *Value) *Value { return e.call.value(root
 
 // nodesExpr is an expression of NodesType.
 type nodesExpr interface {
-	nodes(root, cur *Value) NodeList
+	nodes(root, cur *Value) []Node
 }
 
 type queryNodesExpr struct{ q *query }
 
-func (e queryNodesExpr) nodes(root, cur *Value) NodeList {
+func (e queryNodesExpr) nodes(root, cur *Value) []Node {
 	return e.q.collect(root, cur, nil)
 }
 
 type funcNodesExpr struct{ call *funcCall }
 
-func (e funcNodesExpr) nodes(root, cur *Value) NodeList { return e.call.nodes(root, cur) }
+func (e funcNodesExpr) nodes(root, cur *Value) []Node { return e.call.nodes(root, cur) }
 
 // funcArg is a compiled function argument for a parameter of type typ.
 type funcArg struct {
@@ -945,7 +945,7 @@ func (c *funcCall) logical(root, cur *Value) bool {
 }
 
 // nodes evaluates a call of a function with a NodesType result.
-func (c *funcCall) nodes(root, cur *Value) NodeList {
+func (c *funcCall) nodes(root, cur *Value) []Node {
 	return c.fn.Nodes(c.evalArgs(root, cur))
 }
 

@@ -19,7 +19,7 @@ const (
 	ValueType Type = iota + 1
 	// LogicalType values are LogicalTrue or LogicalFalse, represented by bool.
 	LogicalType
-	// NodesType values are nodelists, represented by NodeList.
+	// NodesType values are nodelists, represented by []Node.
 	NodesType
 )
 
@@ -37,18 +37,18 @@ func (t Type) String() string {
 }
 
 // FunctionResult is the set of result types supported by [Function]: *Value
-// for ValueType, bool for LogicalType and NodeList for NodesType. Only these
+// for ValueType, bool for LogicalType and []Node for NodesType. Only these
 // types and aliases of them are supported, not user-defined types with the
 // same underlying type. It is a type constraint, not a runtime interface.
 type FunctionResult interface {
-	*Value | bool | NodeList
+	*Value | bool | []Node
 }
 
 // Function is a function extension (RFC 9535 Section 2.4).
 //
 // T determines the result type: *Value for ValueType, bool for LogicalType or
-// NodeList for NodesType. Func must be non-nil and implements the function.
-// A nil *Value result denotes Nothing and a nil NodeList the empty nodelist.
+// []Node for NodesType. Func must be non-nil and implements the function.
+// A nil *Value result denotes Nothing and a nil []Node the empty nodelist.
 // The statically typed result prevents returning a value of the wrong type.
 //
 // The implementation receives one argument per entry of Params, read with the
@@ -59,9 +59,9 @@ type FunctionResult interface {
 // The signature has no error return or cancellation channel; a panic in the
 // implementation propagates to the caller of the query method.
 //
-// Args and argument NodeLists are read-only; copy the NodeList slices to
+// Args and argument node slices are read-only; copy the []Node slices to
 // retain them after the call returns. Referenced Nodes and Values may be
-// retained, but Values remain immutable. A returned NodeList may reuse an
+// retained, but Values remain immutable. A returned []Node may reuse an
 // argument slice, but must not be modified after return.
 type Function[T FunctionResult] struct {
 	Name   string
@@ -76,7 +76,7 @@ type function struct {
 
 	Value   func(args Args) *Value
 	Logical func(args Args) bool
-	Nodes   func(args Args) NodeList
+	Nodes   func(args Args) []Node
 }
 
 // Args holds the arguments of a function extension call, one per parameter.
@@ -106,10 +106,12 @@ func (a Args) Logical(i int) bool {
 	return false
 }
 
-// Nodes returns argument i of a NodesType parameter.
-func (a Args) Nodes(i int) NodeList {
+// Nodes returns argument i of a NodesType parameter as a read-only slice.
+// A nil slice denotes an empty nodelist. Copy the slice to retain it after the
+// function call returns; referenced Nodes and immutable Values may be retained.
+func (a Args) Nodes(i int) []Node {
 	if uint(i) < uint(len(a.a)) {
-		l, _ := a.a[i].(NodeList)
+		l, _ := a.a[i].([]Node)
 		return l
 	}
 	return nil
@@ -185,7 +187,7 @@ func (f *Function[T]) compile() (*function, error) {
 		fn.Value = impl
 	case func(Args) bool:
 		fn.Logical = impl
-	case func(Args) NodeList:
+	case func(Args) []Node:
 		fn.Nodes = impl
 	}
 	return fn, nil
@@ -236,12 +238,12 @@ func builtinFunctions() []*function {
 }
 
 // countValue implements count(): RFC 9535 Section 2.4.5.
-func countValue(l NodeList) *Value {
+func countValue(l []Node) *Value {
 	return newInt(int64(len(l)))
 }
 
 // soleValue implements value(): RFC 9535 Section 2.4.8.
-func soleValue(l NodeList) *Value {
+func soleValue(l []Node) *Value {
 	if len(l) == 1 {
 		return l[0].Value
 	}

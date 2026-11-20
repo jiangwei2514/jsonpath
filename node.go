@@ -376,24 +376,3 @@ func appendNormalizedName(b []byte, name string) []byte {
 	}
 	return append(b, '\'', ']')
 }
-
-// NodeList is the result of a query: a list of nodes in RFC 9535 order.
-type NodeList []Node
-
-// Values returns the values of the nodes.
-func (l NodeList) Values() []*Value {
-	vs := make([]*Value, len(l))
-	for i, n := range l {
-		vs[i] = n.Value
-	}
-	return vs
-}
-
-// NormalizedPaths returns the Normalized Paths of the nodes.
-func (l NodeList) NormalizedPaths() []string {
-	ps := make([]string, len(l))
-	for i, n := range l {
-		ps[i] = n.NormalizedPath()
-	}
-	return ps
-}

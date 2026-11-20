@@ -25,17 +25,17 @@ type row struct {
 
 var scenarios = []string{"Project", "Filter", "Single", "Descendant"}
 var endToEndRows = []row{
-	{"this/Stream", "This library `StreamValues`"},
-	{"this/StreamRaw", "This library `StreamRaw`"},
-	{"this/ParseJSON+Query", "This library `ParseJSON` + `QueryValues`"},
+	{"this/Stream", "This library `p.Values(FromReader(r)).All()`"},
+	{"this/StreamRaw", "This library `p.Raw(FromReader(r)).All()`"},
+	{"this/ParseJSON+Query", "This library `ParseJSON` + `p.Values(FromValue(v)).Collect()`"},
 	{"ojg", "ojg"},
 	{"theory", "theory"},
 	{"AsaiYusuke", "AsaiYusuke"},
 	{"PaesslerAG", "PaesslerAG"},
 }
 var queryOnlyRows = []row{
-	{"this/QueryValues", "This library `QueryValues`"},
-	{"this/Query", "This library `Query`"},
+	{"this/QueryValues", "This library `p.Values(FromValue(v)).Collect()`"},
+	{"this/Query", "This library `p.Nodes(FromValue(v)).Collect()`"},
 	{"AsaiYusuke", "AsaiYusuke"},
 	{"ojg", "ojg"},
 	{"theory", "theory"},

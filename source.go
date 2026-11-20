@@ -8,14 +8,11 @@ import (
 
 // Source describes the input to a query. Construct it with FromValue, FromJSON,
 // FromReader or FromDecoder. The zero Source is equivalent to FromValue(nil).
-// Constructing or copying a Source does not read or copy its input.
-// Reader and Decoder sources share their input position across copies and must
-// not be consumed concurrently. Value and JSON sources are replayable while
-// their input remains immutable.
-//
-// A Source is small and is passed by value at every step of Nodes, Values, Raw
-// and Results, so the text of a JSON, Reader or Decoder source lives in a
-// separate record instead of in the Source itself.
+// Constructing or copying a Source does not read or copy its input, reset its
+// position or take ownership of it. Reader and Decoder sources share their input
+// position across copies and must not be consumed concurrently. Value and JSON
+// sources can be evaluated repeatedly and concurrently while their inputs remain
+// immutable. See each constructor for validation and early-stop rules.
 type Source struct {
 	value *Value // set by FromValue; nil for an empty value source
 	in    *input // nil for a value source, set by the other constructors
@@ -53,15 +50,20 @@ func FromValue(v *Value) Source {
 // Collect, One and First validate the whole text, including trailing input;
 // stopping All early leaves the remaining input unvalidated.
 // Unselected values may be skipped without decoding. ErrNumberOutOfRange is
-// reported only for numbers that evaluation decodes.
+// reported only for numbers that evaluation decodes. Options are copied at
+// construction.
 func FromJSON(data []byte, opts ...jsontext.Options) Source {
 	return Source{in: &input{kind: sourceJSON, data: data, opts: slices.Clone(opts)}}
 }
 
 // FromReader queries a single JSON text from r. Apart from whitespace, r must
 // contain nothing else. Evaluation is lazy and consumes r; it is not replayable.
-// Stopping early leaves unread input unvalidated; the decoder may read ahead.
-// The source does not close r. Options are copied when the source is constructed.
+// Collect and a fully consumed All validate the text through EOF. First stops
+// after the first match; One stops after the second match. Such early stops leave
+// unread input unvalidated, so a later input error may not be reported. The
+// decoder may read ahead; the reader's position is not guaranteed to support
+// resuming a document or reading the next one. Use FromDecoder for consecutive
+// values. The source does not close r. Options are copied at construction.
 func FromReader(r io.Reader, opts ...jsontext.Options) Source {
 	return Source{in: &input{kind: sourceReader, reader: r, opts: slices.Clone(opts)}}
 }

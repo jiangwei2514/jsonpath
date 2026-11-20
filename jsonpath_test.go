@@ -60,7 +60,7 @@ func TestRFCExamples(t *testing.T) {
 		{`$.store.book[?!(@.price < 10 || @.category == 'fiction')].title`, `[]`},
 	}
 	for _, tt := range tests {
-		got := Array(mustNodes(MustParse(tt.query).Nodes(FromValue(doc)).Collect()).Values()...)
+		got := Array(nodeValues(mustNodes(MustParse(tt.query).Nodes(FromValue(doc)).Collect()))...)
 		want, _ := ParseJSON([]byte(tt.want))
 		if !got.Equal(want) {
 			t.Errorf("%s\n got: %v\nwant: %v", tt.query, got, want)
@@ -97,7 +97,7 @@ func TestQueryValuesSingular(t *testing.T) {
 			if !p.IsSingular() {
 				t.Fatalf("%s is not singular", tt.query)
 			}
-			want := mustNodes(p.Nodes(FromValue(doc)).Collect()).Values()
+			want := nodeValues(mustNodes(p.Nodes(FromValue(doc)).Collect()))
 			if got := mustResult(p.Values(FromValue(doc)).Collect()); !slices.Equal(got, want) || Array(got...).String() != tt.want {
 				t.Fatalf("QueryValues(%s) = %s, want %s", tt.query, Array(got...).String(), tt.want)
 			}
@@ -476,11 +476,11 @@ func TestCustomFunction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nodes, err := nodeResults(path.Nodes(FromJSON([]byte(`[{"name":"alice","id":1},{"name":"bob","id":2}]`))).Collect())
+	nodes, err := path.Nodes(FromJSON([]byte(`[{"name":"alice","id":1},{"name":"bob","id":2}]`))).Collect()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := Array(nodes.Values()...).String(); got != `[2]` {
+	if got := Array(nodeValues(nodes)...).String(); got != `[2]` {
 		t.Errorf("got %s", got)
 	}
 	if _, err := Parse(`$[?upper(@.name)]`); err == nil {
@@ -502,9 +502,16 @@ func TestFunctionResultTypes(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Register(&Function[NodeList]{
+	if err := p.Register(&Function[[]Node]{
 		Name: "nodes", Params: []Type{NodesType},
-		Func: func(a Args) NodeList { return a.Nodes(0) },
+		Func: func(a Args) []Node { return a.Nodes(0) },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	type nodeSlice = []Node
+	if err := p.Register(&Function[nodeSlice]{
+		Name: "nodes_alias", Params: []Type{NodesType},
+		Func: func(a Args) nodeSlice { return a.Nodes(0) },
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -519,6 +526,9 @@ func TestFunctionResultTypes(t *testing.T) {
 		{`$[?not(@.value)]`, 1},
 		{`$[?not(not(@.value))]`, 2},
 		{`$[?nodes(@.value)]`, 2},
+		{`$[?nodes_alias(@.value)]`, 2},
+		{`$[?count(nodes_alias(@.missing)) == 0]`, 3},
+		{`$[?value(nodes_alias(@.value)) == 1]`, 1},
 		{`$[?count(nodes(@.missing)) == 0]`, 3},
 		{`$[?identity(value(nodes(@.value))) == 1 && not(not(nodes(@.value)))]`, 1},
 	} {
@@ -527,7 +537,7 @@ func TestFunctionResultTypes(t *testing.T) {
 			if got := len(mustResult(path.Values(FromValue(doc)).Collect())); got != tt.want {
 				t.Errorf("QueryValues selected %d nodes, want %d", got, tt.want)
 			}
-			if nodes, err := nodeResults(path.Nodes(FromJSON([]byte(input))).Collect()); err != nil || len(nodes) != tt.want {
+			if nodes, err := path.Nodes(FromJSON([]byte(input))).Collect(); err != nil || len(nodes) != tt.want {
 				t.Errorf("QueryJSON selected %d nodes, error = %v, want %d", len(nodes), err, tt.want)
 			}
 			if nodes, err := collect(t, path.Nodes(FromReader(strings.NewReader(input))).All()); err != nil || len(nodes) != tt.want {
@@ -547,9 +557,9 @@ func TestFunctionResultTypes(t *testing.T) {
 	}
 	for name, register := range map[string]func() error{
 		"nil value":     func() error { return p.Register[*Value](nil) },
-		"nil nodes":     func() error { return p.Register[NodeList](nil) },
+		"nil nodes":     func() error { return p.Register[[]Node](nil) },
 		"no value impl": func() error { return p.Register(&Function[*Value]{Name: "bad"}) },
-		"no nodes impl": func() error { return p.Register(&Function[NodeList]{Name: "bad"}) },
+		"no nodes impl": func() error { return p.Register(&Function[[]Node]{Name: "bad"}) },
 	} {
 		if err := register(); err == nil {
 			t.Errorf("Register(%s) succeeded, want error", name)
@@ -613,7 +623,7 @@ func TestFunctionReregister(t *testing.T) {
 					if got := len(mustResult(tc.path.Values(FromValue(doc)).Collect())); got != tc.want {
 						t.Errorf("QueryValues selected %d nodes, want %d", got, tc.want)
 					}
-					if nodes, err := nodeResults(tc.path.Nodes(FromJSON([]byte(tt.input))).Collect()); err != nil || len(nodes) != tc.want {
+					if nodes, err := tc.path.Nodes(FromJSON([]byte(tt.input))).Collect(); err != nil || len(nodes) != tc.want {
 						t.Errorf("QueryJSON selected %d nodes, error = %v, want %d", len(nodes), err, tc.want)
 					}
 					if nodes, err := collect(t, tc.path.Nodes(FromReader(strings.NewReader(tt.input))).All()); err != nil || len(nodes) != tc.want {
@@ -637,10 +647,10 @@ func TestFunctionReregister(t *testing.T) {
 // source of the nodes passed to a function.
 func TestFunctionNodesType(t *testing.T) {
 	p := NewParser()
-	if err := p.Register(&Function[NodeList]{
+	if err := p.Register(&Function[[]Node]{
 		Name:   "twice",
 		Params: []Type{NodesType},
-		Func: func(args Args) NodeList {
+		Func: func(args Args) []Node {
 			l := args.Nodes(0)
 			return append(l, l...) // every node twice
 		},
@@ -841,7 +851,7 @@ func TestValueJSON(t *testing.T) {
 			t.Errorf("ParseJSON(%q) succeeded, want error", bad)
 		}
 	}
-	if !slices.Equal(mustNodes(MustParse(`$.a.*`).Nodes(FromValue(v)).Collect()).NormalizedPaths(), []string{`$['a']['z']`, `$['a']['y']`, `$['a']['x']`}) {
+	if !slices.Equal(nodePaths(mustNodes(MustParse(`$.a.*`).Nodes(FromValue(v)).Collect())), []string{`$['a']['z']`, `$['a']['y']`, `$['a']['x']`}) {
 		t.Error("object member order not preserved")
 	}
 }
@@ -1165,15 +1175,15 @@ func FuzzValue(f *testing.F) {
 		}
 		for _, p := range queries {
 			want := mustNodes(p.Nodes(FromValue(v)).Collect())
-			var got NodeList
+			var got []Node
 			for n, err := range p.Nodes(FromReader(bytes.NewReader(data))).All() {
 				if err != nil {
 					t.Fatalf("%s: Stream: %v", p, err)
 				}
 				got = append(got, n)
 			}
-			if !Array(got.Values()...).Equal(Array(want.Values()...)) || !slices.Equal(got.NormalizedPaths(), want.NormalizedPaths()) {
-				t.Fatalf("%s: Stream %q, Query %q", p, got.NormalizedPaths(), want.NormalizedPaths())
+			if !Array(nodeValues(got)...).Equal(Array(nodeValues(want)...)) || !slices.Equal(nodePaths(got), nodePaths(want)) {
+				t.Fatalf("%s: Stream %q, Query %q", p, nodePaths(got), nodePaths(want))
 			}
 		}
 	})
@@ -1688,12 +1698,12 @@ func TestNumberOutOfRange(t *testing.T) {
 	if _, err := Parse(`$[?@ == 1e400]`); err == nil || !strings.Contains(err.Error(), "out of range") {
 		t.Errorf("Parse(number literal 1e400) error = %v, want a range error", err)
 	}
-	if _, err := nodeResults(MustParse(`$.a`).Nodes(FromJSON([]byte(`{"a":1e400}`))).Collect()); err == nil {
+	if _, err := MustParse(`$.a`).Nodes(FromJSON([]byte(`{"a":1e400}`))).Collect(); err == nil {
 		t.Error("QueryJSON with an out-of-range number succeeded, want error")
 	}
 	// A streamed query does not decode the values it skips, so a number in an
 	// untouched part of the document is not range-checked; see FromJSON.
-	if _, err := nodeResults(MustParse(`$.keep`).Nodes(FromJSON([]byte(`{"keep":1,"drop":1e400}`))).Collect()); err != nil {
+	if _, err := MustParse(`$.keep`).Nodes(FromJSON([]byte(`{"keep":1,"drop":1e400}`))).Collect(); err != nil {
 		t.Errorf("QueryJSON over a skipped out-of-range number = %v, want success", err)
 	}
 	var last error
