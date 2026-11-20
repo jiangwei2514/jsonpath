@@ -421,6 +421,41 @@ func TestSyntaxErrorMessage(t *testing.T) {
 	}
 }
 
+func TestSyntaxErrorMessageBoundaries(t *testing.T) {
+	for _, q := range []string{
+		strings.Repeat("\x80", 65),
+		strings.Repeat("\x80", 256),
+		strings.Repeat("a", 100) + strings.Repeat("\x80", 100),
+		strings.Repeat("\xe2\x82", 100),
+		strings.Repeat("😀", 100),
+	} {
+		if !utf8.ValidString(q) {
+			_, err := Parse(q)
+			var se *SyntaxError
+			if !errors.As(err, &se) || se.Query != q || se.Offset != 0 {
+				t.Fatalf("invalid UTF-8: error = %T, want *SyntaxError at offset 0", err)
+			}
+			if msg := err.Error(); !strings.Contains(msg, "query is not valid UTF-8") {
+				t.Errorf("invalid UTF-8: message = %q", msg)
+			}
+		}
+		for _, off := range []int{-1, 0, 1, 31, 32, 33, len(q) / 2, len(q) - 1, len(q), len(q) + 1} {
+			se := &SyntaxError{Query: q, Offset: off, Msg: "invalid query"}
+			msg := se.Error()
+			prefix := fmt.Sprintf("jsonpath: invalid query at offset %d in ", off)
+			if !strings.HasPrefix(msg, prefix) || !utf8.ValidString(msg) || len(msg) > 350 {
+				t.Errorf("offset %d: invalid or oversized message = %q", off, msg)
+			}
+			if utf8.ValidString(q) && strings.Contains(msg, `\x`) {
+				t.Errorf("offset %d: excerpt splits a rune: %q", off, msg)
+			}
+			if q == strings.Repeat("\x80", len(q)) && !strings.Contains(msg, `\x80`) {
+				t.Errorf("offset %d: excerpt lost invalid bytes: %q", off, msg)
+			}
+		}
+	}
+}
+
 func TestCustomFunction(t *testing.T) {
 	p := NewParser()
 	err := p.Register(&Function{
@@ -454,6 +489,67 @@ func TestCustomFunction(t *testing.T) {
 	}
 	if _, err := Parse(`$[?upper(@.name)]`); err == nil {
 		t.Error("default parser accepted unknown function")
+	}
+}
+
+func TestFunctionReregister(t *testing.T) {
+	for _, tt := range []struct {
+		name, function, query, input string
+		params                       []Type
+		before                       int
+	}{
+		{"custom", "accept", `$[?accept(@)]`, `[1,2]`, []Type{ValueType}, 0},
+		{"builtin/literal", "match", `$[?match(@, 'a.c')]`, `["abc","a.c","x"]`, []Type{ValueType, ValueType}, 2},
+		{"builtin/dynamic", "match", `$[?match(@.s, @.p)]`, `[{"s":"abc","p":"a.c"},{"s":"xyz","p":"a.c"}]`, []Type{ValueType, ValueType}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := NewParser()
+			if tt.function == "accept" {
+				if err := p.Register(&Function{
+					Name: tt.function, Params: tt.params, Result: LogicalType,
+					Call: func([]any) any { return false },
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old := p.MustParse(tt.query)
+			if err := p.Register(&Function{
+				Name: tt.function, Params: tt.params, Result: LogicalType,
+				Call: func([]any) any { return true },
+			}); err != nil {
+				t.Fatal(err)
+			}
+			current := p.MustParse(tt.query)
+			doc := mustParseJSON(t, []byte(tt.input))
+			for _, tc := range []struct {
+				name string
+				path *Path
+				want int
+			}{
+				{"old", old, tt.before},
+				{"new", current, doc.Len()},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					if got := len(tc.path.QueryValues(doc)); got != tc.want {
+						t.Errorf("QueryValues selected %d nodes, want %d", got, tc.want)
+					}
+					if nodes, err := tc.path.QueryJSON([]byte(tt.input)); err != nil || len(nodes) != tc.want {
+						t.Errorf("QueryJSON selected %d nodes, error = %v, want %d", len(nodes), err, tc.want)
+					}
+					if nodes, err := collect(t, tc.path.Stream(strings.NewReader(tt.input))); err != nil || len(nodes) != tc.want {
+						t.Errorf("Stream selected %d nodes, error = %v, want %d", len(nodes), err, tc.want)
+					}
+					parsed, err := p.Parse(tt.query)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := len(parsed.QueryValues(doc)); got != doc.Len() {
+						t.Errorf("Parse after Register selected %d nodes, want %d", got, doc.Len())
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -1105,6 +1201,28 @@ func TestValueEqualDuplicates(t *testing.T) {
 	}
 }
 
+func TestValueNumericPrecision(t *testing.T) {
+	a := mustParseJSON(t, []byte(`9007199254740992`))
+	b := mustParseJSON(t, []byte(`9007199254740993`))
+	if !a.Equal(b) {
+		t.Error("numbers rounded to the same float64 should compare equal")
+	}
+	for _, tt := range []struct {
+		value *Value
+		want  int64
+	}{
+		{a, 9007199254740992},
+		{b, 9007199254740993},
+	} {
+		if got, ok := tt.value.As[int64](); !ok || got != tt.want {
+			t.Errorf("As[int64] = %d, %v, want %d, true", got, ok, tt.want)
+		}
+	}
+	if got := len(MustParse(`$[?@ == 9007199254740992]`).QueryValues(Array(a, b))); got != 2 {
+		t.Errorf("float64 comparison selected %d nodes, want 2", got)
+	}
+}
+
 func TestValueAccessors(t *testing.T) {
 	for _, tt := range []struct {
 		src  string
@@ -1131,9 +1249,25 @@ func TestValueAccessors(t *testing.T) {
 	if x, _ := ValueOf(v); x != v {
 		t.Error("ValueOf(*Value) should return its argument")
 	}
+	if x, err := ValueOf((*Value)(nil)); err != nil || x == nil || x.Kind() != jsontext.KindNull {
+		t.Errorf("ValueOf(nil *Value) = %v, %v, want JSON null", x, err)
+	}
 
-	if _, err := ParseJSON([]byte(`1 2`)); !errors.Is(err, ErrTrailingData) {
-		t.Errorf("ParseJSON trailing data error = %v", err)
+	for _, tt := range []struct {
+		input    string
+		trailing bool
+	}{
+		{`1 2`, true},
+		{`1 [`, true},
+		{`1 x`, false},
+	} {
+		_, parseErr := ParseJSON([]byte(tt.input))
+		_, readErr := ReadJSON(strings.NewReader(tt.input))
+		for _, err := range []error{parseErr, readErr} {
+			if err == nil || errors.Is(err, ErrTrailingData) != tt.trailing {
+				t.Errorf("trailing input %q: error = %v, want ErrTrailingData = %v", tt.input, err, tt.trailing)
+			}
+		}
 	}
 	if _, err := ParseJSON([]byte(`{"a":1,"a":2}`), jsontext.AllowDuplicateNames(true)); err != nil {
 		t.Errorf("ParseJSON with AllowDuplicateNames: %v", err)

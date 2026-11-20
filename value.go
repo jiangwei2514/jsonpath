@@ -32,7 +32,12 @@ const indexThreshold = 32
 // Object members keep their document order and numbers keep their original
 // textual representation. A Value must not be modified after construction;
 // slices returned by [Value.Elems] and [Value.Members] must be treated as
-// read-only.
+// read-only. Values may be shared by queries and constructors.
+//
+// The zero Value has kind [jsontext.KindInvalid], not JSON null. It is intended
+// as an unmarshaling destination, not as a query root or a child in a JSON tree.
+// A nil *Value also has Invalid kind and represents a missing query value;
+// use [Null] for JSON null. Encoding a nil or zero Value produces null.
 type Value struct {
 	// Value is a tagged union kept at 24 bytes on 64-bit platforms, since a
 	// parsed document holds one Value per JSON value. The meaning of p and l
@@ -442,7 +447,9 @@ func (v *Value) Members() []Member {
 // Section 2.3.5.2.2: numbers compare by value, arrays element-wise and
 // objects by their sets of members, regardless of member order. If an object
 // has duplicate member names, only the first member with a given name is
-// considered, consistent with [Value.Get].
+// considered, consistent with [Value.Get]. Numbers are compared as float64,
+// so distinct number texts can compare equal after rounding. Exact integer
+// conversion by [Value.As] does not change this comparison model.
 func (v *Value) Equal(o *Value) bool {
 	if v == nil || o == nil {
 		return v == o
@@ -491,6 +498,9 @@ func (v *Value) Equal(o *Value) bool {
 }
 
 // Convertible is the set of scalar types supported by [Value.As].
+// Only the listed built-in types and aliases of them are supported, not
+// user-defined types with the same underlying type. It is a type constraint,
+// not an interface that can hold runtime values.
 type Convertible interface {
 	bool | string |
 		float64 | float32 |
@@ -779,7 +789,8 @@ func (v *Value) MarshalJSONTo(enc *jsontext.Encoder) error {
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom. Since Values
-// are immutable, v must be a zero Value, e.g. new(Value).
+// are immutable, v must point to a zero Value, e.g. new(Value), and must not
+// be nil. A Value must not be unmarshaled into once it is part of a shared tree.
 func (v *Value) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	if err := v.checkUnmarshal(); err != nil {
 		return err
@@ -805,12 +816,12 @@ func (v *Value) checkUnmarshal() error {
 	return nil
 }
 
-// ErrTrailingData is returned when a JSON text is followed by anything other
-// than whitespace.
+// ErrTrailingData is returned when another JSON token follows a complete
+// JSON value. Malformed trailing input returns a decoder syntax error instead.
 var ErrTrailingData = errors.New("jsonpath: unexpected data after top-level JSON value")
 
 // ValueOf converts x into a *Value by encoding it with encoding/json/v2.
-// A *Value is returned as is.
+// A non-nil *Value is returned as is; a nil *Value becomes JSON null.
 func ValueOf(x any) (*Value, error) {
 	if v, ok := x.(*Value); ok && v != nil {
 		return v, nil
@@ -837,8 +848,9 @@ func ParseJSON(data []byte, opts ...jsontext.Options) (*Value, error) {
 }
 
 // ReadJSON reads a single JSON text from r, which must contain nothing else
-// apart from whitespace; otherwise [ErrTrailingData] is returned. Numbers
-// outside the range of float64 are rejected, like [ParseJSON].
+// apart from whitespace. Extra JSON tokens produce [ErrTrailingData]; malformed
+// trailing input produces a decoder syntax error. Numbers outside the range
+// of float64 are rejected, like [ParseJSON].
 func ReadJSON(r io.Reader, opts ...jsontext.Options) (*Value, error) {
 	return readJSON(r, false, opts)
 }

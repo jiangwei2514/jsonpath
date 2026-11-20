@@ -12,7 +12,8 @@ import (
 // The zero value is ready to use and knows the RFC 9535 built-in functions.
 //
 // A Parser may be used concurrently for parsing once all functions have been
-// registered.
+// registered. Copying an initialized Parser shares its function registry;
+// use [NewParser] for independent registration.
 type Parser struct {
 	funcs map[string]*Function
 }
@@ -33,8 +34,10 @@ func NewParser() *Parser {
 }
 
 // Register adds a function extension, replacing any function with the same
-// name. f is copied, so later changes to f do not affect the parser or the
-// paths it has produced. It must not be called concurrently with Parse.
+// name. f and its Params slice are copied, so later changes to f do not affect
+// the parser or the paths it has produced. State captured by Call is not copied.
+// Replacing a function affects only paths parsed afterwards.
+// Register must not run concurrently with any other operation on the parser.
 func (p *Parser) Register(f *Function) error {
 	if err := f.validate(); err != nil {
 		return err
@@ -85,6 +88,9 @@ func MustParse(query string) *Path {
 }
 
 // Path is a compiled JSONPath query. It is safe for concurrent use.
+// A Path must be obtained from [Parse] or [Parser.Parse]; its zero value is
+// not usable. Concurrent queries require immutable input Values and must not
+// share a Reader or Decoder.
 type Path struct {
 	src string
 	q   *query
@@ -98,12 +104,16 @@ type Path struct {
 // String returns the source text of the query.
 func (p *Path) String() string { return p.src }
 
-// IsSingular reports whether the query is a singular query, i.e. it produces
-// at most one node.
+// IsSingular reports whether the query follows the singular-query grammar of
+// RFC 9535 Section 2.3.5.1, which guarantees at most one node. It is not a
+// general cardinality analysis; for example, $[0:1] is not singular.
 func (p *Path) IsSingular() bool { return p.q.isSingular() }
 
 // Query applies the query to the root value and returns the resulting
-// nodelist. Each node carries its Normalized Path.
+// nodelist. Each node carries its Normalized Path and may share its Value with
+// root. The result slice belongs to the caller; the Values remain immutable.
+// A nil root selects no nodes. Empty results have length zero; callers should
+// not depend on whether the slice is nil.
 func (p *Path) Query(root *Value) NodeList {
 	if root == nil {
 		return nil
@@ -112,7 +122,8 @@ func (p *Path) Query(root *Value) NodeList {
 }
 
 // QueryValues is like [Path.Query] but returns only the values. It does not
-// track node locations and is therefore cheaper.
+// track node locations and is therefore cheaper. The result slice belongs to
+// the caller, but its Values may be shared with root and remain immutable.
 func (p *Path) QueryValues(root *Value) []*Value {
 	return p.collectValues(root, 0)
 }
@@ -160,6 +171,8 @@ func (p *Path) QueryJSON(data []byte, opts ...jsontext.Options) (NodeList, error
 // The text of a value that the stream reaches directly is a subslice of data,
 // which must therefore not be modified while the results are in use; the
 // encoding of a value that had to be decoded is allocated on its own.
+// Borrowed results are read-only. Copy a result to detach it from data;
+// otherwise even a small result can keep the whole input buffer alive.
 func (p *Path) QueryJSONRaw(data []byte, opts ...jsontext.Options) ([]jsontext.Value, error) {
 	vals, err := p.streamJSONRaw(data, opts...)
 	if err != nil {

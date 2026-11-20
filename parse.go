@@ -26,11 +26,17 @@ func (e *SyntaxError) Error() string {
 	}
 	off := min(max(e.Offset, 0), len(q))
 	start, end := max(off-context, 0), min(off+context, len(q))
-	for start > 0 && !utf8.RuneStart(q[start]) {
-		start++
+	for i := max(start-utf8.UTFMax+1, 0); i < start; i++ {
+		if _, size := utf8.DecodeRuneInString(q[i:]); i+size > start {
+			start = i + size
+			break
+		}
 	}
-	for end < len(q) && !utf8.RuneStart(q[end]) {
-		end--
+	for i := max(end-utf8.UTFMax+1, 0); i < end; i++ {
+		if _, size := utf8.DecodeRuneInString(q[i:]); i+size > end {
+			end = i
+			break
+		}
 	}
 	var before, after string
 	if start > 0 {

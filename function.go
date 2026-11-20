@@ -44,7 +44,15 @@ func (t Type) String() string {
 // ValueType and NodesType results, an untyped nil is accepted as Nothing and
 // as the empty nodelist respectively. Returning a value of another type is a
 // programming error and causes a panic with a descriptive message.
-// Call must be safe for concurrent use.
+//
+// Call must be safe for concurrent use. Evaluation may short-circuit, so it
+// must not depend on a fixed number or order of calls. The signature has no
+// error return or cancellation channel.
+//
+// args and argument NodeLists are read-only; copy their slices to retain them
+// after Call returns. Referenced Nodes and Values may be retained, but Values
+// remain immutable. A returned NodeList may reuse an argument slice, but must
+// not be modified after return.
 type Function struct {
 	Name   string
 	Params []Type

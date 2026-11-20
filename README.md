@@ -85,9 +85,10 @@ func printTitles(r io.Reader) error {
 
 Use `StreamValues` to return `*Value` results without location tracking. Streaming may emit results before an input error is detected; stopping early leaves the remaining input unvalidated.
 
-### Query NDJSON
+<details>
+<summary>NDJSON example: query consecutive JSON values</summary>
 
-Use `StreamDecoder` to query consecutive JSON values through one `jsontext.Decoder`. Check the final decoder read to distinguish EOF from malformed input:
+Use `StreamDecoder` with a shared `jsontext.Decoder`. Check the final decoder read to distinguish EOF from malformed input:
 
 ```go
 func printUsers() error {
@@ -117,6 +118,8 @@ $['user']['name'] "alice"
 $['user']['name'] "bob"
 ```
 
+</details>
+
 ## API overview
 
 | Use case | API | Notes |
@@ -134,28 +137,17 @@ See [pkg.go.dev](https://pkg.go.dev/github.com/jiangwei2514/jsonpath) for the fu
 
 ### Raw JSON text
 
-The `*Raw` APIs select the same values, in the same order, as their decoded counterparts. Each result can be forwarded as JSON or passed directly to `json.Unmarshal`:
+The `*Raw` APIs return JSON text for forwarding or decoding with `json.Unmarshal`, in the same result order as their decoded counterparts.
 
-```go
-func printRaw(p *jsonpath.Path, r io.Reader) error {
-    for raw, err := range p.StreamRaw(r) {
-        if err != nil {
-            return err
-        }
-        fmt.Println(string(raw))
-    }
-    return nil
-}
-```
+- `QueryJSONRaw` may borrow the input buffer; keep the input and borrowed results read-only. Use `bytes.Clone` to detach them.
+- `StreamRaw` and `StreamDecoderRaw` results are read-only and valid only until the next iteration; copy them to retain them.
+- Direct results preserve input formatting; results selected in memory are re-encoded as compact JSON.
+- `QueryJSON` and `QueryJSONRaw` validate the full input and return no results on error; iterators may emit results before reporting an error.
 
-- `QueryJSONRaw` results reached directly may alias the input slice. Do not modify the input while using them.
-- `StreamRaw` and `StreamDecoderRaw` results are read-only and valid until the next iteration. Use `bytes.Clone` to retain them.
-- Direct results preserve the input text without surrounding whitespace. Results evaluated in memory are re-encoded as compact JSON; formatting may differ, but the value is unchanged.
-- `QueryJSON` and `QueryJSONRaw` validate the full input and return no results on error; streaming iterators may have already emitted results.
+<details>
+<summary>Custom function example</summary>
 
-### Custom functions
-
-Register a function before parsing queries that use it:
+Register functions before parsing queries that use them. Callbacks must be safe for concurrent use and return the declared type:
 
 ```go
 func printUpperMatches() error {
@@ -193,19 +185,28 @@ func printUpperMatches() error {
 $[1] {"name":"bob"}
 ```
 
-`Call` must return the declared type: `*Value` for `ValueType`, `bool` for `LogicalType`, or `NodeList` for `NodesType`. `ValueType` and `NodesType` also accept `nil`; for `ValueType`, this means Nothing, not JSON null. A type mismatch panics. `Register` validates and copies the function.
+See the [Function](https://pkg.go.dev/github.com/jiangwei2514/jsonpath#Function) and [Parser.Register](https://pkg.go.dev/github.com/jiangwei2514/jsonpath#Parser.Register) documentation for callback ownership, types and registration rules.
 
-### Value model
+</details>
 
-`*jsonpath.Value` preserves object member order and number text. `Array` and `Object` copy their input slices; `ValueOf` converts Go values into JSON values.
+### Values and reuse
 
-`Value` implements `MarshalJSONTo` and `UnmarshalJSONFrom` for `encoding/json/v2`. Unmarshaling requires a zero `Value`; otherwise it returns `ErrNotZeroValue`.
+- Values preserve object member order and number text. `Array` and `Object` copy input slices but share child values; `ValueOf` converts Go values into JSON.
+- Values and the internal slices returned by `Elems` and `Members` are read-only. Query results may share values with the input tree. Use `Null()` for JSON null; a nil `*Value` means a missing value.
+- Create reusable paths with `Parse` or `MustParse`; they can be queried concurrently against immutable values. Do not share Reader/Decoder inputs concurrently.
 
-## How streaming works
+See [Value](https://pkg.go.dev/github.com/jiangwei2514/jsonpath#Value) for scalar conversion, zero-value behavior and `encoding/json/v2` integration.
 
-A query uses a **streamed prefix** to navigate the token stream and skip unrelated values with `SkipValue`. Remaining segments run on decoded values. Filters and buffered selectors may also evaluate part of the prefix in memory.
+## Streaming behavior
 
-`Path.StreamPrefix()` reports the streamable and total segment counts. It describes query capabilities, not a memory bound: selected values, filter candidates and buffered values may still need decoding, and selecting `$` requires the whole value.
+Queries stream a prefix to skip unrelated values, then evaluate remaining segments in memory. Memory use depends on selected values, filter candidates and buffering; selecting `$` or using a root-dependent filter requires the whole decoded value. `StreamPrefix()` reports capabilities, not a memory bound.
+
+Stopping `Stream` early leaves unread input unvalidated. `StreamDecoder` instead attempts to skip the rest of the current value; this may perform more I/O. Check the next decoder read for cleanup errors; recovery after an error is not guaranteed.
+
+Reader iterators consume their input and are not replayable. Invoking a Decoder iterator again consumes the next JSON value. Decoded results may be retained; raw results follow the shorter lifetime above.
+
+<details>
+<summary>How selectors are streamed and buffered</summary>
 
 | Segment | Handling |
 | --- | --- |
@@ -220,11 +221,16 @@ A query uses a **streamed prefix** to navigate the token stream and skip unrelat
 
 Projections such as `$.a.b[*].c` benefit most from skipping unrelated values. Filters may need whole candidates; descendants may need whole subtrees. Tail-window memory depends on the window size and element sizes, and a large window can cover the entire array.
 
-Documents larger than memory can be queried when the input is streamed and the selected values, candidates, subtrees and buffers fit in memory. Retaining results adds to that cost.
+Documents larger than memory can be queried when selected values, candidates, subtrees and buffers fit in memory. Retaining results adds to that cost.
 
-Stopping `Stream` early leaves the unread input unvalidated. `StreamDecoder` instead attempts to skip the rest of the current value; check the next decoder read for errors.
+</details>
 
 ## Performance
+
+These tables are a historical snapshot, not a live ranking. Streaming consumes results without retaining them, while other APIs collect them; measurements exclude file I/O and peak memory. See the details below before comparing implementations.
+
+<details>
+<summary>Measurement environment, library versions and scenarios</summary>
 
 <!-- BEGIN BENCHMARK METADATA -->
 Measured on **2026-11-20** using revision `f602ca5` with uncommitted working-tree changes:
@@ -255,7 +261,9 @@ The tables use these four scenarios. Row order is for presentation, not a perfor
 | Single | `$.target` | 1 |
 | Descendant | `$..id` | 40000 |
 
-#### End to end
+</details>
+
+### End to end
 
 From `[]byte` to results, including decoding. Each cell is time / allocated bytes (`B/op`):
 
@@ -271,7 +279,10 @@ From `[]byte` to results, including decoding. Each cell is time / allocated byte
 | PaesslerAG | 61.95 ms / 25.39 MiB | 62.59 ms / 24.32 MiB | 58.00 ms / 22.21 MiB | 158.94 ms / 104.23 MiB |
 <!-- END BENCHMARK END-TO-END -->
 
-#### Query only
+<details>
+<summary>Query-only results, detailed caveats and reproduction</summary>
+
+### Query only
 
 Decoding is excluded. Each cell is time / allocation count (`allocs/op`); median counts can be fractional. PaesslerAG also parses the query in the timed loop (see caveats):
 
@@ -306,13 +317,22 @@ go test -mod=readonly -run "^$" -bench "^(BenchmarkEndToEnd|BenchmarkQueryOnly)$
 
 To regenerate the performance tables, run `go run ./cmd/benchreadme` from `benchmarks/`. Use `-h` to see the available options.
 
-## Specification notes and limits
+</details>
+
+## Important limits
+
+- **Numbers**: comparisons and `Equal` use `float64`; distinct large integers may compare equal, even though `As[int64]` can convert their original text exactly. Decoding rejects overflow such as `1e400` but accepts underflow to zero. Streaming range-checks decoded numbers, not skipped numbers or direct raw results.
+- **Errors**: single-document APIs reject trailing input. Use `errors.Is` and `errors.As` to identify errors; see the API documentation for specific types.
+
+<details>
+<summary>RFC and parser limits</summary>
 
 - **Anchors**: I-Regexp treats `^` and `$` outside character classes as anchors, consistent with the bundled CTS.
 - **Unicode classes**: inside character classes, `\p{Cn}` is unsupported and `\p{C}` excludes unassigned code points because Go has no Cn table.
 - **Filter depth**: nesting is limited to 1000 levels, counting parentheses, nested filters and function arguments. Deeper queries return `*SyntaxError` to prevent stack exhaustion.
 - **Regexp limits**: patterns allow at most 1000 nested groups and quantifier counts up to 1000, following Go's `regexp` limits. Larger patterns are rejected, whether they come from the query or the document.
-- **Numbers**: `ParseJSON`, `ReadJSON` and `DecodeValue` reject numbers outside the `float64` range, such as `1e400`. Streaming checks decoded numbers, not skipped numbers or direct raw results. Underflow to zero, such as `1e-400`, is accepted.
+
+</details>
 
 ## Testing
 

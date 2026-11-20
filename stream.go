@@ -190,9 +190,11 @@ func streamPrefix(q *query, absRef bool) (int, []streamPlan) {
 // The segments after them are evaluated in memory on each value the prefix
 // selects.
 //
-// If streamed equals total, the document is never materialized as a whole,
-// but memory is not bounded by the results alone. A streamed segment also
-// keeps, until it can emit them:
+// If streamed equals total and total is non-zero, evaluation does not need
+// to materialize the document as a whole before selecting results. This is
+// not a memory bound. The root query $ returns (0, 0) and materializes the
+// whole value with the decoded APIs. A streamed segment also keeps, until it
+// can emit them:
 //
 //   - the value of a selector that matches before an earlier selector of the
 //     same segment, such as the member "big" of $['z','big'] when it comes
@@ -214,6 +216,10 @@ func (p *Path) StreamPrefix() (streamed, total int) {
 //
 // Nodes may be yielded before a syntax error later in the input is detected;
 // in that case the error is yielded last. Iteration stops after an error.
+// Stopping early leaves the unread input unvalidated.
+//
+// The iterator consumes r; it is not replayable and must not be used concurrently
+// or share r with another consumer. Yielded Nodes and Values may be retained.
 func (p *Path) Stream(r io.Reader, opts ...jsontext.Options) iter.Seq2[Node, error] {
 	return func(yield func(Node, error) bool) {
 		p.newStreamer(jsontext.NewDecoder(r, opts...), yield, nil).stream()
@@ -339,7 +345,12 @@ func (s *streamer) collect(data []byte) error {
 // error encountered while skipping cannot be delivered through the iterator
 // (the caller has already stopped it); dec is then left as after any other
 // error, so callers that keep using dec should check its next read.
-// After an error the state of dec is unspecified.
+// After an error the state of dec is unspecified; recovery is not guaranteed.
+//
+// Invoking the iterator again consumes the next value instead of replaying
+// earlier results.
+// The iterator must not be used concurrently or share dec with another consumer.
+// Yielded Nodes and Values may be retained.
 func (p *Path) StreamDecoder(dec *jsontext.Decoder) iter.Seq2[Node, error] {
 	return func(yield func(Node, error) bool) {
 		p.newStreamer(dec, yield, nil).streamDecoder()

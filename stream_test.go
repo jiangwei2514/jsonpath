@@ -661,15 +661,107 @@ func TestStreamDecoderValues(t *testing.T) {
 		t.Errorf("names = %v, want [alice bob]", names)
 	}
 
-	dec = jsontext.NewDecoder(strings.NewReader(`{"a":1,"b":2} {"c":3}`))
-	for range p.StreamDecoderValues(dec) {
+	p = MustParse(`$.a[*]`)
+	dec = jsontext.NewDecoder(strings.NewReader(`{"a":[1,2],"tail":3} {"next":true}`))
+	count := 0
+	for v, err := range p.StreamDecoderValues(dec) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v.String() != "1" {
+			t.Fatalf("first value = %v, want 1", v)
+		}
+		count++
 		break
 	}
-	if kind := dec.PeekKind(); kind != jsontext.KindBeginObject {
-		t.Fatalf("after early stop: next kind = %v, want %v", kind, jsontext.KindBeginObject)
+	if count != 1 {
+		t.Fatalf("yield count = %d, want 1", count)
 	}
-	if _, err := dec.ReadValue(); err != nil {
-		t.Fatalf("second value: %v", err)
+	if next, err := dec.ReadValue(); err != nil || string(next) != `{"next":true}` {
+		t.Fatalf("second value = %s, %v", next, err)
+	}
+}
+
+func TestStreamDecoderStopOnError(t *testing.T) {
+	p := MustParse(`$.a[*]`)
+	readerErr := errors.New("injected reader failure")
+	for _, stream := range []struct {
+		name string
+		run  func(*jsontext.Decoder) iter.Seq2[string, error]
+	}{
+		{"nodes", func(dec *jsontext.Decoder) iter.Seq2[string, error] {
+			return func(yield func(string, error) bool) {
+				for n, err := range p.StreamDecoder(dec) {
+					if !yield(n.Value.String(), err) {
+						return
+					}
+				}
+			}
+		}},
+		{"values", func(dec *jsontext.Decoder) iter.Seq2[string, error] {
+			return func(yield func(string, error) bool) {
+				for v, err := range p.StreamDecoderValues(dec) {
+					if !yield(v.String(), err) {
+						return
+					}
+				}
+			}
+		}},
+		{"raw", func(dec *jsontext.Decoder) iter.Seq2[string, error] {
+			return func(yield func(string, error) bool) {
+				for raw, err := range p.StreamDecoderRaw(dec) {
+					if !yield(string(raw), err) {
+						return
+					}
+				}
+			}
+		}},
+	} {
+		for _, tt := range []struct {
+			name, input string
+			err         error
+		}{
+			{"truncated", `{"a":[1,{"b":2`, nil},
+			{"malformed", `{"a":[1,{"b":}]}`, nil},
+			{"reader", `{"a":[1,{"b":`, readerErr},
+		} {
+			for _, stop := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/stop=%t", stream.name, tt.name, stop), func(t *testing.T) {
+					var input io.Reader = iotest.OneByteReader(strings.NewReader(tt.input))
+					if tt.err != nil {
+						input = io.MultiReader(input, iotest.ErrReader(tt.err))
+					}
+					r := &countingReader{r: input}
+					dec := jsontext.NewDecoder(r)
+					count, readBeforeStop := 0, 0
+					var last error
+					for value, err := range stream.run(dec) {
+						if err != nil {
+							last = err
+							break
+						}
+						if value != "1" {
+							t.Fatalf("value = %s, want 1", value)
+						}
+						count++
+						if stop {
+							readBeforeStop = r.n
+							break
+						}
+					}
+					if count != 1 {
+						t.Fatalf("yield count = %d, want 1", count)
+					}
+					if stop {
+						if r.n <= readBeforeStop {
+							t.Error("early stop did not attempt to consume the remainder")
+						}
+					} else if last == nil || tt.err != nil && !errors.Is(last, tt.err) {
+						t.Errorf("error = %v, want a syntax error or %v", last, tt.err)
+					}
+				})
+			}
+		}
 	}
 }
 
