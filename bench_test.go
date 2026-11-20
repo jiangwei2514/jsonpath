@@ -112,6 +112,12 @@ func BenchmarkQuerySingular(b *testing.B) {
 			p.Query(doc)
 		}
 	})
+	b.Run("QueryValues", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			p.QueryValues(doc)
+		}
+	})
 	b.Run("NormalizedPath", func(b *testing.B) {
 		nodes := p.Query(doc)
 		b.ReportAllocs()

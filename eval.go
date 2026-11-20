@@ -100,6 +100,12 @@ func (q *query) collectValues(root, cur *Value, limit int) []*Value {
 	if len(q.segments) == 0 {
 		return []*Value{q.start(root, cur)}
 	}
+	if q.singular {
+		if v := q.evalSingular(root, cur); v != nil {
+			return []*Value{v}
+		}
+		return nil
+	}
 	w := walker{root: root, segs: q.segments, limit: limit, mode: collectValueNodes}
 	w.walk(0, q.start(root, cur))
 	return w.vals

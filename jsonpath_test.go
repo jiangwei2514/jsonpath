@@ -71,6 +71,52 @@ func TestRFCExamples(t *testing.T) {
 	}
 }
 
+func TestQueryValuesSingular(t *testing.T) {
+	doc := mustParseJSON(t, []byte(`{"items":[{"id":1},{"id":null}],"empty":[],"scalar":42,"":true}`))
+	for _, tt := range []struct {
+		name, query, want string
+	}{
+		{"Root", `$`, "[" + doc.String() + "]"},
+		{"Name", `$.scalar`, `[42]`},
+		{"NameAndIndex", `$.items[0].id`, `[1]`},
+		{"NegativeIndex", `$.items[-2].id`, `[1]`},
+		{"Null", `$.items[-1].id`, `[null]`},
+		{"EmptyName", `$['']`, `[true]`},
+		{"MissingName", `$.missing`, `[]`},
+		{"MissingIntermediate", `$.missing.id`, `[]`},
+		{"MissingChild", `$.items[0].missing`, `[]`},
+		{"IndexOutOfRange", `$.items[2].id`, `[]`},
+		{"NegativeIndexOutOfRange", `$.items[-3].id`, `[]`},
+		{"EmptyArray", `$.empty[-1]`, `[]`},
+		{"IndexOnScalar", `$.scalar[0]`, `[]`},
+		{"NameOnScalar", `$.scalar.id`, `[]`},
+		{"NameOnNull", `$.items[1].id.x`, `[]`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := MustParse(tt.query)
+			if !p.IsSingular() {
+				t.Fatalf("%s is not singular", tt.query)
+			}
+			want := p.Query(doc).Values()
+			if got := p.QueryValues(doc); !slices.Equal(got, want) || Array(got...).String() != tt.want {
+				t.Fatalf("QueryValues(%s) = %s, want %s", tt.query, Array(got...).String(), tt.want)
+			}
+			for _, limit := range []int{0, 1, 2} {
+				got := p.collectValues(doc, limit)
+				if !slices.Equal(got, want) || len(want) == 0 && got != nil {
+					t.Errorf("collectValues(%s, %d) = %v, want %v", tt.query, limit, got, want)
+				}
+				if got := p.collectValues(nil, limit); got != nil {
+					t.Errorf("collectValues(nil, %d) = %v, want nil", limit, got)
+				}
+			}
+			if got := p.QueryValues(nil); got != nil {
+				t.Errorf("QueryValues(nil) = %v, want nil", got)
+			}
+		})
+	}
+}
+
 func TestLocations(t *testing.T) {
 	doc, _ := ParseJSON([]byte(`{"a":[{"x'\\y\u0001/~":1}]}`))
 	nodes := MustParse(`$.a[0].*`).Query(doc)

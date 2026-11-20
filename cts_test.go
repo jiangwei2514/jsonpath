@@ -52,6 +52,9 @@ func TestCompliance(t *testing.T) {
 				t.Fatalf("ParseJSON(document): %v", err)
 			}
 			nodes := p.Query(doc)
+			if vals := p.QueryValues(doc); !slices.Equal(vals, nodes.Values()) {
+				t.Errorf("QueryValues(%q) differs from Query", tc.Selector)
+			}
 			got := Array(nodes.Values()...)
 			gotPaths := nodes.NormalizedPaths()
 
