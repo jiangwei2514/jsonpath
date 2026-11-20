@@ -893,8 +893,8 @@ func TestQueryResultDoesNotRetainDocument(t *testing.T) {
 }
 
 func TestValueImmutable(t *testing.T) {
-	if err := json.Unmarshal([]byte(`1`), Null()); !errors.Is(err, ErrNotZeroValue) {
-		t.Errorf("Unmarshal into Null() error = %v, want ErrNotZeroValue", err)
+	if err := json.Unmarshal([]byte(`1`), Null()); !errors.Is(err, errNotZeroValue) {
+		t.Errorf("Unmarshal into Null() error = %v, want errNotZeroValue", err)
 	}
 	if Null().Kind() != jsontext.KindNull || !Bool(true).bool() {
 		t.Fatal("shared constants were modified")
@@ -1075,7 +1075,7 @@ func FuzzValue(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		v, err := ParseJSON(data)
-		if valid := jsontext.Value(data).IsValid(); (err == nil) != valid && !errors.Is(err, errNumberOutOfRange) {
+		if valid := jsontext.Value(data).IsValid(); (err == nil) != valid && !errors.Is(err, ErrNumberOutOfRange) {
 			t.Fatalf("ParseJSON error = %v, IsValid = %v", err, valid)
 		}
 		if err != nil {
@@ -1598,8 +1598,8 @@ func TestAsFloatBoundaries(t *testing.T) {
 // of overflow).
 func TestNumberOutOfRange(t *testing.T) {
 	for _, src := range []string{`1e400`, `-1e400`, `[[1e309]]`, `{"a":1e400}`} {
-		if _, err := ParseJSON([]byte(src)); !errors.Is(err, errNumberOutOfRange) {
-			t.Errorf("ParseJSON(%s) error = %v, want errNumberOutOfRange", src, err)
+		if _, err := ParseJSON([]byte(src)); !errors.Is(err, ErrNumberOutOfRange) {
+			t.Errorf("ParseJSON(%s) error = %v, want ErrNumberOutOfRange", src, err)
 		}
 	}
 	for _, src := range []string{`1e308`, `1.7976931348623157e308`, `1e-400`, `-1e-400`, `0`, `-0`} {
@@ -1624,11 +1624,84 @@ func TestNumberOutOfRange(t *testing.T) {
 			last = err
 		}
 	}
-	if !errors.Is(last, errNumberOutOfRange) {
-		t.Errorf("Stream error = %v, want errNumberOutOfRange", last)
+	if !errors.Is(last, ErrNumberOutOfRange) {
+		t.Errorf("Stream error = %v, want ErrNumberOutOfRange", last)
 	}
-	if _, err := DecodeValue(jsontext.NewDecoder(strings.NewReader(`1e400`))); !errors.Is(err, errNumberOutOfRange) {
-		t.Errorf("DecodeValue error = %v, want errNumberOutOfRange", err)
+	if _, err := DecodeValue(jsontext.NewDecoder(strings.NewReader(`1e400`))); !errors.Is(err, ErrNumberOutOfRange) {
+		t.Errorf("DecodeValue error = %v, want ErrNumberOutOfRange", err)
+	}
+}
+
+func TestNumberConstructors(t *testing.T) {
+	for _, tt := range []struct {
+		v    *Value
+		text string
+	}{
+		{Int(0), "0"},
+		{Int(-42), "-42"},
+		{Int(math.MaxInt64), "9223372036854775807"},
+		{Int(math.MinInt64), "-9223372036854775808"},
+		{Uint(7), "7"},
+		{Uint(math.MaxUint64), "18446744073709551615"},
+		{Float(0), "0"},
+		{Float(math.Copysign(0, -1)), "-0"},
+		{Float(1.5), "1.5"},
+		{Float(-100), "-100"},
+		{Float(1e20), "100000000000000000000"},
+		{Float(1e21), "1e+21"},
+		{Float(1e-7), "1e-7"},
+		{Float(1.25e-7), "1.25e-7"},
+		{Float(0.000001), "0.000001"},
+		{Float(math.MaxFloat64), "1.7976931348623157e+308"},
+	} {
+		if tt.v.Kind() != jsontext.KindNumber || tt.v.String() != tt.text {
+			t.Errorf("got %v %s, want number %s", tt.v.Kind(), tt.v, tt.text)
+		}
+		want, err := ParseJSON([]byte(tt.text))
+		if err != nil || !tt.v.Equal(want) {
+			t.Errorf("%s: not equal to its parsed text (%v)", tt.text, err)
+		}
+	}
+	for _, f := range []float64{0, math.Copysign(0, -1), 1.5, 1e20, 1e21, 1e-6, 1e-7, 1.25e-7, 5e-324, -1e-100, math.MaxFloat64} {
+		if v, err := ValueOf(f); err != nil || Float(f).String() != v.String() {
+			t.Errorf("Float(%v) = %s, ValueOf = %v, %v; want the same text", f, Float(f), v, err)
+		}
+	}
+	if i, ok := Int(math.MinInt64).As[int64](); !ok || i != math.MinInt64 {
+		t.Errorf("Int(MinInt64).As[int64]() = %d, %v", i, ok)
+	}
+	if u, ok := Uint(math.MaxUint64).As[uint64](); !ok || u != math.MaxUint64 {
+		t.Errorf("Uint(MaxUint64).As[uint64]() = %d, %v", u, ok)
+	}
+	for _, f := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("Float(%v) did not panic", f)
+				}
+			}()
+			Float(f)
+		}()
+	}
+
+	for _, text := range []string{"0", "-0", "12", "1.50", "1E3", "2e-5", "-0.0e+00", "12345678901234567890123"} {
+		v, err := Number(text)
+		if err != nil || v.Kind() != jsontext.KindNumber || v.String() != text {
+			t.Errorf("Number(%q) = %v, %v; want the number with its text kept", text, v, err)
+		}
+	}
+	for _, text := range []string{"", "-", "01", "+1", "1.", ".5", "1e", "1e+", " 1", "1 ", "0x1", "NaN", "Infinity", "1_000"} {
+		if v, err := Number(text); err == nil || errors.Is(err, ErrNumberOutOfRange) {
+			t.Errorf("Number(%q) = %v, %v; want a syntax error", text, v, err)
+		}
+	}
+	for _, text := range []string{"1e400", "-1e309"} {
+		if _, err := Number(text); !errors.Is(err, ErrNumberOutOfRange) {
+			t.Errorf("Number(%q) error = %v, want ErrNumberOutOfRange", text, err)
+		}
+	}
+	if v, err := Number("1e-400"); err != nil || v.String() != "1e-400" {
+		t.Errorf("Number(1e-400) = %v, %v; want underflow accepted", v, err)
 	}
 }
 

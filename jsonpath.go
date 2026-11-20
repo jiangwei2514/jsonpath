@@ -139,13 +139,10 @@ func (p *Path) collectValues(root *Value, limit int) []*Value {
 
 // QueryJSON applies the query to data, which must be a valid JSON text as
 // defined by [ParseJSON]. The result is that of parsing data and calling
-// [Path.Query]. The whole of data is validated either way; a number outside
-// the range of float64 is reported only if the query materializes it, since a
-// streamed query skips the values it does not select without decoding them.
-//
-// If at least the first segment of the query can be streamed (see
-// [Path.StreamPrefix]), the query is evaluated on the token stream, so values
-// that cannot match are never materialized. Otherwise data is parsed first.
+// [Path.Query]. The whole of data is validated either way, but values that
+// the query cannot select may be skipped without being decoded, like
+// [Path.Stream] does; a number outside the range of float64 is therefore
+// reported, as [ErrNumberOutOfRange], only if the query decodes it.
 func (p *Path) QueryJSON(data []byte, opts ...jsontext.Options) (NodeList, error) {
 	var nodes NodeList
 	var err error

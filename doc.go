@@ -39,18 +39,23 @@
 // results of a segment are concatenated in selector order (Section 2.5.1.2),
 // and the children of an object are visited in document order, as Sections
 // 2.3.2.2 and 2.3.5.2 permit, since the order of the members of an object is
-// not stipulated. Parts of the input that cannot match are skipped without
-// being materialized; see [Path.StreamPrefix] for which parts of a query are
-// streamed.
+// not stipulated.
 //
-// Name and index selectors (including several in one segment, such as
-// $[0,1], $['b','a'] or $[-1]), wildcards, filters that do not refer to the
-// root, and slices with a positive step are all streamed. Negative indexes and
-// negative slice bounds need the length of the array, so only a window of its
-// last elements is kept instead of the whole array; for a negative index or
-// slice start the window holds raw JSON text, and only the selected elements
-// are decoded. When a selector matches
-// before an earlier selector of the same segment, as in $['b','a'] on a
-// document where "a" comes first, its value is kept until its turn comes.
-// Kept values are decoded in full, so they cost their whole size.
+// Parts of the input that the query cannot select are skipped without being
+// decoded. Some selectors have to keep part of the input until they can
+// produce their results:
+//
+//   - a selector that matches before an earlier selector of the same
+//     segment, as in $['b','a'] on a document where "a" comes first, keeps
+//     its value until its turn comes
+//   - negative indexes and slice bounds, as in $[-1] or $[:-2], keep the
+//     trailing elements of the array that they can reach
+//   - a filter keeps each candidate while it is tested
+//
+// Some segments, such as descendant segments and slices with a negative step,
+// are evaluated in memory, together with the segments after them, on the
+// value they apply to, and a filter that refers to the root ($) decodes the
+// whole document. How a query is split between streaming and in-memory
+// evaluation is not part of the API and may change; it affects memory use and
+// speed, not which values are selected.
 package jsonpath

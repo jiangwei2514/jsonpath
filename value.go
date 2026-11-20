@@ -237,11 +237,13 @@ func newInt(i int64) *Value {
 	return newNumber(strconv.FormatInt(i, 10), float64(i))
 }
 
-// errNumberOutOfRange is returned when a JSON number is too large for a
-// float64. RFC 9535 Section 2.1 requires an implementation to indicate an
-// overflow rather than to malfunction silently, and two numbers that both
-// became +Inf would compare equal.
-var errNumberOutOfRange = errors.New("jsonpath: JSON number out of the range of float64")
+// ErrNumberOutOfRange is returned when a JSON number is outside the range of
+// float64, such as 1e400, by the functions that decode JSON and by [Number].
+// It may be wrapped; use [errors.Is] to test for it. RFC 9535 Section 2.1
+// requires an implementation to indicate an overflow rather than to
+// malfunction silently, and two numbers that both became +Inf would compare
+// equal. A number that underflows to zero is not an error.
+var ErrNumberOutOfRange = errors.New("jsonpath: JSON number out of the range of float64")
 
 // numberValue returns the float64 value of already validated JSON number text,
 // and reports whether it is representable: the text must denote a finite
@@ -304,6 +306,99 @@ func numberFromText(text string) (*Value, bool) {
 		return nil, false
 	}
 	return newNumber(text, f), true
+}
+
+// Int returns a JSON number holding i, written in decimal. [Value.As]
+// converts it back to i exactly, but comparisons and [Value.Equal] use its
+// float64 value, which rounds integers beyond 2^53.
+func Int(i int64) *Value { return newInt(i) }
+
+// Uint is like [Int] for an unsigned integer.
+func Uint(u uint64) *Value {
+	if u < smallIntMax {
+		return smallInts[u]
+	}
+	return newNumber(strconv.FormatUint(u, 10), float64(u))
+}
+
+// Float returns a JSON number holding f, written as the shortest text that
+// reads back as f, in the format of encoding/json. It panics if f is NaN or
+// an infinity, which JSON cannot represent.
+func Float(f float64) *Value {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		panic(fmt.Sprintf("jsonpath: Float(%v): not a JSON number", f))
+	}
+	format := byte('f')
+	if abs := math.Abs(f); abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		format = 'e'
+	}
+	b := strconv.AppendFloat(make([]byte, 0, 24), f, format, -1, 64)
+	if format == 'e' {
+		// Shorten an exponent such as e-07 to e-7.
+		if n := len(b); n >= 4 && b[n-4] == 'e' && b[n-3] == '-' && b[n-2] == '0' {
+			b[n-2] = b[n-1]
+			b = b[:n-1]
+		}
+	}
+	return newNumber(string(b), f)
+}
+
+// Number returns a JSON number whose text is text, which must be a JSON
+// number (RFC 8259 Section 6) without surrounding whitespace. The text is
+// kept as is, like the numbers of a parsed document, so that [Value.As] and
+// encoding see it unchanged. Number returns [ErrNumberOutOfRange] if the
+// number is outside the range of float64, and an error if text is not a JSON
+// number.
+func Number(text string) (*Value, error) {
+	if !isJSONNumber(text) {
+		return nil, fmt.Errorf("jsonpath: invalid JSON number %q", text)
+	}
+	if !fitsLen(len(text)) {
+		return nil, errValueTooLong
+	}
+	v, ok := numberFromText(text)
+	if !ok {
+		return nil, ErrNumberOutOfRange
+	}
+	return v, nil
+}
+
+// isJSONNumber reports whether s is a JSON number:
+//
+//	number = [ "-" ] ( "0" / digit1-9 *DIGIT ) [ "." 1*DIGIT ] [ ( "e" / "E" ) [ "-" / "+" ] 1*DIGIT ]
+func isJSONNumber(s string) bool {
+	i := 0
+	digits := func() int {
+		start := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		return i - start
+	}
+	if i < len(s) && s[i] == '-' {
+		i++
+	}
+	if i < len(s) && s[i] == '0' {
+		i++
+	} else if digits() == 0 {
+		return false
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		if digits() == 0 {
+			return false
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		if digits() == 0 {
+			return false
+		}
+	}
+	return i == len(s)
 }
 
 // String returns a JSON string. It panics if s is longer than
@@ -790,7 +885,8 @@ func (v *Value) MarshalJSONTo(enc *jsontext.Encoder) error {
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom. Since Values
 // are immutable, v must point to a zero Value, e.g. new(Value), and must not
-// be nil. A Value must not be unmarshaled into once it is part of a shared tree.
+// be nil; unmarshaling into a Value that already holds a JSON value returns an
+// error. A Value must not be unmarshaled into once it is part of a shared tree.
 func (v *Value) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	if err := v.checkUnmarshal(); err != nil {
 		return err
@@ -803,15 +899,15 @@ func (v *Value) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	return nil
 }
 
-// ErrNotZeroValue is returned when unmarshaling into a Value that already
+// errNotZeroValue is returned when unmarshaling into a Value that already
 // holds a JSON value. Values may be shared (for example [Null] and [Bool]
 // return shared instances, and query results point into the document), so
 // they are never modified in place.
-var ErrNotZeroValue = errors.New("jsonpath: cannot unmarshal into a non-zero Value")
+var errNotZeroValue = errors.New("jsonpath: cannot unmarshal into a non-zero Value")
 
 func (v *Value) checkUnmarshal() error {
 	if v.kind != jsontext.KindInvalid {
-		return ErrNotZeroValue
+		return errNotZeroValue
 	}
 	return nil
 }
@@ -837,10 +933,9 @@ func ValueOf(x any) (*Value, error) {
 // (RFC 7493), invalid UTF-8 and duplicate object member names are rejected;
 // opts may change this.
 //
-// A number outside the range of float64 (such as 1e400) is reported as an
-// error: RFC 9535 Section 2.1 requires an indication of overflow, and a number
-// silently rounded to +Inf would compare equal to every other such number. A
-// number that underflows to zero is accepted, as IEEE 754 arithmetic rounds it.
+// A number outside the range of float64 (such as 1e400) is reported as
+// [ErrNumberOutOfRange]. A number that underflows to zero is accepted, as
+// IEEE 754 arithmetic rounds it.
 func ParseJSON(data []byte, opts ...jsontext.Options) (*Value, error) {
 	// A *bytes.Buffer lets jsontext decode straight out of data instead of
 	// copying it into a growing internal buffer.
@@ -850,7 +945,7 @@ func ParseJSON(data []byte, opts ...jsontext.Options) (*Value, error) {
 // ReadJSON reads a single JSON text from r, which must contain nothing else
 // apart from whitespace. Extra JSON tokens produce [ErrTrailingData]; malformed
 // trailing input produces a decoder syntax error. Numbers outside the range
-// of float64 are rejected, like [ParseJSON].
+// of float64 are rejected with [ErrNumberOutOfRange], like [ParseJSON].
 func ReadJSON(r io.Reader, opts ...jsontext.Options) (*Value, error) {
 	return readJSON(r, false, opts)
 }
@@ -883,7 +978,7 @@ func expectEOF(dec *jsontext.Decoder) error {
 }
 
 // DecodeValue reads the next JSON value from dec. Numbers outside the range of
-// float64 are rejected, like [ParseJSON].
+// float64 are rejected with [ErrNumberOutOfRange], like [ParseJSON].
 func DecodeValue(dec *jsontext.Decoder) (*Value, error) {
 	return decodeValue(dec, false, false)
 }
@@ -1276,7 +1371,7 @@ func (d *valueDecoder) leafText(kind jsontext.Kind, b []byte) (*Value, error) {
 	if kind == jsontext.KindNumber {
 		f, ok := numberValue(s)
 		if !ok {
-			return nil, errNumberOutOfRange
+			return nil, ErrNumberOutOfRange
 		}
 		v.f = f
 	}

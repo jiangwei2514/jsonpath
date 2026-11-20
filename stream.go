@@ -185,28 +185,12 @@ func streamPrefix(q *query, absRef bool) (int, []streamPlan) {
 	return len(q.segments), plans
 }
 
-// StreamPrefix reports how many leading segments of the query are evaluated
-// directly on the token stream by [Path.Stream] and [Path.StreamDecoder].
-// The segments after them are evaluated in memory on each value the prefix
-// selects.
-//
-// If streamed equals total and total is non-zero, evaluation does not need
-// to materialize the document as a whole before selecting results. This is
-// not a memory bound. The root query $ returns (0, 0) and materializes the
-// whole value with the decoded APIs. A streamed segment also keeps, until it
-// can emit them:
-//
-//   - the value of a selector that matches before an earlier selector of the
-//     same segment, such as the member "big" of $['z','big'] when it comes
-//     before "z" in the document; the whole value is decoded and kept,
-//     however little of it the following segments select
-//   - the trailing array elements that a negative index or slice bound can
-//     reach, such as the last element for $[-1]; for a negative index or
-//     slice start they are kept as raw JSON text, and only the selected ones
-//     are decoded
-//
-// The segments after such a value are evaluated on it in memory.
-func (p *Path) StreamPrefix() (streamed, total int) {
+// streamedSegments reports how many leading segments of the query are
+// evaluated directly on the token stream, and the number of segments. The
+// segments after them are evaluated in memory on each value the streamed ones
+// select. It is internal: the split is an implementation detail that may
+// change between versions.
+func (p *Path) streamedSegments() (streamed, total int) {
 	return p.streamPrefix, len(p.q.segments)
 }
 
@@ -227,10 +211,9 @@ func (p *Path) Stream(r io.Reader, opts ...jsontext.Options) iter.Seq2[Node, err
 }
 
 // StreamValues is like [Path.Stream] but yields only the values of the nodes,
-// in the same order as [Path.QueryValues]. No location is tracked, so it is a
-// little cheaper than Stream, which allocates the locations by chunk (see
-// locArena); use it when the Normalized Path or the JSON Pointer of a node is
-// not needed.
+// in the same order as [Path.QueryValues]. No location is tracked, so it is
+// cheaper than Stream; use it when the Normalized Path or the JSON Pointer of
+// a node is not needed.
 //
 // Apart from whitespace, r must contain nothing but the JSON value.
 func (p *Path) StreamValues(r io.Reader, opts ...jsontext.Options) iter.Seq2[*Value, error] {
@@ -240,20 +223,16 @@ func (p *Path) StreamValues(r io.Reader, opts ...jsontext.Options) iter.Seq2[*Va
 }
 
 // StreamRaw is like [Path.StreamValues] but yields the JSON text of each
-// resulting value instead of decoding it into a [*Value]. A value that the
-// stream reaches as a result is never decoded: its text is read past like a
-// skipped value, which saves most of the cost of the results when they are
-// decoded into Go values anyway, for example with [encoding/json/v2.Unmarshal], or passed
-// on as they are. A filter of the last segment still decodes the members of a
-// candidate that it tests, and nothing else: they are taken out of its text,
-// which is validated once.
+// resulting value instead of decoding it into a [*Value]. This saves the cost
+// of decoding results that are decoded into Go values anyway, for example
+// with [encoding/json/v2.Unmarshal], or passed on as they are.
 //
-// The text is the exact input text of the value, without the whitespace
-// around it, when the stream reaches the value directly. A value selected
-// from one that had to be decoded on the way, by the segments evaluated in
-// memory or after a value kept in memory (see [Path.StreamPrefix]), is yielded
-// as its compact encoding by [Value.AppendJSON] instead; both denote the same
-// JSON value. The results are those of StreamValues, in the same order.
+// When the stream reaches a value directly, its text is the exact input text,
+// without the surrounding whitespace. A value selected from a part of the
+// input that had to be decoded first (see Streaming in the package
+// documentation) is yielded as its compact encoding by [Value.AppendJSON]
+// instead; both denote the same JSON value. The results are those of
+// StreamValues, in the same order.
 //
 // The yielded text is valid only until the next iteration and must not be
 // modified; use [bytes.Clone] to keep it.

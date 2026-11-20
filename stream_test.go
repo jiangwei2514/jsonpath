@@ -104,7 +104,7 @@ func TestStreamCompliance(t *testing.T) {
 	}
 }
 
-func TestStreamPrefix(t *testing.T) {
+func TestStreamedSegments(t *testing.T) {
 	tests := []struct {
 		query           string
 		streamed, total int
@@ -135,9 +135,9 @@ func TestStreamPrefix(t *testing.T) {
 		{`$..a[?@.x == $.y]`, 0, 2},
 	}
 	for _, tt := range tests {
-		s, n := MustParse(tt.query).StreamPrefix()
+		s, n := MustParse(tt.query).streamedSegments()
 		if s != tt.streamed || n != tt.total {
-			t.Errorf("%s: StreamPrefix() = %d, %d; want %d, %d", tt.query, s, n, tt.streamed, tt.total)
+			t.Errorf("%s: streamedSegments() = %d, %d; want %d, %d", tt.query, s, n, tt.streamed, tt.total)
 		}
 	}
 }
@@ -288,7 +288,7 @@ func TestQueryJSONStrategies(t *testing.T) {
 		{`$..a`, false},
 		{`$.a[?@.x == $.y]`, false},
 	} {
-		s, _ := MustParse(tt.query).StreamPrefix()
+		s, _ := MustParse(tt.query).streamedSegments()
 		if got := s > 0; got != tt.streamed {
 			t.Errorf("%s: streamed = %v, want %v", tt.query, got, tt.streamed)
 		}
@@ -791,8 +791,8 @@ func TestStreamValuesAllocs(t *testing.T) {
 
 // TestStreamSelectors checks the segments that select children by several
 // names or indexes, or by a negative index or bound, against in-memory
-// evaluation. All of these segments are streamed, so StreamPrefix covers the
-// whole query, but the segments after a value they keep run on it in memory.
+// evaluation. All of these segments are streamed, so streamedSegments covers
+// the whole query, but the segments after a value they keep run on it in memory.
 func TestStreamSelectors(t *testing.T) {
 	const doc = `{
 	  "a": [0,1,2,3,4,5,6,7,8,9],
@@ -835,8 +835,8 @@ func TestStreamSelectors(t *testing.T) {
 	}
 	for _, selector := range selectors {
 		p := MustParse(selector)
-		if streamed, total := p.StreamPrefix(); streamed != total {
-			t.Errorf("%q: StreamPrefix() = %d, %d; want the whole query streamed", selector, streamed, total)
+		if streamed, total := p.streamedSegments(); streamed != total {
+			t.Errorf("%q: streamedSegments() = %d, %d; want the whole query streamed", selector, streamed, total)
 		}
 		want := p.Query(mustParseJSON(t, []byte(doc)))
 		got, err := collect(t, p.Stream(strings.NewReader(doc)))

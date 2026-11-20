@@ -191,7 +191,7 @@ See the [Function](https://pkg.go.dev/github.com/jiangwei2514/jsonpath#Function)
 
 ### Values and reuse
 
-- Values preserve object member order and number text. `Array` and `Object` copy input slices but share child values; `ValueOf` converts Go values into JSON.
+- Values preserve object member order and number text. `Array` and `Object` copy input slices but share child values; `Int`, `Uint`, `Float` and `Number` build numbers; `ValueOf` converts Go values into JSON.
 - Values and the internal slices returned by `Elems` and `Members` are read-only. Query results may share values with the input tree. Use `Null()` for JSON null; a nil `*Value` means a missing value.
 - Create reusable paths with `Parse` or `MustParse`; they can be queried concurrently against immutable values. Do not share Reader/Decoder inputs concurrently.
 
@@ -199,7 +199,7 @@ See [Value](https://pkg.go.dev/github.com/jiangwei2514/jsonpath#Value) for scala
 
 ## Streaming behavior
 
-Queries stream a prefix to skip unrelated values, then evaluate remaining segments in memory. Memory use depends on selected values, filter candidates and buffering; selecting `$` or using a root-dependent filter requires the whole decoded value. `StreamPrefix()` reports capabilities, not a memory bound.
+Queries stream a prefix to skip unrelated values, then evaluate remaining segments in memory. Memory use depends on selected values, filter candidates and buffering; selecting `$` or using a root-dependent filter requires the whole decoded value. How a query is split between streaming and in-memory evaluation is an implementation detail and may change between versions.
 
 Stopping `Stream` early leaves unread input unvalidated. `StreamDecoder` instead attempts to skip the rest of the current value; this may perform more I/O. Check the next decoder read for cleanup errors; recovery after an error is not guaranteed.
 
@@ -321,7 +321,7 @@ To regenerate the performance tables, run `go run ./cmd/benchreadme` from `bench
 
 ## Important limits
 
-- **Numbers**: comparisons and `Equal` use `float64`; distinct large integers may compare equal, even though `As[int64]` can convert their original text exactly. Decoding rejects overflow such as `1e400` but accepts underflow to zero. Streaming range-checks decoded numbers, not skipped numbers or direct raw results.
+- **Numbers**: comparisons and `Equal` use `float64`; distinct large integers may compare equal, even though `As[int64]` can convert their original text exactly. Decoding rejects overflow such as `1e400` with `ErrNumberOutOfRange` but accepts underflow to zero. Streaming range-checks decoded numbers, not skipped numbers or direct raw results.
 - **Errors**: single-document APIs reject trailing input. Use `errors.Is` and `errors.As` to identify errors; see the API documentation for specific types.
 
 <details>
