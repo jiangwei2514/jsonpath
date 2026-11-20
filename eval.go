@@ -113,8 +113,8 @@ func (q *query) collectValues(root, cur *Value, limit int) []*Value {
 
 // firstValue evaluates q until it finds limit nodes, which must be at least 1,
 // and returns the value of the first one and the number of nodes found. Unlike
-// collectValues it builds no slice, which is what value(), QueryOne and
-// QueryFirst need: they only look at the first node and at whether there is
+// collectValues it builds no slice, which is what value(), Results.One and
+// Results.First need: they only look at the first node and at whether there is
 // a second one.
 func (q *query) firstValue(root, cur *Value, limit int) (*Value, int) {
 	if q.singular {
@@ -166,7 +166,7 @@ type walker struct {
 	root *Value // used by absolute queries inside filters
 	segs []*segment
 	// track is how the locations of the nodes are built, as set by start. It
-	// is trackNone, the zero value, everywhere but Path.Query and Path.Stream.
+	// is trackNone, the zero value, unless Path.Nodes requested locations.
 	track trackMode
 	// cur is the location of the node being visited when track is
 	// trackEager: the locations are created as the nodes are visited, which
@@ -226,7 +226,7 @@ const (
 // means that the paths are not tracked, and then no frame is pushed at all.
 //
 // The backing array of the frame stack is kept: a walker that is started again,
-// such as the one Path.Stream starts once per streamed value, reuses it. The
+// such as the streamer's walker started once per streamed value, reuses it. The
 // frames above the first one are always pushed before they are read, so the
 // stale ones left by a previous walk are never seen.
 func (w *walker) start(loc *location) {
@@ -246,7 +246,7 @@ func (w *walker) start(loc *location) {
 // tracked reports whether the walk builds the locations of the nodes it emits.
 //
 // Selectors branch on it and call walk directly when it is false, so that the
-// walks that track nothing, such as QueryValues, keep exactly the call depth
+// walks that track nothing, such as Path.Values, keep exactly the call depth
 // they have always had: they run once per visited node of every query.
 func (w *walker) tracked() bool { return w.track != trackNone }
 

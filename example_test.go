@@ -14,7 +14,7 @@ func Example() {
 	]}}`)
 
 	p := jsonpath.MustParse(`$.store.book[?@.price < 10].title`)
-	nodes, err := p.QueryJSON(data)
+	nodes, err := p.Nodes(jsonpath.FromJSON(data)).Collect()
 	if err != nil {
 		panic(err)
 	}

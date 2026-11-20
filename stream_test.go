@@ -49,7 +49,7 @@ func collectRaw(seq iter.Seq2[jsontext.Value, error], opts ...jsontext.Options) 
 // queryJSONRaw decodes, with opts, the JSON texts that QueryJSONRaw returns,
 // once all of them have been collected.
 func queryJSONRaw(p *Path, data []byte, opts ...jsontext.Options) ([]*Value, error) {
-	raws, err := p.QueryJSONRaw(data, opts...)
+	raws, err := p.Raw(FromJSON(data, opts...)).Collect()
 	if err != nil {
 		return nil, err
 	}
@@ -83,8 +83,8 @@ func TestStreamCompliance(t *testing.T) {
 		t.Run(tc.Name, func(t *testing.T) {
 			p := MustParse(tc.Selector)
 			doc := mustParseJSON(t, tc.Document)
-			want := p.Query(doc)
-			got, err := collect(t, p.Stream(bytes.NewReader(tc.Document)))
+			want := mustNodes(p.Nodes(FromValue(doc)).Collect())
+			got, err := collect(t, p.Nodes(FromReader(bytes.NewReader(tc.Document))).All())
 			if err != nil {
 				t.Fatalf("Stream(%q): %v", tc.Selector, err)
 			}
@@ -92,7 +92,7 @@ func TestStreamCompliance(t *testing.T) {
 				t.Errorf("Stream(%q)\n got: %v %q\nwant: %v %q", tc.Selector,
 					Array(got.Values()...), got.NormalizedPaths(), Array(want.Values()...), want.NormalizedPaths())
 			}
-			raw, err := collectRaw(p.StreamRaw(bytes.NewReader(tc.Document)))
+			raw, err := collectRaw(p.Raw(FromReader(bytes.NewReader(tc.Document))).All())
 			if err != nil || !Array(raw...).Equal(Array(want.Values()...)) {
 				t.Errorf("StreamRaw(%q)\n got: %v, %v\nwant: %v", tc.Selector, Array(raw...), err, Array(want.Values()...))
 			}
@@ -145,20 +145,20 @@ func TestStreamedSegments(t *testing.T) {
 func TestStreamErrors(t *testing.T) {
 	p := MustParse(`$.a`)
 
-	nodes, err := collect(t, p.Stream(strings.NewReader(`{"a":1,"b":}`)))
+	nodes, err := collect(t, p.Nodes(FromReader(strings.NewReader(`{"a":1,"b":}`))).All())
 	if err == nil || len(nodes) != 1 || nodes[0].Value.text() != "1" {
 		t.Errorf("syntax error after match: nodes=%v err=%v", nodes.Values(), err)
 	}
-	if _, err := collect(t, p.Stream(strings.NewReader(`{"a":1} {}`))); err == nil {
+	if _, err := collect(t, p.Nodes(FromReader(strings.NewReader(`{"a":1} {}`))).All()); err == nil {
 		t.Error("trailing data: want error")
 	}
-	if _, err := collect(t, p.Stream(strings.NewReader(``))); err == nil {
+	if _, err := collect(t, p.Nodes(FromReader(strings.NewReader(``))).All()); err == nil {
 		t.Error("empty input: want error")
 	}
-	if _, err := collect(t, p.Stream(strings.NewReader(`{"a":1,"a":2}`))); err == nil {
+	if _, err := collect(t, p.Nodes(FromReader(strings.NewReader(`{"a":1,"a":2}`))).All()); err == nil {
 		t.Error("duplicate names: want error")
 	}
-	nodes, err = collect(t, p.Stream(strings.NewReader(`{"a":1,"a":2}`), jsontext.AllowDuplicateNames(true)))
+	nodes, err = collect(t, p.Nodes(FromReader(strings.NewReader(`{"a":1,"a":2}`), jsontext.AllowDuplicateNames(true))).All())
 	if err != nil || len(nodes) != 1 || nodes[0].Value.text() != "1" {
 		t.Errorf("duplicate names allowed: nodes=%v err=%v", nodes.Values(), err)
 	}
@@ -175,7 +175,7 @@ func TestStreamDecoderNDJSON(t *testing.T) {
 	dec := jsontext.NewDecoder(strings.NewReader(input))
 	var got []string
 	for first := true; dec.PeekKind() != jsontext.KindInvalid; first = false {
-		for n, err := range p.StreamDecoder(dec) {
+		for n, err := range p.Nodes(FromDecoder(dec)).All() {
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -207,7 +207,7 @@ func TestStreamDecoderNested(t *testing.T) {
 			dec.SkipValue()
 			continue
 		}
-		for n, err := range p.StreamDecoder(dec) {
+		for n, err := range p.Nodes(FromDecoder(dec)).All() {
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -248,7 +248,7 @@ func TestStreamSkipsUnselected(t *testing.T) {
 	data := largeDocument(2000)
 	p := MustParse(`$.target`)
 	streamAllocs := testing.AllocsPerRun(5, func() {
-		for _, err := range p.Stream(bytes.NewReader(data)) {
+		for _, err := range p.Nodes(FromReader(bytes.NewReader(data))).All() {
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -259,13 +259,13 @@ func TestStreamSkipsUnselected(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p.Query(root)
+		p.Nodes(FromValue(root)).Collect()
 	})
 	if streamAllocs > 100 || streamAllocs*50 > parseAllocs {
 		t.Errorf("Stream allocs = %v, ParseJSON and Query allocs = %v", streamAllocs, parseAllocs)
 	}
 	queryAllocs := testing.AllocsPerRun(5, func() {
-		if _, err := p.QueryJSON(data); err != nil {
+		if _, err := nodeResults(p.Nodes(FromJSON(data)).Collect()); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -302,12 +302,12 @@ func TestQueryJSONStrategies(t *testing.T) {
 			{`  `, io.ErrUnexpectedEOF},
 			{`{"a":1,"b":{"c":1,"c":2}}`, jsontext.ErrDuplicateName},
 		} {
-			nodes, err := p.QueryJSON([]byte(bad.doc))
+			nodes, err := nodeResults(p.Nodes(FromJSON([]byte(bad.doc))).Collect())
 			if nodes != nil || !errors.Is(err, bad.want) || !strings.HasPrefix(err.Error(), "jsonpath: invalid JSON document: ") {
 				t.Errorf("%s on %q: nodes = %v, err = %v; want no nodes and %v", tt.query, bad.doc, nodes.Values(), err, bad.want)
 			}
 		}
-		if nodes, err := p.QueryJSON([]byte(`{"a":1,"b":}`)); nodes != nil || err == nil {
+		if nodes, err := nodeResults(p.Nodes(FromJSON([]byte(`{"a":1,"b":}`))).Collect()); nodes != nil || err == nil {
 			t.Errorf("%s: syntax error after match: nodes = %v, err = %v", tt.query, nodes.Values(), err)
 		}
 	}
@@ -318,7 +318,7 @@ func TestQueryJSONStrategies(t *testing.T) {
 func TestQueryJSONDoesNotModifyInput(t *testing.T) {
 	const doc = `{"a":[{"b":"x"},{"b":"y"}],"c":"z"}`
 	data := []byte(doc)
-	nodes, err := MustParse(`$.a[*].b`).QueryJSON(data)
+	nodes, err := nodeResults(MustParse(`$.a[*].b`).Nodes(FromJSON(data)).Collect())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +352,7 @@ func TestQueryJSONRawWindow(t *testing.T) {
 	} {
 		p := MustParse(query)
 		data := []byte(doc)
-		nodes, err := p.QueryJSON(data)
+		nodes, err := nodeResults(p.Nodes(FromJSON(data)).Collect())
 		if err != nil {
 			t.Fatalf("%s: %v", query, err)
 		}
@@ -360,7 +360,7 @@ func TestQueryJSONRawWindow(t *testing.T) {
 			t.Errorf("%s: data = %s", query, data)
 		}
 		clear(data)
-		want := p.Query(root)
+		want := mustNodes(p.Nodes(FromValue(root)).Collect())
 		if got, w := Array(nodes.Values()...).String(), Array(want.Values()...).String(); got != w {
 			t.Errorf("%s: values = %s, want %s", query, got, w)
 		}
@@ -407,7 +407,7 @@ func TestStreamRaw(t *testing.T) {
 	} {
 		p := MustParse(tt.query)
 		var got []string
-		for raw, err := range p.StreamRaw(iotest.OneByteReader(strings.NewReader(doc))) {
+		for raw, err := range p.Raw(FromReader(iotest.OneByteReader(strings.NewReader(doc)))).All() {
 			if err != nil {
 				t.Fatalf("StreamRaw(%s): %v", tt.query, err)
 			}
@@ -417,7 +417,7 @@ func TestStreamRaw(t *testing.T) {
 			t.Errorf("StreamRaw(%s) = %q, want %q", tt.query, got, tt.want)
 		}
 		data := []byte(doc)
-		vals, err := p.QueryJSONRaw(data)
+		vals, err := p.Raw(FromJSON(data)).Collect()
 		if err != nil {
 			t.Fatalf("QueryJSONRaw(%s): %v", tt.query, err)
 		}
@@ -431,7 +431,7 @@ func TestStreamRaw(t *testing.T) {
 	}
 
 	data := []byte(doc)
-	vals, err := MustParse(`$.a[-1,0]`).QueryJSONRaw(data)
+	vals, err := MustParse(`$.a[-1,0]`).Raw(FromJSON(data)).Collect()
 	if err != nil || len(vals) != 2 {
 		t.Fatalf("QueryJSONRaw: %q, %v", vals, err)
 	}
@@ -513,11 +513,11 @@ func TestRawValue(t *testing.T) {
 		`$[?@.a == 3 && @['é'] == true]`,
 	} {
 		p := MustParse(query)
-		want := p.QueryValues(root)
+		want := mustResult(p.Values(FromValue(root)).Collect())
 		if len(want) == 0 {
 			t.Fatalf("%s selects nothing", query)
 		}
-		raw, err := collectRaw(p.StreamRaw(iotest.OneByteReader(strings.NewReader(doc))))
+		raw, err := collectRaw(p.Raw(FromReader(iotest.OneByteReader(strings.NewReader(doc)))).All())
 		if err != nil || !Array(raw...).Equal(Array(want...)) {
 			t.Errorf("StreamRaw(%s) = %v, %v; want %v", query, Array(raw...), err, Array(want...))
 		}
@@ -592,8 +592,8 @@ func TestStreamFilterProjection(t *testing.T) {
 		`$.a[?length(@) > 2].t`,
 	} {
 		p := MustParse(selector)
-		want := p.Query(mustParseJSON(t, []byte(doc)))
-		got, err := collect(t, p.Stream(strings.NewReader(doc)))
+		want := mustNodes(p.Nodes(FromValue(mustParseJSON(t, []byte(doc)))).Collect())
+		got, err := collect(t, p.Nodes(FromReader(strings.NewReader(doc))).All())
 		if err != nil {
 			t.Fatalf("Stream(%q): %v", selector, err)
 		}
@@ -617,9 +617,9 @@ func TestStreamValues(t *testing.T) {
 		`$.nope`,
 	} {
 		p := MustParse(selector)
-		want := p.QueryValues(mustParseJSON(t, []byte(doc)))
+		want := mustResult(p.Values(FromValue(mustParseJSON(t, []byte(doc)))).Collect())
 		var got []*Value
-		for v, err := range p.StreamValues(strings.NewReader(doc)) {
+		for v, err := range p.Values(FromReader(strings.NewReader(doc))).All() {
 			if err != nil {
 				t.Fatalf("StreamValues(%q): %v", selector, err)
 			}
@@ -633,7 +633,7 @@ func TestStreamValues(t *testing.T) {
 	for _, doc := range []string{`{"a":}`, `{"a":1} {}`, ``} {
 		p := MustParse(`$.a`)
 		var last error
-		for _, err := range p.StreamValues(strings.NewReader(doc)) {
+		for _, err := range p.Values(FromReader(strings.NewReader(doc))).All() {
 			last = err
 		}
 		if last == nil {
@@ -650,7 +650,7 @@ func TestStreamDecoderValues(t *testing.T) {
 	dec := jsontext.NewDecoder(strings.NewReader(in))
 	var names []string
 	for dec.PeekKind() != jsontext.KindInvalid {
-		for v, err := range p.StreamDecoderValues(dec) {
+		for v, err := range p.Values(FromDecoder(dec)).All() {
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -664,7 +664,7 @@ func TestStreamDecoderValues(t *testing.T) {
 	p = MustParse(`$.a[*]`)
 	dec = jsontext.NewDecoder(strings.NewReader(`{"a":[1,2],"tail":3} {"next":true}`))
 	count := 0
-	for v, err := range p.StreamDecoderValues(dec) {
+	for v, err := range p.Values(FromDecoder(dec)).All() {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -691,7 +691,7 @@ func TestStreamDecoderStopOnError(t *testing.T) {
 	}{
 		{"nodes", func(dec *jsontext.Decoder) iter.Seq2[string, error] {
 			return func(yield func(string, error) bool) {
-				for n, err := range p.StreamDecoder(dec) {
+				for n, err := range p.Nodes(FromDecoder(dec)).All() {
 					if !yield(n.Value.String(), err) {
 						return
 					}
@@ -700,7 +700,7 @@ func TestStreamDecoderStopOnError(t *testing.T) {
 		}},
 		{"values", func(dec *jsontext.Decoder) iter.Seq2[string, error] {
 			return func(yield func(string, error) bool) {
-				for v, err := range p.StreamDecoderValues(dec) {
+				for v, err := range p.Values(FromDecoder(dec)).All() {
 					if !yield(v.String(), err) {
 						return
 					}
@@ -709,7 +709,7 @@ func TestStreamDecoderStopOnError(t *testing.T) {
 		}},
 		{"raw", func(dec *jsontext.Decoder) iter.Seq2[string, error] {
 			return func(yield func(string, error) bool) {
-				for raw, err := range p.StreamDecoderRaw(dec) {
+				for raw, err := range p.Raw(FromDecoder(dec)).All() {
 					if !yield(string(raw), err) {
 						return
 					}
@@ -773,11 +773,11 @@ func TestStreamValuesAllocs(t *testing.T) {
 	data := largeDocument(2000)
 	p := MustParse(`$.items[*].price`)
 	nodeAllocs := testing.AllocsPerRun(5, func() {
-		for range p.Stream(bytes.NewReader(data)) {
+		for range p.Nodes(FromReader(bytes.NewReader(data))).All() {
 		}
 	})
 	valueAllocs := testing.AllocsPerRun(5, func() {
-		for range p.StreamValues(bytes.NewReader(data)) {
+		for range p.Values(FromReader(bytes.NewReader(data))).All() {
 		}
 	})
 	// Selecting 2000 items and their prices allocates 4000 locations. Allowing
@@ -838,8 +838,8 @@ func TestStreamSelectors(t *testing.T) {
 		if streamed, total := p.streamedSegments(); streamed != total {
 			t.Errorf("%q: streamedSegments() = %d, %d; want the whole query streamed", selector, streamed, total)
 		}
-		want := p.Query(mustParseJSON(t, []byte(doc)))
-		got, err := collect(t, p.Stream(strings.NewReader(doc)))
+		want := mustNodes(p.Nodes(FromValue(mustParseJSON(t, []byte(doc)))).Collect())
+		got, err := collect(t, p.Nodes(FromReader(strings.NewReader(doc))).All())
 		if err != nil {
 			t.Fatalf("Stream(%q): %v", selector, err)
 		}
@@ -848,7 +848,7 @@ func TestStreamSelectors(t *testing.T) {
 				Array(got.Values()...), got.NormalizedPaths(), Array(want.Values()...), want.NormalizedPaths())
 		}
 		var vals []*Value
-		for v, err := range p.StreamValues(strings.NewReader(doc)) {
+		for v, err := range p.Values(FromReader(strings.NewReader(doc))).All() {
 			if err != nil {
 				t.Fatalf("StreamValues(%q): %v", selector, err)
 			}
@@ -859,7 +859,7 @@ func TestStreamSelectors(t *testing.T) {
 		}
 		// One byte at a time, so that the decoder refills its buffer within
 		// the values that the raw text of the results is read from.
-		raw, err := collectRaw(p.StreamRaw(iotest.OneByteReader(strings.NewReader(doc))))
+		raw, err := collectRaw(p.Raw(FromReader(iotest.OneByteReader(strings.NewReader(doc)))).All())
 		if err != nil || !Array(raw...).Equal(Array(want.Values()...)) {
 			t.Errorf("StreamRaw(%q)\n got: %v, %v\nwant: %v", selector, Array(raw...), err, Array(want.Values()...))
 		}
@@ -891,7 +891,7 @@ func TestStreamSelectorsIncremental(t *testing.T) {
 		p := MustParse(selector)
 		r := &countingReader{r: strings.NewReader(doc)}
 		var first *Value
-		for n, err := range p.Stream(r) {
+		for n, err := range p.Nodes(FromReader(r)).All() {
 			if err != nil {
 				t.Fatalf("Stream(%q): %v", selector, err)
 			}
@@ -916,7 +916,7 @@ func TestStreamWindowAllocs(t *testing.T) {
 		data := largeDocument(n)
 		p := MustParse(selector)
 		return testing.AllocsPerRun(5, func() {
-			for _, err := range p.Stream(bytes.NewReader(data)) {
+			for _, err := range p.Nodes(FromReader(bytes.NewReader(data))).All() {
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -945,8 +945,8 @@ func TestStreamDuplicateNames(t *testing.T) {
 	}
 	for _, selector := range []string{`$['b','a']`, `$['a','b']`, `$['a','a'].v`, `$['c','b','a']`, `$['b','x','b']`} {
 		p := MustParse(selector)
-		want := p.Query(v)
-		got, err := collect(t, p.Stream(strings.NewReader(doc), opts))
+		want := mustNodes(p.Nodes(FromValue(v)).Collect())
+		got, err := collect(t, p.Nodes(FromReader(strings.NewReader(doc), opts)).All())
 		if err != nil {
 			t.Fatalf("Stream(%q): %v", selector, err)
 		}
@@ -963,11 +963,11 @@ func TestStreamDuplicateNames(t *testing.T) {
 func TestStreamWindowDuplicateNames(t *testing.T) {
 	const doc = `[0,{"a":1,"a":2}]`
 	for _, selector := range []string{`$[-1]`, `$[0,-1]`, `$[-1:]`} {
-		_, err := collect(t, MustParse(selector).Stream(strings.NewReader(doc)))
+		_, err := collect(t, MustParse(selector).Nodes(FromReader(strings.NewReader(doc))).All())
 		if !errors.Is(err, jsontext.ErrDuplicateName) {
 			t.Errorf("Stream(%q) error = %v, want %v", selector, err, jsontext.ErrDuplicateName)
 		}
-		got, err := collect(t, MustParse(selector).Stream(strings.NewReader(doc), jsontext.AllowDuplicateNames(true)))
+		got, err := collect(t, MustParse(selector).Nodes(FromReader(strings.NewReader(doc), jsontext.AllowDuplicateNames(true))).All())
 		if err != nil || len(got) == 0 {
 			t.Errorf("Stream(%q) with duplicate names allowed: %v, %v", selector, got.Values(), err)
 		}
@@ -993,7 +993,7 @@ func TestStreamDecoderStopWhilePending(t *testing.T) {
 	} {
 		dec := jsontext.NewDecoder(strings.NewReader(doc + ` {"next":true}`))
 		n := 0
-		for _, err := range MustParse(tt.selector).StreamDecoder(dec) {
+		for _, err := range MustParse(tt.selector).Nodes(FromDecoder(dec)).All() {
 			if err != nil {
 				t.Fatalf("%s: %v", tt.selector, err)
 			}
@@ -1179,21 +1179,21 @@ func TestStreamDifferential(t *testing.T) {
 		if err != nil {
 			t.Fatalf("document %s: %v", doc, err)
 		}
-		want := p.Query(v)
+		want := mustNodes(p.Nodes(FromValue(v)).Collect())
 
-		if got, err := p.QueryJSON([]byte(doc), opts...); err != nil || !same(got, want) {
+		if got, err := nodeResults(p.Nodes(FromJSON([]byte(doc), opts...)).Collect()); err != nil || !same(got, want) {
 			fail("QueryJSON(%s) on %s\n got: %v %q, %v\nwant: %v %q", selector, doc,
 				Array(got.Values()...), got.NormalizedPaths(), err, Array(want.Values()...), want.NormalizedPaths())
 		}
 
-		got, err := collect(t, p.Stream(strings.NewReader(doc), opts...))
+		got, err := collect(t, p.Nodes(FromReader(strings.NewReader(doc), opts...)).All())
 		if err != nil || !same(got, want) {
 			fail("Stream(%s) on %s\n got: %v %q, %v\nwant: %v %q", selector, doc,
 				Array(got.Values()...), got.NormalizedPaths(), err, Array(want.Values()...), want.NormalizedPaths())
 			continue
 		}
 		var vals []*Value
-		for v, err := range p.StreamValues(strings.NewReader(doc), opts...) {
+		for v, err := range p.Values(FromReader(strings.NewReader(doc), opts...)).All() {
 			if err != nil {
 				fail("StreamValues(%s) on %s: %v", selector, doc, err)
 			}
@@ -1202,7 +1202,7 @@ func TestStreamDifferential(t *testing.T) {
 		if !Array(vals...).Equal(Array(want.Values()...)) {
 			fail("StreamValues(%s) on %s\n got: %v\nwant: %v", selector, doc, Array(vals...), Array(want.Values()...))
 		}
-		raw, err := collectRaw(p.StreamRaw(iotest.OneByteReader(strings.NewReader(doc)), opts...), opts...)
+		raw, err := collectRaw(p.Raw(FromReader(iotest.OneByteReader(strings.NewReader(doc)), opts...)).All(), opts...)
 		if err != nil || !Array(raw...).Equal(Array(want.Values()...)) {
 			fail("StreamRaw(%s) on %s\n got: %v, %v\nwant: %v", selector, doc, Array(raw...), err, Array(want.Values()...))
 		}
@@ -1215,7 +1215,7 @@ func TestStreamDifferential(t *testing.T) {
 			stop := 1 + r.IntN(len(want))
 			dec := jsontext.NewDecoder(strings.NewReader(doc+` {"next":1}`), opts...)
 			var part NodeList
-			for n, err := range p.StreamDecoder(dec) {
+			for n, err := range p.Nodes(FromDecoder(dec)).All() {
 				if err != nil {
 					fail("StreamDecoder(%s) on %s: %v", selector, doc, err)
 					break
@@ -1233,7 +1233,7 @@ func TestStreamDifferential(t *testing.T) {
 
 			dec = jsontext.NewDecoder(strings.NewReader(doc+` {"next":1}`), opts...)
 			var rawPart []*Value
-			for raw, err := range p.StreamDecoderRaw(dec) {
+			for raw, err := range p.Raw(FromDecoder(dec)).All() {
 				if err != nil {
 					fail("StreamDecoderRaw(%s) on %s: %v", selector, doc, err)
 					break
@@ -1257,12 +1257,12 @@ func TestStreamDifferential(t *testing.T) {
 
 		if doc[0] == '{' || doc[0] == '[' {
 			cut := doc[:r.IntN(len(doc))]
-			if nodes, err := p.QueryJSON([]byte(cut), opts...); err == nil || nodes != nil {
+			if nodes, err := nodeResults(p.Nodes(FromJSON([]byte(cut), opts...)).Collect()); err == nil || nodes != nil {
 				fail("QueryJSON(%s) on truncated %s: nodes = %v, err = %v", selector, cut, Array(nodes.Values()...), err)
 			}
 			var part NodeList
 			var last error
-			for n, err := range p.Stream(strings.NewReader(cut), opts...) {
+			for n, err := range p.Nodes(FromReader(strings.NewReader(cut), opts...)).All() {
 				if err != nil {
 					last = err
 					break
@@ -1273,10 +1273,10 @@ func TestStreamDifferential(t *testing.T) {
 				fail("Stream(%s) on truncated %s: got %v %q, %v; want a prefix of %v and an error", selector, cut,
 					Array(part.Values()...), part.NormalizedPaths(), last, Array(want.Values()...))
 			}
-			if vals, err := p.QueryJSONRaw([]byte(cut), opts...); err == nil || vals != nil {
+			if vals, err := p.Raw(FromJSON([]byte(cut), opts...)).Collect(); err == nil || vals != nil {
 				fail("QueryJSONRaw(%s) on truncated %s: values = %q, err = %v", selector, cut, vals, err)
 			}
-			raw, err := collectRaw(p.StreamRaw(strings.NewReader(cut), opts...), opts...)
+			raw, err := collectRaw(p.Raw(FromReader(strings.NewReader(cut), opts...)).All(), opts...)
 			if err == nil || len(raw) > len(want) || !Array(raw...).Equal(Array(want[:len(raw)].Values()...)) {
 				fail("StreamRaw(%s) on truncated %s: got %v, %v; want a prefix of %v and an error", selector, cut,
 					Array(raw...), err, Array(want.Values()...))
@@ -1307,14 +1307,14 @@ func BenchmarkFilter(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			p.Query(root)
+			p.Nodes(FromValue(root)).Collect()
 		}
 	})
 	b.Run("QueryJSON", func(b *testing.B) {
 		b.SetBytes(int64(len(data)))
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, err := p.QueryJSON(data); err != nil {
+			if _, err := nodeResults(p.Nodes(FromJSON(data)).Collect()); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -1323,7 +1323,7 @@ func BenchmarkFilter(b *testing.B) {
 		b.SetBytes(int64(len(data)))
 		b.ReportAllocs()
 		for b.Loop() {
-			for _, err := range p.Stream(bytes.NewReader(data)) {
+			for _, err := range p.Nodes(FromReader(bytes.NewReader(data))).All() {
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -1357,7 +1357,7 @@ func BenchmarkStreamModes(b *testing.B) {
 			b.SetBytes(int64(len(data)))
 			b.ReportAllocs()
 			for b.Loop() {
-				for _, err := range p.Stream(bytes.NewReader(data)) {
+				for _, err := range p.Nodes(FromReader(bytes.NewReader(data))).All() {
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -1368,7 +1368,7 @@ func BenchmarkStreamModes(b *testing.B) {
 			b.SetBytes(int64(len(data)))
 			b.ReportAllocs()
 			for b.Loop() {
-				for _, err := range p.StreamValues(bytes.NewReader(data)) {
+				for _, err := range p.Values(FromReader(bytes.NewReader(data))).All() {
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -1398,7 +1398,7 @@ func BenchmarkStreamDescendant(b *testing.B) {
 			b.SetBytes(int64(len(data)))
 			b.ReportAllocs()
 			for b.Loop() {
-				for _, err := range p.Stream(bytes.NewReader(data)) {
+				for _, err := range p.Nodes(FromReader(bytes.NewReader(data))).All() {
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -1409,7 +1409,7 @@ func BenchmarkStreamDescendant(b *testing.B) {
 			b.SetBytes(int64(len(data)))
 			b.ReportAllocs()
 			for b.Loop() {
-				for _, err := range p.StreamValues(bytes.NewReader(data)) {
+				for _, err := range p.Values(FromReader(bytes.NewReader(data))).All() {
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -1449,10 +1449,10 @@ func BenchmarkRaw(b *testing.B) {
 				}
 			})
 		}
-		bench("QueryJSON", func() error { _, err := p.QueryJSON(data); return err })
-		bench("QueryJSONRaw", func() error { _, err := p.QueryJSONRaw(data); return err })
+		bench("QueryJSON", func() error { _, err := nodeResults(p.Nodes(FromJSON(data)).Collect()); return err })
+		bench("QueryJSONRaw", func() error { _, err := p.Raw(FromJSON(data)).Collect(); return err })
 		bench("StreamValues", func() error {
-			for _, err := range p.StreamValues(bytes.NewReader(data)) {
+			for _, err := range p.Values(FromReader(bytes.NewReader(data))).All() {
 				if err != nil {
 					return err
 				}
@@ -1460,7 +1460,7 @@ func BenchmarkRaw(b *testing.B) {
 			return nil
 		})
 		bench("StreamRaw", func() error {
-			for _, err := range p.StreamRaw(bytes.NewReader(data)) {
+			for _, err := range p.Raw(FromReader(bytes.NewReader(data))).All() {
 				if err != nil {
 					return err
 				}
@@ -1472,7 +1472,7 @@ func BenchmarkRaw(b *testing.B) {
 		}
 		var buf []byte
 		bench("QueryJSON+Unmarshal", func() error {
-			nodes, err := p.QueryJSON(data)
+			nodes, err := nodeResults(p.Nodes(FromJSON(data)).Collect())
 			if err != nil {
 				return err
 			}
@@ -1486,7 +1486,7 @@ func BenchmarkRaw(b *testing.B) {
 			return nil
 		})
 		bench("QueryJSONRaw+Unmarshal", func() error {
-			vals, err := p.QueryJSONRaw(data)
+			vals, err := p.Raw(FromJSON(data)).Collect()
 			if err != nil {
 				return err
 			}
@@ -1517,7 +1517,7 @@ func BenchmarkStreamQueryJSON(b *testing.B) {
 			b.SetBytes(int64(len(data)))
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := p.QueryJSON(data); err != nil {
+				if _, err := nodeResults(p.Nodes(FromJSON(data)).Collect()); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -1551,7 +1551,7 @@ func BenchmarkStreamName(b *testing.B) {
 			b.SetBytes(int64(len(data)))
 			b.ReportAllocs()
 			for b.Loop() {
-				for _, err := range p.Stream(bytes.NewReader(data)) {
+				for _, err := range p.Nodes(FromReader(bytes.NewReader(data))).All() {
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -1562,7 +1562,7 @@ func BenchmarkStreamName(b *testing.B) {
 			b.SetBytes(int64(len(data)))
 			b.ReportAllocs()
 			for b.Loop() {
-				for _, err := range p.StreamValues(bytes.NewReader(data)) {
+				for _, err := range p.Values(FromReader(bytes.NewReader(data))).All() {
 					if err != nil {
 						b.Fatal(err)
 					}

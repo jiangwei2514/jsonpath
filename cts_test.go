@@ -51,8 +51,9 @@ func TestCompliance(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseJSON(document): %v", err)
 			}
-			nodes := p.Query(doc)
-			if vals := p.QueryValues(doc); !slices.Equal(vals, nodes.Values()) {
+			checkResultMatrix(t, p, tc.Document, doc)
+			nodes := mustNodes(p.Nodes(FromValue(doc)).Collect())
+			if vals := mustResult(p.Values(FromValue(doc)).Collect()); !slices.Equal(vals, nodes.Values()) {
 				t.Errorf("QueryValues(%q) differs from Query", tc.Selector)
 			}
 			got := Array(nodes.Values()...)
@@ -81,6 +82,21 @@ func TestCompliance(t *testing.T) {
 			t.Errorf("Query(%q)\n got: %v %q\nwant one of: %s", tc.Selector, got, gotPaths, tc.Results)
 		})
 	}
+}
+
+func mustResult[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func mustNodes(nodes []Node, err error) NodeList {
+	return mustResult(NodeList(nodes), err)
+}
+
+func nodeResults(nodes []Node, err error) (NodeList, error) {
+	return NodeList(nodes), err
 }
 
 func mustParseJSON(t *testing.T, data []byte) *Value {

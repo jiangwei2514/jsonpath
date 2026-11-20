@@ -60,13 +60,13 @@ func TestRFCExamples(t *testing.T) {
 		{`$.store.book[?!(@.price < 10 || @.category == 'fiction')].title`, `[]`},
 	}
 	for _, tt := range tests {
-		got := Array(MustParse(tt.query).Query(doc).Values()...)
+		got := Array(mustNodes(MustParse(tt.query).Nodes(FromValue(doc)).Collect()).Values()...)
 		want, _ := ParseJSON([]byte(tt.want))
 		if !got.Equal(want) {
 			t.Errorf("%s\n got: %v\nwant: %v", tt.query, got, want)
 		}
 	}
-	if n := len(MustParse(`$..*`).Query(doc)); n != 27 {
+	if n := len(mustNodes(MustParse(`$..*`).Nodes(FromValue(doc)).Collect())); n != 27 {
 		t.Errorf("$..* returned %d nodes, want 27", n)
 	}
 }
@@ -97,20 +97,17 @@ func TestQueryValuesSingular(t *testing.T) {
 			if !p.IsSingular() {
 				t.Fatalf("%s is not singular", tt.query)
 			}
-			want := p.Query(doc).Values()
-			if got := p.QueryValues(doc); !slices.Equal(got, want) || Array(got...).String() != tt.want {
+			want := mustNodes(p.Nodes(FromValue(doc)).Collect()).Values()
+			if got := mustResult(p.Values(FromValue(doc)).Collect()); !slices.Equal(got, want) || Array(got...).String() != tt.want {
 				t.Fatalf("QueryValues(%s) = %s, want %s", tt.query, Array(got...).String(), tt.want)
 			}
 			for _, limit := range []int{0, 1, 2} {
-				got := p.collectValues(doc, limit)
+				got := p.q.collectValues(doc, doc, limit)
 				if !slices.Equal(got, want) || len(want) == 0 && got != nil {
 					t.Errorf("collectValues(%s, %d) = %v, want %v", tt.query, limit, got, want)
 				}
-				if got := p.collectValues(nil, limit); got != nil {
-					t.Errorf("collectValues(nil, %d) = %v, want nil", limit, got)
-				}
 			}
-			if got := p.QueryValues(nil); got != nil {
+			if got := mustResult(p.Values(FromValue(nil)).Collect()); got != nil {
 				t.Errorf("QueryValues(nil) = %v, want nil", got)
 			}
 		})
@@ -119,7 +116,7 @@ func TestQueryValuesSingular(t *testing.T) {
 
 func TestLocations(t *testing.T) {
 	doc, _ := ParseJSON([]byte(`{"a":[{"x'\\y\u0001/~":1}]}`))
-	nodes := MustParse(`$.a[0].*`).Query(doc)
+	nodes := mustNodes(MustParse(`$.a[0].*`).Nodes(FromValue(doc)).Collect())
 	if len(nodes) != 1 {
 		t.Fatalf("got %d nodes", len(nodes))
 	}
@@ -129,7 +126,7 @@ func TestLocations(t *testing.T) {
 	if got, want := nodes[0].Pointer(), jsontext.Pointer("/a/0/x'\\y\x01~1~0"); got != want {
 		t.Errorf("Pointer() = %q, want %q", got, want)
 	}
-	if got := MustParse(`$`).Query(doc)[0].NormalizedPath(); got != "$" {
+	if got := mustNodes(MustParse(`$`).Nodes(FromValue(doc)).Collect())[0].NormalizedPath(); got != "$" {
 		t.Errorf("root Path() = %s", got)
 	}
 }
@@ -200,7 +197,7 @@ func TestStaticLocations(t *testing.T) {
 			if ref.q.staticLoc != nil || ref.q.prefixLen != 0 {
 				t.Fatalf("%s: reference query has static locations", tt.ref)
 			}
-			got, want := p.Query(doc), ref.Query(doc)
+			got, want := mustNodes(p.Nodes(FromValue(doc)).Collect()), mustNodes(ref.Nodes(FromValue(doc)).Collect())
 			if len(got) != 1 || len(want) != 1 {
 				t.Fatalf("%s: got %d nodes, reference %d", tt.query, len(got), len(want))
 			}
@@ -223,7 +220,7 @@ func TestPaths(t *testing.T) {
 		"\xff", "a\xffb", "\ufffd",
 	}
 	for _, name := range names {
-		n := MustParse(`$.*`).Query(Object(Member{name, newInt(1)}))[0]
+		n := mustNodes(MustParse(`$.*`).Nodes(FromValue(Object(Member{name, newInt(1)}))).Collect())[0]
 		if got, want := n.NormalizedPath(), referencePath(n.loc); got != want {
 			t.Errorf("NormalizedPath(%q) = %q, want %q", name, got, want)
 		}
@@ -233,7 +230,7 @@ func TestPaths(t *testing.T) {
 	}
 
 	doc := mustParseJSON(t, []byte(`{"a":[{"b~c":[{"d/e":1},{"it's":[[]]}]}],"\u0001x":{"\ud83d\ude00":true}}`))
-	for _, n := range MustParse(`$..*`).Query(doc) {
+	for _, n := range mustNodes(MustParse(`$..*`).Nodes(FromValue(doc)).Collect()) {
 		if got, want := n.NormalizedPath(), referencePath(n.loc); got != want {
 			t.Errorf("NormalizedPath = %q, want %q", got, want)
 		}
@@ -249,7 +246,7 @@ func TestPaths(t *testing.T) {
 	for i := range elems {
 		elems[i] = Object(Member{"a", Array(newInt(int64(i)), Object(Member{"b", newInt(1)}))})
 	}
-	nodes := MustParse(`$[*].a[1].b`).Query(Array(elems...))
+	nodes := mustNodes(MustParse(`$[*].a[1].b`).Nodes(FromValue(Array(elems...))).Collect())
 	if len(nodes) != len(elems) {
 		t.Fatalf("got %d nodes, want %d", len(nodes), len(elems))
 	}
@@ -266,7 +263,7 @@ func TestPaths(t *testing.T) {
 	// node is emitted (see walker.lazy): a path must still be the same as the
 	// one of the same node selected without a descendant segment.
 	deep := mustParseJSON(t, []byte(`{"a":{"b":{"c":[1,2,{"d":3,"e":[{"d":4}]}]}}}`))
-	lazy := MustParse(`$..d`).Query(deep)
+	lazy := mustNodes(MustParse(`$..d`).Nodes(FromValue(deep)).Collect())
 	if len(lazy) != 2 {
 		t.Fatalf("$..d returned %d nodes, want 2", len(lazy))
 	}
@@ -278,7 +275,7 @@ func TestPaths(t *testing.T) {
 			t.Errorf("Pointer = %q, want %q", got, want)
 		}
 	}
-	eager := MustParse(`$.a.b.c[2].d`).Query(deep)
+	eager := mustNodes(MustParse(`$.a.b.c[2].d`).Nodes(FromValue(deep)).Collect())
 	if len(eager) != 1 {
 		t.Fatalf("$.a.b.c[2].d returned %d nodes, want 1", len(eager))
 	}
@@ -301,7 +298,7 @@ func TestStaticPaths(t *testing.T) {
 			`$..a[0]['x\'\\y\u0001/~'][0]["it's"][0]['~/']`,
 		},
 	} {
-		static, walked := MustParse(tt.static).Query(doc), MustParse(tt.walked).Query(doc)
+		static, walked := mustNodes(MustParse(tt.static).Nodes(FromValue(doc)).Collect()), mustNodes(MustParse(tt.walked).Nodes(FromValue(doc)).Collect())
 		if len(static) != 1 || len(walked) != 1 {
 			t.Fatalf("%s: got %d and %d nodes", tt.static, len(static), len(walked))
 		}
@@ -319,19 +316,19 @@ func TestStaticPaths(t *testing.T) {
 	// A negative index is resolved against the length of the array, so its path
 	// depends on the document and is not precomputed.
 	array := mustParseJSON(t, []byte(`{"a":[1,2,3]}`))
-	if got, want := MustParse(`$.a[-1]`).Query(array)[0].NormalizedPath(), `$['a'][2]`; got != want {
+	if got, want := mustNodes(MustParse(`$.a[-1]`).Nodes(FromValue(array)).Collect())[0].NormalizedPath(), `$['a'][2]`; got != want {
 		t.Errorf("negative index: NormalizedPath = %q, want %q", got, want)
 	}
 
 	// Selecting nothing is not an error, and yields no node.
-	if got := MustParse(`$.a[0].missing`).Query(doc); len(got) != 0 {
+	if got := mustNodes(MustParse(`$.a[0].missing`).Nodes(FromValue(doc)).Collect()); len(got) != 0 {
 		t.Errorf("got %d nodes, want 0", len(got))
 	}
 
 	// The path is built once, by the parser: evaluating the query allocates
 	// only the nodelist.
 	p := MustParse(`$.a[0]['x\'\\y\u0001/~'][0]["it's"][0]['~/']`)
-	if n := testing.AllocsPerRun(100, func() { p.Query(doc) }); n > 1 {
+	if n := testing.AllocsPerRun(100, func() { p.Nodes(FromValue(doc)).Collect() }); n > 1 {
 		t.Errorf("Query allocated %v times, want at most 1", n)
 	}
 }
@@ -382,7 +379,7 @@ func TestParseNestingLimit(t *testing.T) {
 			if err != nil {
 				t.Fatalf("at the limit: %v", err)
 			}
-			p.Query(root)
+			p.Nodes(FromValue(root)).Collect()
 			for _, n := range []int{maxNesting, 2_000_000} {
 				q := tt.query(n)
 				_, err := Parse(q)
@@ -479,7 +476,7 @@ func TestCustomFunction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nodes, err := path.QueryJSON([]byte(`[{"name":"alice","id":1},{"name":"bob","id":2}]`))
+	nodes, err := nodeResults(path.Nodes(FromJSON([]byte(`[{"name":"alice","id":1},{"name":"bob","id":2}]`))).Collect())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -527,13 +524,13 @@ func TestFunctionResultTypes(t *testing.T) {
 	} {
 		t.Run(tt.query, func(t *testing.T) {
 			path := p.MustParse(tt.query)
-			if got := len(path.QueryValues(doc)); got != tt.want {
+			if got := len(mustResult(path.Values(FromValue(doc)).Collect())); got != tt.want {
 				t.Errorf("QueryValues selected %d nodes, want %d", got, tt.want)
 			}
-			if nodes, err := path.QueryJSON([]byte(input)); err != nil || len(nodes) != tt.want {
+			if nodes, err := nodeResults(path.Nodes(FromJSON([]byte(input))).Collect()); err != nil || len(nodes) != tt.want {
 				t.Errorf("QueryJSON selected %d nodes, error = %v, want %d", len(nodes), err, tt.want)
 			}
-			if nodes, err := collect(t, path.Stream(strings.NewReader(input))); err != nil || len(nodes) != tt.want {
+			if nodes, err := collect(t, path.Nodes(FromReader(strings.NewReader(input))).All()); err != nil || len(nodes) != tt.want {
 				t.Errorf("Stream selected %d nodes, error = %v, want %d", len(nodes), err, tt.want)
 			}
 		})
@@ -566,10 +563,10 @@ func TestFunctionResultTypes(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(old.QueryValues(doc)); got != 1 {
+	if got := len(mustResult(old.Values(FromValue(doc)).Collect())); got != 1 {
 		t.Errorf("old path selected %d nodes after changing the result type, want 1", got)
 	}
-	if got := len(p.MustParse(`$[?identity(@.value)]`).QueryValues(doc)); got != 2 {
+	if got := len(mustResult(p.MustParse(`$[?identity(@.value)]`).Values(FromValue(doc)).Collect())); got != 2 {
 		t.Errorf("new path selected %d nodes after changing the result type, want 2", got)
 	}
 }
@@ -613,20 +610,20 @@ func TestFunctionReregister(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					t.Parallel()
-					if got := len(tc.path.QueryValues(doc)); got != tc.want {
+					if got := len(mustResult(tc.path.Values(FromValue(doc)).Collect())); got != tc.want {
 						t.Errorf("QueryValues selected %d nodes, want %d", got, tc.want)
 					}
-					if nodes, err := tc.path.QueryJSON([]byte(tt.input)); err != nil || len(nodes) != tc.want {
+					if nodes, err := nodeResults(tc.path.Nodes(FromJSON([]byte(tt.input))).Collect()); err != nil || len(nodes) != tc.want {
 						t.Errorf("QueryJSON selected %d nodes, error = %v, want %d", len(nodes), err, tc.want)
 					}
-					if nodes, err := collect(t, tc.path.Stream(strings.NewReader(tt.input))); err != nil || len(nodes) != tc.want {
+					if nodes, err := collect(t, tc.path.Nodes(FromReader(strings.NewReader(tt.input))).All()); err != nil || len(nodes) != tc.want {
 						t.Errorf("Stream selected %d nodes, error = %v, want %d", len(nodes), err, tc.want)
 					}
 					parsed, err := p.Parse(tt.query)
 					if err != nil {
 						t.Fatal(err)
 					}
-					if got := len(parsed.QueryValues(doc)); got != doc.Len() {
+					if got := len(mustResult(parsed.Values(FromValue(doc)).Collect())); got != doc.Len() {
 						t.Errorf("Parse after Register selected %d nodes, want %d", got, doc.Len())
 					}
 				})
@@ -661,7 +658,7 @@ func TestFunctionNodesType(t *testing.T) {
 		{`$[?value(@) == 10]`, 1},        // query as value() argument: one node
 		{`$[?value(twice(@)) == 10]`, 0}, // two nodes: Nothing
 	} {
-		if got := len(p.MustParse(tt.query).QueryValues(doc)); got != tt.want {
+		if got := len(mustResult(p.MustParse(tt.query).Values(FromValue(doc)).Collect())); got != tt.want {
 			t.Errorf("%s selected %d nodes, want %d", tt.query, got, tt.want)
 		}
 	}
@@ -680,17 +677,17 @@ func TestMatchPattern(t *testing.T) {
 		{`$[?match(@, '(')]`, `[]`}, // invalid I-Regexp never matches
 		{`$[?search(@, '\\d')]`, `[]`},
 	} {
-		if got := Array(MustParse(tt.query).QueryValues(doc)...).String(); got != tt.want {
+		if got := Array(mustResult(MustParse(tt.query).Values(FromValue(doc)).Collect())...).String(); got != tt.want {
 			t.Errorf("%s = %s, want %s", tt.query, got, tt.want)
 		}
 	}
 	// A pattern that is not a literal goes through the regular expression
 	// cache on every evaluation.
 	rows := mustParseJSON(t, []byte(`[{"s":"abc","p":"a.c"},{"s":"xyz","p":"a.c"}]`))
-	if got := Array(MustParse(`$[?match(@.s, @.p)]`).QueryValues(rows)...).String(); got != `[{"s":"abc","p":"a.c"}]` {
+	if got := Array(mustResult(MustParse(`$[?match(@.s, @.p)]`).Values(FromValue(rows)).Collect())...).String(); got != `[{"s":"abc","p":"a.c"}]` {
 		t.Errorf("dynamic pattern = %s", got)
 	}
-	if got := Array(MustParse(`$[?search(@.s, @.p)]`).QueryValues(rows)...).String(); got != `[{"s":"abc","p":"a.c"}]` {
+	if got := Array(mustResult(MustParse(`$[?search(@.s, @.p)]`).Values(FromValue(rows)).Collect())...).String(); got != `[{"s":"abc","p":"a.c"}]` {
 		t.Errorf("dynamic search pattern = %s", got)
 	}
 
@@ -703,7 +700,7 @@ func TestMatchPattern(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(p.MustParse(`$[?match(@, 'a.c')]`).QueryValues(doc)); got != 3 {
+	if got := len(mustResult(p.MustParse(`$[?match(@, 'a.c')]`).Values(FromValue(doc)).Collect())); got != 3 {
 		t.Errorf("registered match() selected %d nodes, want 3", got)
 	}
 }
@@ -728,15 +725,15 @@ func TestEarlyStop(t *testing.T) {
 		run   func(*Path)
 		calls int
 	}{
-		{"Query", `$.a[*][?seen(@)]`, func(q *Path) { q.Query(doc) }, 9},
-		{"QueryFirst", `$.a[*][?seen(@)]`, func(q *Path) { q.QueryFirst(doc) }, 1},
-		{"QueryOne", `$.a[*][?seen(@)]`, func(q *Path) { q.QueryOne(doc) }, 2},
-		{"QueryOne/descendant", `$..[?seen(@)]`, func(q *Path) { q.QueryOne(doc) }, 2},
+		{"Query", `$.a[*][?seen(@)]`, func(q *Path) { q.Nodes(FromValue(doc)).Collect() }, 9},
+		{"QueryFirst", `$.a[*][?seen(@)]`, func(q *Path) { q.Values(FromValue(doc)).First() }, 1},
+		{"QueryOne", `$.a[*][?seen(@)]`, func(q *Path) { q.Values(FromValue(doc)).One() }, 2},
+		{"QueryOne/descendant", `$..[?seen(@)]`, func(q *Path) { q.Values(FromValue(doc)).One() }, 2},
 		// The existence test of the outer filter stops at the first inner
 		// match, so each of the 3 rows is tested once.
-		{"exists", `$.a[?@[?seen(@)]]`, func(q *Path) { q.Query(doc) }, 3},
+		{"exists", `$.a[?@[?seen(@)]]`, func(q *Path) { q.Nodes(FromValue(doc)).Collect() }, 3},
 		{"Stream/remainder", `$.b..[?seen(@)]`, func(q *Path) {
-			for range q.Stream(bytes.NewReader(data)) {
+			for range q.Nodes(FromReader(bytes.NewReader(data))).All() {
 				break
 			}
 		}, 1},
@@ -806,12 +803,12 @@ func TestIRegexpNesting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse(literal deep pattern): %v", err)
 	}
-	if got := p.QueryValues(String("a")); len(got) != 0 {
+	if got := mustResult(p.Values(FromValue(String("a"))).Collect()); len(got) != 0 {
 		t.Fatalf("match with an over-deep pattern selected %d nodes, want 0", len(got))
 	}
 	// A pattern taken from the document is compiled at run time.
 	doc := `[{"s":"a","p":"` + deep + `"}]`
-	if got := MustParse(`$[?match(@.s, @.p)]`).QueryValues(mustParseJSON(t, []byte(doc))); len(got) != 0 {
+	if got := mustResult(MustParse(`$[?match(@.s, @.p)]`).Values(FromValue(mustParseJSON(t, []byte(doc)))).Collect()); len(got) != 0 {
 		t.Fatalf("match with an over-deep document pattern selected %d nodes, want 0", len(got))
 	}
 }
@@ -844,7 +841,7 @@ func TestValueJSON(t *testing.T) {
 			t.Errorf("ParseJSON(%q) succeeded, want error", bad)
 		}
 	}
-	if !slices.Equal(MustParse(`$.a.*`).Query(v).NormalizedPaths(), []string{`$['a']['z']`, `$['a']['y']`, `$['a']['x']`}) {
+	if !slices.Equal(mustNodes(MustParse(`$.a.*`).Nodes(FromValue(v)).Collect()).NormalizedPaths(), []string{`$['a']['z']`, `$['a']['y']`, `$['a']['x']`}) {
 		t.Error("object member order not preserved")
 	}
 }
@@ -961,9 +958,9 @@ func TestQueryResultDoesNotRetainDocument(t *testing.T) {
 			t.Fatal(err)
 		}
 		size := liveHeap() - base
-		r, ok := MustParse(q).QueryFirst(doc)
-		if !ok {
-			t.Fatalf("%s: no result", q)
+		r, ok, err := MustParse(q).Values(FromValue(doc)).First()
+		if err != nil || !ok {
+			t.Fatalf("%s: no result, error = %v", q, err)
 		}
 		doc = nil
 		if kept := int64(liveHeap()) - int64(base); kept > int64(size/20) {
@@ -1045,7 +1042,7 @@ func TestValueTooLong(t *testing.T) {
 	}
 
 	var streamErr error
-	for _, err := range MustParse(`$[0]`).Stream(strings.NewReader(`["abcd"]`)) {
+	for _, err := range MustParse(`$[0]`).Nodes(FromReader(strings.NewReader(`["abcd"]`))).All() {
 		if err != nil {
 			streamErr = err
 			break
@@ -1167,9 +1164,9 @@ func FuzzValue(f *testing.F) {
 			t.Fatalf("round trip of %s: %v, %v", v, w, err)
 		}
 		for _, p := range queries {
-			want := p.Query(v)
+			want := mustNodes(p.Nodes(FromValue(v)).Collect())
 			var got NodeList
-			for n, err := range p.Stream(bytes.NewReader(data)) {
+			for n, err := range p.Nodes(FromReader(bytes.NewReader(data))).All() {
 				if err != nil {
 					t.Fatalf("%s: Stream: %v", p, err)
 				}
@@ -1299,7 +1296,7 @@ func TestValueNumericPrecision(t *testing.T) {
 			t.Errorf("As[int64] = %d, %v, want %d, true", got, ok, tt.want)
 		}
 	}
-	if got := len(MustParse(`$[?@ == 9007199254740992]`).QueryValues(Array(a, b))); got != 2 {
+	if got := len(mustResult(MustParse(`$[?@ == 9007199254740992]`).Values(FromValue(Array(a, b))).Collect())); got != 2 {
 		t.Errorf("float64 comparison selected %d nodes, want 2", got)
 	}
 }
@@ -1691,16 +1688,16 @@ func TestNumberOutOfRange(t *testing.T) {
 	if _, err := Parse(`$[?@ == 1e400]`); err == nil || !strings.Contains(err.Error(), "out of range") {
 		t.Errorf("Parse(number literal 1e400) error = %v, want a range error", err)
 	}
-	if _, err := MustParse(`$.a`).QueryJSON([]byte(`{"a":1e400}`)); err == nil {
+	if _, err := nodeResults(MustParse(`$.a`).Nodes(FromJSON([]byte(`{"a":1e400}`))).Collect()); err == nil {
 		t.Error("QueryJSON with an out-of-range number succeeded, want error")
 	}
 	// A streamed query does not decode the values it skips, so a number in an
-	// untouched part of the document is not range-checked; see Path.QueryJSON.
-	if _, err := MustParse(`$.keep`).QueryJSON([]byte(`{"keep":1,"drop":1e400}`)); err != nil {
+	// untouched part of the document is not range-checked; see FromJSON.
+	if _, err := nodeResults(MustParse(`$.keep`).Nodes(FromJSON([]byte(`{"keep":1,"drop":1e400}`))).Collect()); err != nil {
 		t.Errorf("QueryJSON over a skipped out-of-range number = %v, want success", err)
 	}
 	var last error
-	for _, err := range MustParse(`$[0]`).Stream(strings.NewReader(`[1e400]`)) {
+	for _, err := range MustParse(`$[0]`).Nodes(FromReader(strings.NewReader(`[1e400]`))).All() {
 		if err != nil {
 			last = err
 		}
@@ -1803,7 +1800,7 @@ func TestParserAPI(t *testing.T) {
 	f.Params[0] = NodesType
 	f.Func = func(Args) *Value { return newInt(1) }
 	doc := Array(newInt(1), newInt(2))
-	if got := path.QueryValues(doc); len(got) != 0 {
+	if got := mustResult(path.Values(FromValue(doc)).Collect()); len(got) != 0 {
 		t.Errorf("registered function changed after Register: got %v", got)
 	}
 	if _, err := zp.Parse(`$[?nothing(1) == 1]`); err != nil {
@@ -1833,7 +1830,7 @@ func TestParserAPI(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(bad.MustParse(`$[?lenient(@)]`).Query(doc)); got != doc.Len() {
+	if got := len(mustNodes(bad.MustParse(`$[?lenient(@)]`).Nodes(FromValue(doc)).Collect())); got != doc.Len() {
 		t.Errorf("lenient() selected %d nodes, want %d", got, doc.Len())
 	}
 
@@ -1850,16 +1847,16 @@ func TestParserAPI(t *testing.T) {
 		{Array(), "", ErrNoMatch, "", false},
 		{nil, "", ErrNoMatch, "", false},
 	} {
-		v, err := p.QueryOne(tt.root)
+		v, err := p.Values(FromValue(tt.root)).One()
 		if err != tt.oneErr || (err == nil) != (v != nil) || v != nil && v.String() != tt.one {
 			t.Errorf("QueryOne(%v) = %v, %v; want %s, %v", tt.root, v, err, tt.one, tt.oneErr)
 		}
-		v, ok := p.QueryFirst(tt.root)
-		if ok != tt.firstOK || ok != (v != nil) || v != nil && v.String() != tt.first {
-			t.Errorf("QueryFirst(%v) = %v, %v; want %s, %v", tt.root, v, ok, tt.first, tt.firstOK)
+		v, ok, err := p.Values(FromValue(tt.root)).First()
+		if err != nil || ok != tt.firstOK || ok != (v != nil) || v != nil && v.String() != tt.first {
+			t.Errorf("First(%v) = %v, %v, %v; want %s, %v", tt.root, v, ok, err, tt.first, tt.firstOK)
 		}
 	}
-	if got := Array(p.QueryValues(doc)...).String(); got != `[1,2]` {
+	if got := Array(mustResult(p.Values(FromValue(doc)).Collect())...).String(); got != `[1,2]` {
 		t.Errorf("QueryValues = %s", got)
 	}
 }

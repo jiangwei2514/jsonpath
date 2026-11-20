@@ -2,8 +2,6 @@ package jsonpath
 
 import (
 	"encoding/json/jsontext"
-	"errors"
-	"fmt"
 	"maps"
 	"slices"
 )
@@ -110,107 +108,22 @@ func (p *Path) String() string { return p.src }
 // general cardinality analysis; for example, $[0:1] is not singular.
 func (p *Path) IsSingular() bool { return p.q.isSingular() }
 
-// Query applies the query to the root value and returns the resulting
-// nodelist. Each node carries its Normalized Path and may share its Value with
-// root. The result slice belongs to the caller; the Values remain immutable.
-// A nil root selects no nodes. Empty results have length zero; callers should
-// not depend on whether the slice is nil.
-func (p *Path) Query(root *Value) NodeList {
-	if root == nil {
-		return nil
-	}
-	return p.q.collect(root, root, rootLocation)
+// Nodes selects nodes together with their Normalized Paths and JSON Pointers.
+// Evaluation starts only when a Results terminal operation is called.
+func (p *Path) Nodes(src Source) Results[Node] {
+	return Results[Node]{path: p, src: src}
 }
 
-// QueryValues is like [Path.Query] but returns only the values. It does not
-// track node locations and is therefore cheaper. The result slice belongs to
-// the caller, but its Values may be shared with root and remain immutable.
-func (p *Path) QueryValues(root *Value) []*Value {
-	return p.collectValues(root, 0)
+// Values selects only values, without tracking node locations. It is cheaper
+// than Nodes when paths are not needed.
+func (p *Path) Values(src Source) Results[*Value] {
+	return Results[*Value]{path: p, src: src}
 }
 
-// collectValues evaluates the query on root and returns the values of the
-// first limit nodes, or of all nodes if limit is 0.
-func (p *Path) collectValues(root *Value, limit int) []*Value {
-	if root == nil {
-		return nil
-	}
-	return p.q.collectValues(root, root, limit)
-}
-
-// QueryJSON applies the query to data, which must be a valid JSON text as
-// defined by [ParseJSON]. The result is that of parsing data and calling
-// [Path.Query]. The whole of data is validated either way, but values that
-// the query cannot select may be skipped without being decoded, like
-// [Path.Stream] does; a number outside the range of float64 is therefore
-// reported, as [ErrNumberOutOfRange], only if the query decodes it.
-func (p *Path) QueryJSON(data []byte, opts ...jsontext.Options) (NodeList, error) {
-	var nodes NodeList
-	var err error
-	if p.streamPrefix > 0 {
-		nodes, err = p.streamJSON(data, opts...)
-	} else {
-		var root *Value
-		if root, err = ParseJSON(data, opts...); err == nil {
-			nodes = p.Query(root)
-		}
-	}
-	if err != nil {
-		return nil, fmt.Errorf("jsonpath: invalid JSON document: %w", err)
-	}
-	return nodes, nil
-}
-
-// QueryJSONRaw is like [Path.QueryJSON] but returns the JSON text of the
-// resulting values instead of decoding them, like [Path.StreamRaw]. The values
-// are those of [Path.QueryValues], in the same order, and the whole of data is
-// validated.
-//
-// The text of a value that the stream reaches directly is a subslice of data,
-// which must therefore not be modified while the results are in use; the
-// encoding of a value that had to be decoded is allocated on its own.
-// Borrowed results are read-only. Copy a result to detach it from data;
-// otherwise even a small result can keep the whole input buffer alive.
-func (p *Path) QueryJSONRaw(data []byte, opts ...jsontext.Options) ([]jsontext.Value, error) {
-	vals, err := p.streamJSONRaw(data, opts...)
-	if err != nil {
-		return nil, fmt.Errorf("jsonpath: invalid JSON document: %w", err)
-	}
-	return vals, nil
-}
-
-// ErrNoMatch is returned by [Path.QueryOne] when the query selects no node.
-var ErrNoMatch = errors.New("jsonpath: query selected no node")
-
-// ErrMultipleMatches is returned by [Path.QueryOne] when the query selects
-// more than one node.
-var ErrMultipleMatches = errors.New("jsonpath: query selected more than one node")
-
-// QueryOne returns the value of the only node selected by the query. It
-// returns [ErrNoMatch] if the result is empty and [ErrMultipleMatches] if it
-// has several nodes. A singular query (see [Path.IsSingular]) never returns
-// ErrMultipleMatches. Evaluation stops at the second node.
-func (p *Path) QueryOne(root *Value) (*Value, error) {
-	if root == nil {
-		return nil, ErrNoMatch
-	}
-	switch v, n := p.q.firstValue(root, root, 2); n {
-	case 0:
-		return nil, ErrNoMatch
-	case 1:
-		return v, nil
-	default:
-		return nil, ErrMultipleMatches
-	}
-}
-
-// QueryFirst returns the value of the first node selected by the query, in
-// the order of [Path.Query], and reports whether there was one. Evaluation
-// stops at the first node.
-func (p *Path) QueryFirst(root *Value) (*Value, bool) {
-	if root == nil {
-		return nil, false
-	}
-	v, n := p.q.firstValue(root, root, 1)
-	return v, n > 0
+// Raw selects JSON text without tracking locations. Directly reached values
+// preserve their input text, excluding surrounding whitespace; values that
+// must be decoded for evaluation use their compact encoding instead. FromValue
+// always produces compact encodings. See Results for text ownership rules.
+func (p *Path) Raw(src Source) Results[jsontext.Value] {
+	return Results[jsontext.Value]{path: p, src: src}
 }

@@ -12,7 +12,10 @@
 //	if err != nil {
 //		// handle syntax / well-typedness error
 //	}
-//	nodes, err := p.QueryJSON(data)
+//	nodes, err := p.Nodes(jsonpath.FromJSON(data)).Collect()
+//	if err != nil {
+//		panic(err)
+//	}
 //	for _, n := range nodes {
 //		fmt.Println(n.NormalizedPath(), n.Value)
 //	}
@@ -33,9 +36,11 @@
 //
 // # Streaming
 //
-// [Path.Stream] and [Path.StreamDecoder] evaluate a query directly on a
-// jsontext token stream and yield nodes as soon as they are found, in the same
-// order as [Path.Query]. That order is one of the orders RFC 9535 allows: the
+// [Source] chooses the input; [Path.Nodes], [Path.Values] and [Path.Raw]
+// choose the output; [Results] chooses iteration, collection or a single match.
+// [FromReader] and [FromDecoder] evaluate directly on a jsontext token stream.
+// Results.All yields matches as soon as they are found, in the same order as
+// evaluation on [FromValue]. That order is one of the orders RFC 9535 allows: the
 // results of a segment are concatenated in selector order (Section 2.5.1.2),
 // and the children of an object are visited in document order, as Sections
 // 2.3.2.2 and 2.3.5.2 permit, since the order of the members of an object is

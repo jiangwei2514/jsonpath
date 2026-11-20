@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json/jsontext"
 	"io"
-	"iter"
 	"unicode/utf8"
 )
 
@@ -56,7 +55,7 @@ import (
 // in memory. It therefore costs its whole size even if the rest of the query
 // selects only a small part of it.
 //
-// The raw entry points ([Path.StreamRaw]) yield the JSON text of the values.
+// [Path.Raw] yields the JSON text of the values.
 // A value that is a result when the stream reaches it, as input of the end of
 // the query, is read as text and never decoded (see streamer.final); the
 // values kept in selector order or in a window are kept as text too, and a
@@ -81,8 +80,8 @@ const (
 	streamSlice
 )
 
-// streamPlan is the compiled form of a segment that [Path.Stream] evaluates
-// directly on the token stream.
+// streamPlan is the compiled form of a segment evaluated directly on the
+// token stream.
 type streamPlan struct {
 	mode    streamMode
 	names   []string // streamNames: the name selectors, in selector order
@@ -194,169 +193,15 @@ func (p *Path) streamedSegments() (streamed, total int) {
 	return p.streamPrefix, len(p.q.segments)
 }
 
-// Stream reads a single JSON text from r and yields the resulting nodes as
-// they are found, in the same order as [Path.Query]. Apart from whitespace, r
-// must contain nothing but the JSON value.
-//
-// Nodes may be yielded before a syntax error later in the input is detected;
-// in that case the error is yielded last. Iteration stops after an error.
-// Stopping early leaves the unread input unvalidated.
-//
-// The iterator consumes r; it is not replayable and must not be used concurrently
-// or share r with another consumer. Yielded Nodes and Values may be retained.
-func (p *Path) Stream(r io.Reader, opts ...jsontext.Options) iter.Seq2[Node, error] {
-	return func(yield func(Node, error) bool) {
-		p.newStreamer(jsontext.NewDecoder(r, opts...), yield, nil).stream()
-	}
-}
-
-// StreamValues is like [Path.Stream] but yields only the values of the nodes,
-// in the same order as [Path.QueryValues]. No location is tracked, so it is
-// cheaper than Stream; use it when the Normalized Path or the JSON Pointer of
-// a node is not needed.
-//
-// Apart from whitespace, r must contain nothing but the JSON value.
-func (p *Path) StreamValues(r io.Reader, opts ...jsontext.Options) iter.Seq2[*Value, error] {
-	return func(yield func(*Value, error) bool) {
-		p.newStreamer(jsontext.NewDecoder(r, opts...), nil, yield).stream()
-	}
-}
-
-// StreamRaw is like [Path.StreamValues] but yields the JSON text of each
-// resulting value instead of decoding it into a [*Value]. This saves the cost
-// of decoding results that are decoded into Go values anyway, for example
-// with [encoding/json/v2.Unmarshal], or passed on as they are.
-//
-// When the stream reaches a value directly, its text is the exact input text,
-// without the surrounding whitespace. A value selected from a part of the
-// input that had to be decoded first (see Streaming in the package
-// documentation) is yielded as its compact encoding by [Value.AppendJSON]
-// instead; both denote the same JSON value. The results are those of
-// StreamValues, in the same order.
-//
-// The yielded text is valid only until the next iteration and must not be
-// modified; use [bytes.Clone] to keep it.
-func (p *Path) StreamRaw(r io.Reader, opts ...jsontext.Options) iter.Seq2[jsontext.Value, error] {
-	return func(yield func(jsontext.Value, error) bool) {
-		p.newRawStreamer(jsontext.NewDecoder(r, opts...), yield).stream()
-	}
-}
-
-// StreamDecoderRaw is like [Path.StreamDecoderValues] but yields the JSON text
-// of the values, like [Path.StreamRaw].
-func (p *Path) StreamDecoderRaw(dec *jsontext.Decoder) iter.Seq2[jsontext.Value, error] {
-	return func(yield func(jsontext.Value, error) bool) {
-		p.newRawStreamer(dec, yield).streamDecoder()
-	}
-}
-
-// stream evaluates the query on the single JSON text of the decoder.
-func (s *streamer) stream() {
-	if !s.run() {
-		return
-	}
-	if err := expectEOF(s.dec); err != nil {
-		s.yieldErr(err)
-	}
-}
-
-// streamJSON evaluates the query on the token stream of data and collects the
-// resulting nodes. Unlike [Path.Stream], it returns no node if data is invalid.
-func (p *Path) streamJSON(data []byte, opts ...jsontext.Options) (NodeList, error) {
-	var nodes NodeList
-	s := p.newStreamer(newBufferedDecoder(data, opts), func(n Node, err error) bool {
-		if err != nil {
-			return false
-		}
-		nodes = append(nodes, n)
-		return true
-	}, nil)
-	if err := s.collect(data); err != nil {
-		return nil, err
-	}
-	return nodes, nil
-}
-
-// streamJSONRaw is like streamJSON for [Path.QueryJSONRaw]: it collects the
-// JSON text of the resulting values, which alias data when the stream reaches
-// them directly.
-func (p *Path) streamJSONRaw(data []byte, opts ...jsontext.Options) ([]jsontext.Value, error) {
-	var vals []jsontext.Value
-	s := p.newRawStreamer(newBufferedDecoder(data, opts), func(v jsontext.Value, err error) bool {
-		if err != nil {
-			return false
-		}
-		vals = append(vals, v)
-		return true
-	})
-	if err := s.collect(data); err != nil {
-		return nil, err
-	}
-	return vals, nil
-}
-
 // newBufferedDecoder returns a decoder of data. A *bytes.Buffer lets jsontext
 // decode straight out of data, see ParseJSON.
 func newBufferedDecoder(data []byte, opts []jsontext.Options) *jsontext.Decoder {
 	return jsontext.NewDecoder(bytes.NewBuffer(data), opts...)
 }
 
-// collect evaluates the query on data, which the decoder of s reads, for the
-// entry points that collect the results instead of streaming them; they
-// consume every result, so the evaluation only stops on an error.
-func (s *streamer) collect(data []byte) error {
-	s.buffered = true
-	s.vd.buffered = true
-	s.input = data
-	if !s.run() {
-		return s.err
-	}
-	return expectEOF(s.dec)
-}
-
-// StreamDecoder reads the next JSON value from dec and yields the resulting
-// nodes as they are found, in the same order as [Path.Query]. The value may be
-// a top-level value or a value nested inside a document the caller is
-// navigating with dec; node paths are relative to that value.
-//
-// If the caller stops the iteration early, the remainder of the value is
-// skipped so that dec is positioned after it, ready for the next value. An
-// error encountered while skipping cannot be delivered through the iterator
-// (the caller has already stopped it); dec is then left as after any other
-// error, so callers that keep using dec should check its next read.
-// After an error the state of dec is unspecified; recovery is not guaranteed.
-//
-// Invoking the iterator again consumes the next value instead of replaying
-// earlier results.
-// The iterator must not be used concurrently or share dec with another consumer.
-// Yielded Nodes and Values may be retained.
-func (p *Path) StreamDecoder(dec *jsontext.Decoder) iter.Seq2[Node, error] {
-	return func(yield func(Node, error) bool) {
-		p.newStreamer(dec, yield, nil).streamDecoder()
-	}
-}
-
-// StreamDecoderValues is like [Path.StreamDecoder] but yields only the values
-// of the nodes; see [Path.StreamValues]. The value may be a top-level value or
-// a value nested inside a document the caller is navigating with dec.
-func (p *Path) StreamDecoderValues(dec *jsontext.Decoder) iter.Seq2[*Value, error] {
-	return func(yield func(*Value, error) bool) {
-		p.newStreamer(dec, nil, yield).streamDecoder()
-	}
-}
-
-// streamDecoder evaluates the query on the next value of the decoder, and
-// leaves the decoder after that value if the consumer stops early.
-func (s *streamer) streamDecoder() {
-	depth := s.dec.StackDepth()
-	if !s.run() && s.stopped {
-		skipToDepth(s.dec, depth)
-	}
-}
-
 // skipToDepth consumes the rest of the current value, after the consumer
 // stopped the iteration early, so that dec is positioned after it.
-func skipToDepth(dec *jsontext.Decoder, depth int) {
+func skipToDepth(dec *jsontext.Decoder, depth int) error {
 	for dec.StackDepth() > depth {
 		var err error
 		switch dec.PeekKind() {
@@ -366,9 +211,10 @@ func skipToDepth(dec *jsontext.Decoder, depth int) {
 			err = dec.SkipValue()
 		}
 		if err != nil {
-			return
+			return err
 		}
 	}
+	return nil
 }
 
 type streamer struct {
@@ -394,13 +240,10 @@ type streamer struct {
 	// out holds the encoding of the last value yielded by encode.
 	out   []byte
 	start *location // rootLocation, or nil when paths are not tracked
-	// buffered reports that dec reads from a byte slice that outlives the
-	// stream, as in streamJSON.
-	//
-	// The values decoded from it then share leaf slabs, see
-	// [valueDecoder.decodeShared]: that suits a consumer that keeps the results
-	// together, since a yielded one cannot outlive the others, whereas
-	// decoding many small values one by one would allocate a slab for each.
+	// buffered reports that dec reads from a FromJSON byte slice that outlives
+	// the stream. Decoded values then share leaf slabs (see
+	// valueDecoder.decodeShared), avoiding a slab allocation for each small
+	// value. Retaining a result can therefore retain its slab siblings.
 	//
 	// A skipped or decoded value is also read with
 	// [jsontext.Decoder.ReadValue], which validates it with a byte scan and
@@ -410,10 +253,8 @@ type streamer struct {
 	// keep a slab of its siblings alive, and ReadValue would have to hold each
 	// skipped or decoded value in memory.
 	buffered bool
-	// input is the byte slice a buffered dec reads, from its first byte, or nil.
-	// It is set only by the entry points that collect their results, see
-	// collect. Raw text is taken from it, see readRaw, and then outlives the
-	// stream.
+	// input is the FromJSON byte slice a buffered dec reads, or nil for other
+	// sources. Raw text is taken from it (see readRaw) and outlives the stream.
 	input   []byte
 	stopped bool // the consumer stopped the iteration
 	err     error
@@ -628,9 +469,9 @@ func (s *streamer) yieldText(raw []byte) bool {
 }
 
 // encode returns the JSON text of v, a result that was decoded, for yieldRaw.
-// The results that are collected (see collect) must outlive the stream, so
-// each is encoded on its own; a streamed result is valid only until the next
-// one, so the same buffer is reused.
+// FromJSON results are encoded independently for retention. Other sources
+// reuse the buffer until the next result; Results clones it when retaining
+// results for Collect, One or First.
 func (s *streamer) encode(v *Value) []byte {
 	if s.input != nil {
 		return v.AppendJSON(nil)

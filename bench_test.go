@@ -50,13 +50,13 @@ func BenchmarkQuery(b *testing.B) {
 	b.Run("Query", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			p.Query(doc)
+			p.Nodes(FromValue(doc)).Collect()
 		}
 	})
 	b.Run("QueryValues", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			p.QueryValues(doc)
+			p.Values(FromValue(doc)).Collect()
 		}
 	})
 }
@@ -78,13 +78,13 @@ func BenchmarkDescendant(b *testing.B) {
 		b.Run(tt.name+"/Query", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				p.Query(doc)
+				p.Nodes(FromValue(doc)).Collect()
 			}
 		})
 		b.Run(tt.name+"/QueryValues", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				p.QueryValues(doc)
+				p.Values(FromValue(doc)).Collect()
 			}
 		})
 	}
@@ -98,7 +98,7 @@ func BenchmarkQueryFew(b *testing.B) {
 	p, doc := benchParsed(b, `$.items[0:10].id`)
 	b.ReportAllocs()
 	for b.Loop() {
-		p.Query(doc)
+		p.Nodes(FromValue(doc)).Collect()
 	}
 }
 
@@ -109,17 +109,17 @@ func BenchmarkQuerySingular(b *testing.B) {
 	b.Run("Query", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			p.Query(doc)
+			p.Nodes(FromValue(doc)).Collect()
 		}
 	})
 	b.Run("QueryValues", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			p.QueryValues(doc)
+			p.Values(FromValue(doc)).Collect()
 		}
 	})
 	b.Run("NormalizedPath", func(b *testing.B) {
-		nodes := p.Query(doc)
+		nodes := mustNodes(p.Nodes(FromValue(doc)).Collect())
 		b.ReportAllocs()
 		for b.Loop() {
 			for _, n := range nodes {
@@ -136,7 +136,7 @@ func BenchmarkQueryOne(b *testing.B) {
 	b.Run("QueryOne", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, err := p.QueryOne(doc); err != nil {
+			if _, err := p.Values(FromValue(doc)).One(); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -145,8 +145,8 @@ func BenchmarkQueryOne(b *testing.B) {
 	b.Run("QueryFirst", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, ok := p.QueryFirst(doc); !ok {
-				b.Fatal("no node")
+			if _, ok, err := p.Values(FromValue(doc)).First(); err != nil || !ok {
+				b.Fatalf("no node, error = %v", err)
 			}
 		}
 	})
@@ -172,7 +172,7 @@ func BenchmarkFilterExpr(b *testing.B) {
 			p, doc := benchParsed(b, tt.query)
 			b.ReportAllocs()
 			for b.Loop() {
-				p.QueryValues(doc)
+				p.Values(FromValue(doc)).Collect()
 			}
 		})
 	}
@@ -202,7 +202,7 @@ func BenchmarkStoreFilter(b *testing.B) {
 		b.Run(tt.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				p.Query(doc)
+				p.Nodes(FromValue(doc)).Collect()
 			}
 		})
 	}
@@ -211,7 +211,7 @@ func BenchmarkStoreFilter(b *testing.B) {
 // BenchmarkPaths measures the cost of the paths of 20000 results.
 func BenchmarkPaths(b *testing.B) {
 	p, doc := benchParsed(b, `$.items[*].id`)
-	nodes := p.Query(doc)
+	nodes := mustNodes(p.Nodes(FromValue(doc)).Collect())
 	b.Run("NormalizedPath", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {

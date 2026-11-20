@@ -48,7 +48,7 @@ func main() {
     ]}}`)
 
     p := jsonpath.MustParse(`$.store.book[?@.price < 10].title`)
-    nodes, err := p.QueryJSON(data)
+    nodes, err := p.Nodes(jsonpath.FromJSON(data)).Collect()
     if err != nil {
         panic(err)
     }
@@ -65,7 +65,7 @@ $['store']['book'][2]['title'] "Moby Dick"
 
 ### Stream from a reader
 
-`Stream` accepts an `io.Reader`, such as a file or HTTP response body, and returns an `iter.Seq2[Node, error]`. Results follow the same order as `Query`:
+`FromReader` accepts an `io.Reader`, such as a file or HTTP response body. Choose `Nodes` and `All` to obtain an `iter.Seq2[Node, error]`, in the same order as querying decoded values:
 
 ```go
 func printTitles(r io.Reader) error {
@@ -73,7 +73,7 @@ func printTitles(r io.Reader) error {
     if err != nil {
         return err
     }
-    for n, err := range p.Stream(r) {
+    for n, err := range p.Nodes(jsonpath.FromReader(r)).All() {
         if err != nil {
             return err
         }
@@ -83,12 +83,12 @@ func printTitles(r io.Reader) error {
 }
 ```
 
-Use `StreamValues` to return `*Value` results without location tracking. Streaming may emit results before an input error is detected; stopping early leaves the remaining input unvalidated.
+Use `p.Values(src).All()` to return `*Value` results without location tracking. Iteration may emit results before an input error is detected; stopping early on a Reader leaves the remaining input unvalidated.
 
 <details>
 <summary>NDJSON example: query consecutive JSON values</summary>
 
-Use `StreamDecoder` with a shared `jsontext.Decoder`. Check the final decoder read to distinguish EOF from malformed input:
+Use `FromDecoder` with a shared `jsontext.Decoder`. Check the final decoder read to distinguish EOF from malformed input:
 
 ```go
 func printUsers() error {
@@ -98,7 +98,7 @@ func printUsers() error {
 {"other":1}
 `))
     for dec.PeekKind() != jsontext.KindInvalid {
-        for n, err := range p.StreamDecoder(dec) {
+        for n, err := range p.Nodes(jsonpath.FromDecoder(dec)).All() {
             if err != nil {
                 return err
             }
@@ -122,27 +122,38 @@ $['user']['name'] "bob"
 
 ## API overview
 
-| Use case | API | Notes |
+Compose input, output and delivery independently:
+
+| Dimension | API | Meaning |
 | --- | --- | --- |
-| Repeated queries | `ParseJSON` + `Query` | Decode once; query the same tree many times |
-| Values without locations | `QueryValues` / `StreamValues` | Skip location tracking |
-| First match | `QueryFirst` | Returns a value and a boolean; stops at the first match |
-| Exactly one match | `QueryOne` | Returns `ErrNoMatch` for none or `ErrMultipleMatches` at the second match |
-| JSON bytes | `QueryJSON` | Uses a streamed prefix when available; otherwise decodes the document |
-| Reader input | `Stream` | Skips unrelated values where the query permits |
-| Raw result text | `QueryJSONRaw` / `StreamRaw` | Forward JSON or decode it into structs |
-| NDJSON / consecutive values | `StreamDecoder` / `StreamDecoderRaw` | Query one value at a time with a shared decoder |
+| Input | `FromValue(v)` | Reuse an immutable, decoded tree; nil selects nothing |
+| Input | `FromJSON(data, opts...)` | Query JSON bytes without copying the input |
+| Input | `FromReader(r, opts...)` | Consume a single JSON document from a reader |
+| Input | `FromDecoder(dec)` | Consume the next value, including nested values or NDJSON |
+| Output | `p.Nodes(src)` | `Results[Node]`, with Normalized Paths and JSON Pointers |
+| Output | `p.Values(src)` | `Results[*Value]`, without location tracking |
+| Output | `p.Raw(src)` | `Results[jsontext.Value]`, avoiding result decoding where possible |
+| Delivery | `All()` | `iter.Seq2[T, error]`; lazy, incremental iteration |
+| Delivery | `Collect()` | `([]T, error)`; no partial results on error |
+| Delivery | `One()` | `(T, error)`; `ErrNoMatch` or `ErrMultipleMatches` for wrong cardinality |
+| Delivery | `First()` | `(T, bool, error)`; the first match, if any |
+
+For example, `p.Values(jsonpath.FromJSON(data)).One()` selects exactly one value from JSON bytes. `p.Raw(jsonpath.FromReader(r)).Collect()` collects retainable JSON texts from a reader. Constructing a `Source` or `Results` does not start evaluation.
+
+All four inputs work with all three outputs and all four delivery operations. `FromValue` never returns an input error. Convert `[]Node` to `jsonpath.NodeList` to use its `Values()` and `NormalizedPaths()` helpers.
+
+This is a breaking API change: the former `Query*` and `Stream*` methods have been removed. Choose a source, an output and a delivery operation instead.
 
 See [pkg.go.dev](https://pkg.go.dev/github.com/jiangwei2514/jsonpath) for the full documentation.
 
 ### Raw JSON text
 
-The `*Raw` APIs return JSON text for forwarding or decoding with `json.Unmarshal`, in the same result order as their decoded counterparts.
+`p.Raw(src)` returns JSON text for forwarding or decoding with `json.Unmarshal`, in the same result order as decoded outputs.
 
-- `QueryJSONRaw` may borrow the input buffer; keep the input and borrowed results read-only. Use `bytes.Clone` to detach them.
-- `StreamRaw` and `StreamDecoderRaw` results are read-only and valid only until the next iteration; copy them to retain them.
-- Direct results preserve input formatting; results selected in memory are re-encoded as compact JSON.
-- `QueryJSON` and `QueryJSONRaw` validate the full input and return no results on error; iterators may emit results before reporting an error.
+- `All()` yields read-only text valid only until the next iteration; use `bytes.Clone` to retain it.
+- `Collect()`, `One()` and `First()` return retainable text. Reader and Decoder results are copied; direct `FromJSON` results may borrow the input buffer. Keep borrowed results and their input read-only, or clone the results to detach them.
+- Direct results preserve input formatting; results selected in memory, including all `FromValue` results, are re-encoded as compact JSON.
+- `FromJSON` with `Collect()`, `One()` or `First()` validates the full input, even after enough matches have been found. Input errors take precedence over cardinality errors. `All()` may emit results before reporting an error.
 
 <details>
 <summary>Custom function example</summary>
@@ -169,7 +180,7 @@ func printUpperMatches() error {
     if err != nil {
         return err
     }
-    for n, err := range path.Stream(strings.NewReader(`[{"name":"alice"},{"name":"bob"},{"name":42}]`)) {
+    for n, err := range path.Nodes(jsonpath.FromReader(strings.NewReader(`[{"name":"alice"},{"name":"bob"},{"name":42}]`))).All() {
         if err != nil {
             return err
         }
@@ -199,9 +210,9 @@ See [Value](https://pkg.go.dev/github.com/jiangwei2514/jsonpath#Value) for scala
 
 Queries stream a prefix to skip unrelated values, then evaluate remaining segments in memory. Memory use depends on selected values, filter candidates and buffering; selecting `$` or using a root-dependent filter requires the whole decoded value. How a query is split between streaming and in-memory evaluation is an implementation detail and may change between versions.
 
-Stopping `Stream` early leaves unread input unvalidated. `StreamDecoder` instead attempts to skip the rest of the current value; this may perform more I/O. Check the next decoder read for cleanup errors; recovery after an error is not guaranteed.
+Stopping early with `FromReader` leaves unread input unvalidated. `FromDecoder` instead attempts to skip the rest of the current value, which may perform more I/O. `One()` and `First()` report cleanup errors; after breaking out of `All()`, check the next decoder read for them. Recovery after an error is not guaranteed. `FromJSON` validates the whole document for terminal operations other than an early-stopped `All()`.
 
-Reader iterators consume their input and are not replayable. Invoking a Decoder iterator again consumes the next JSON value. Decoded results may be retained; raw results follow the shorter lifetime above.
+Reader sources consume their input and are not replayable. Each evaluation of a Decoder source consumes the next JSON value. Value and JSON sources can be evaluated repeatedly and concurrently while their inputs remain immutable. Copying a Source or Results does not copy the underlying input or reset its position. Decoded results may be retained; raw results follow the ownership rules above.
 
 <details>
 <summary>How selectors are streamed and buffered</summary>
@@ -226,6 +237,8 @@ Documents larger than memory can be queried when selected values, candidates, su
 ## Performance
 
 These tables are a historical snapshot, not a live ranking. Streaming consumes results without retaining them, while other APIs collect them; measurements exclude file I/O and peak memory. See the details below before comparing implementations.
+
+Historical `Query*` / `Stream*` benchmark identifiers and table labels are retained for revision comparisons. The benchmark code now uses the equivalent `Source` and `Results` combinations described above. The figures below have not been remeasured for this API refactor.
 
 <details>
 <summary>Measurement environment, library versions and scenarios</summary>
@@ -298,10 +311,10 @@ Decoding is excluded. Each cell is time / allocation count (`allocs/op`); median
 ### Findings and limitations
 
 - Streaming can skip unrelated values without building a complete decoded tree. Its benefit depends on the query and input; descendant queries can require decoding subtrees.
-- Use `QueryValues` when locations are unnecessary. `Query` also tracks locations, so its output costs differ.
+- Use `Values` when locations are unnecessary. `Nodes` also tracks locations, so its output costs differ.
 - Treat the tables as a versioned snapshot, not a live ranking. Compare revisions on the same machine and toolchain; timing differences within the observed variation are inconclusive.
 - End-to-end results include different decoders: `jsontext` here, `encoding/json` for AsaiYusuke, theory and PaesslerAG, and ojg's own parser. Queries are precompiled except PaesslerAG's `Get`, which parses on each iteration. AsaiYusuke uses no caller-supplied reusable result buffer.
-- Streaming consumes results without retaining them; other APIs collect slices. `StreamRaw` can also avoid result decoding. These are different output costs, not interchangeable workloads.
+- Streaming consumes results without retaining them; other APIs collect slices. `Raw(...).All()` can also avoid result decoding. These are different output costs, not interchangeable workloads.
 - Only one in-memory input shape and size was tested. The measurements exclude file I/O and peak memory, and establish neither scaling trends nor performance on documents larger than memory.
 
 ### Reproducing the results

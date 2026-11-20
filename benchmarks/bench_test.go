@@ -102,7 +102,7 @@ var impls = []impl{
 		}
 		return func(data []byte) (int, error) {
 			n := 0
-			for _, err := range p.StreamValues(bytes.NewReader(data)) {
+			for _, err := range p.Values(jsonpath.FromReader(bytes.NewReader(data))).All() {
 				if err != nil {
 					return 0, err
 				}
@@ -118,7 +118,7 @@ var impls = []impl{
 		}
 		return func(data []byte) (int, error) {
 			n := 0
-			for _, err := range p.StreamRaw(bytes.NewReader(data)) {
+			for _, err := range p.Raw(jsonpath.FromReader(bytes.NewReader(data))).All() {
 				if err != nil {
 					return 0, err
 				}
@@ -137,7 +137,8 @@ var impls = []impl{
 			if err != nil {
 				return 0, err
 			}
-			return len(p.QueryValues(root)), nil
+			values, err := p.Values(jsonpath.FromValue(root)).Collect()
+			return len(values), err
 		}, nil
 	}},
 	{"theory", func(b bench) (func([]byte) (int, error), error) {
@@ -268,8 +269,20 @@ func BenchmarkQueryOnly(b *testing.B) {
 			name string
 			run  func() int
 		}{
-			{"this/QueryValues", func() int { return len(p.QueryValues(root)) }},
-			{"this/Query", func() int { return len(p.Query(root)) }},
+			{"this/QueryValues", func() int {
+				values, err := p.Values(jsonpath.FromValue(root)).Collect()
+				if err != nil {
+					b.Fatal(err)
+				}
+				return len(values)
+			}},
+			{"this/Query", func() int {
+				nodes, err := p.Nodes(jsonpath.FromValue(root)).Collect()
+				if err != nil {
+					b.Fatal(err)
+				}
+				return len(nodes)
+			}},
 			{"theory", func() int { return len(t.Select(std)) }},
 			{"ojg", func() int { return len(x.Get(ojgDoc)) }},
 			{"AsaiYusuke", func() int {
