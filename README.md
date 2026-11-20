@@ -226,10 +226,13 @@ Stopping `Stream` early leaves the unread input unvalidated. `StreamDecoder` ins
 
 ## Performance
 
-Measured on **2026-11-16** using revision `2f2e16f` plus the AsaiYusuke adapter:
+<!-- BEGIN BENCHMARK METADATA -->
+Measured on **2026-11-20** using revision `f602ca5` with uncommitted working-tree changes:
 
-- **Environment**: Intel Core i7-10700 (8 cores / 16 threads), Go 1.27.1, windows/amd64, `GOMAXPROCS=16`.
-- **Method**: 52 cases run serially with `-benchtime=1s -count=8`; each metric is the median of eight samples. Time spread `(max - min) / median` was 3.3%–27.4%; small differences are not reliable rankings.
+- **Environment**: Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz, go1.27.0, windows/amd64, `GOMAXPROCS=16`.
+- **Method**: 52 cases run serially with `-benchtime=1s -count=8`; each metric is the median of 8 samples. Time spread `(max - min) / median` was 1.9%–49.3%; small differences are not reliable rankings.
+<!-- END BENCHMARK METADATA -->
+
 - **Input**: 1,444,702 bytes (1.38 MiB), containing two arrays of 20000 objects each and a scalar `target`. Input generation is not timed.
 - **Metrics**: `B/op` is cumulative heap allocation per operation, not peak memory; `allocs/op` is the allocation count.
 
@@ -237,7 +240,11 @@ Measured on **2026-11-16** using revision `2f2e16f` plus the AsaiYusuke adapter:
 
 [`benchmarks/`](benchmarks) is a separate module, keeping comparison dependencies out of this library. Each case checks the expected result count, not values or order.
 
-Versions: AsaiYusuke/jsonpath/v2 **v2.2.0**, ojg v1.28.9, theory/jsonpath v0.12.3, PaesslerAG/jsonpath v0.1.1. AsaiYusuke, ojg and PaesslerAG use the parenthesized filter `?(@.price == 99)`.
+<!-- BEGIN BENCHMARK VERSIONS -->
+Versions: AsaiYusuke/jsonpath/v2 v2.2.0, ojg v1.28.9, theory/jsonpath v0.12.3, PaesslerAG/jsonpath v0.1.1.
+<!-- END BENCHMARK VERSIONS -->
+
+AsaiYusuke, ojg and PaesslerAG use the parenthesized filter `?(@.price == 99)`.
 
 The tables use these four scenarios. Row order is for presentation, not a performance ranking:
 
@@ -252,35 +259,38 @@ The tables use these four scenarios. Row order is for presentation, not a perfor
 
 From `[]byte` to results, including decoding. Each cell is time / allocated bytes (`B/op`):
 
+<!-- BEGIN BENCHMARK END-TO-END -->
 | Implementation | Projection | Filter | Single | Descendant |
 | --- | --- | --- | --- | --- |
-| This library `StreamValues` | 9.39 ms / 2.15 MiB | 12.51 ms / 2.70 MiB | 5.74 ms / 10.70 KiB | 25.45 ms / 8.83 MiB |
-| This library `StreamRaw` | 7.08 ms / 10.59 KiB | 11.35 ms / 2.70 MiB | 5.75 ms / 10.59 KiB | 25.52 ms / 8.83 MiB |
-| This library `ParseJSON` + `QueryValues` | 13.60 ms / 9.54 MiB | 14.27 ms / 8.82 MiB | 14.11 ms / 8.82 MiB | 19.13 ms / 10.42 MiB |
-| ojg | 21.61 ms / 21.61 MiB | 21.54 ms / 18.75 MiB | 18.69 ms / 18.32 MiB | 32.88 ms / 26.29 MiB |
-| theory | 63.96 ms / 23.76 MiB | 63.23 ms / 23.45 MiB | 58.70 ms / 22.21 MiB | 87.46 ms / 31.13 MiB |
-| AsaiYusuke | 59.58 ms / 23.99 MiB | 63.15 ms / 22.54 MiB | 61.18 ms / 22.21 MiB | 69.78 ms / 25.04 MiB |
-| PaesslerAG | 66.38 ms / 25.39 MiB | 68.55 ms / 24.32 MiB | 58.03 ms / 22.21 MiB | 176.89 ms / 104.23 MiB |
+| This library `StreamValues` | 9.28 ms / 2.15 MiB | 10.92 ms / 2.70 MiB | 5.61 ms / 10.70 KiB | 20.60 ms / 8.83 MiB |
+| This library `StreamRaw` | 7.02 ms / 10.59 KiB | 11.11 ms / 2.70 MiB | 5.35 ms / 10.59 KiB | 20.65 ms / 8.83 MiB |
+| This library `ParseJSON` + `QueryValues` | 13.49 ms / 9.54 MiB | 13.57 ms / 8.82 MiB | 13.05 ms / 8.82 MiB | 14.99 ms / 10.42 MiB |
+| ojg | 20.63 ms / 21.59 MiB | 20.29 ms / 18.75 MiB | 18.10 ms / 18.32 MiB | 27.54 ms / 26.23 MiB |
+| theory | 59.77 ms / 23.76 MiB | 60.68 ms / 23.46 MiB | 57.82 ms / 22.21 MiB | 70.96 ms / 31.13 MiB |
+| AsaiYusuke | 59.03 ms / 24.03 MiB | 58.44 ms / 22.54 MiB | 58.06 ms / 22.21 MiB | 63.77 ms / 25.29 MiB |
+| PaesslerAG | 61.95 ms / 25.39 MiB | 62.59 ms / 24.32 MiB | 58.00 ms / 22.21 MiB | 158.94 ms / 104.23 MiB |
+<!-- END BENCHMARK END-TO-END -->
 
 #### Query only
 
 Decoding is excluded. Each cell is time / allocation count (`allocs/op`); median counts can be fractional. PaesslerAG also parses the query in the timed loop (see caveats):
 
+<!-- BEGIN BENCHMARK QUERY-ONLY -->
 | Implementation | Projection | Filter | Single | Descendant |
 | --- | --- | --- | --- | --- |
-| This library `QueryValues` | 0.55 ms / 21 | 0.41 ms / 9 | 47.89 ns / 1 | 2.48 ms / 24 |
-| This library `Query` | 1.58 ms / 109 | 0.41 ms / 19 | 26.88 ns / 1 | 5.87 ms / 194 |
-| AsaiYusuke | 0.54 ms / 1 | 0.72 ms / 2 | 54.92 ns / 1 | 4.71 ms / 1 |
-| ojg | 1.58 ms / 36 | 1.41 ms / 20421 | 360.95 ns / 2 | 9.03 ms / 120047 |
-| theory | 1.74 ms / 40009 | 1.82 ms / 60410 | 93.82 ns / 4 | 12.81 ms / 280015 |
-| PaesslerAG | 4.66 ms / 99952 | 4.62 ms / 80766 | 1012 ns / 18 | 100.53 ms / 2999901.5 |
+| This library `QueryValues` | 473.93 µs / 21 | 371.90 µs / 9 | 22.27 ns / 1 | 2.27 ms / 24 |
+| This library `Query` | 1.45 ms / 109 | 381.88 µs / 19 | 26.41 ns / 1 | 5.88 ms / 194 |
+| AsaiYusuke | 484.13 µs / 1 | 704.04 µs / 2 | 53.03 ns / 1 | 4.47 ms / 1 |
+| ojg | 1.46 ms / 36 | 1.32 ms / 20421 | 337.20 ns / 2 | 9.20 ms / 120047 |
+| theory | 1.45 ms / 40009 | 1.72 ms / 60410 | 94.65 ns / 4 | 13.31 ms / 280015 |
+| PaesslerAG | 4.40 ms / 99952 | 4.66 ms / 80766 | 1.01 µs / 18 | 105.23 ms / 2999903 |
+<!-- END BENCHMARK QUERY-ONLY -->
 
 ### Findings and limitations
 
-- Streaming reduces end-to-end time and allocations for projection, filter and single-result queries in this sample. For `$.target`, it allocates about 10.6 KiB, versus 18.32 MiB for ojg and 22.21 MiB for theory.
-- Recursion can favor a decoded tree: `ParseJSON` + `QueryValues` takes 19.13 ms for `$..id`, versus 25.45 ms for `StreamValues`, which allocates less.
-- Use `QueryValues` when locations are unnecessary. In pure projection, AsaiYusuke is close in time (0.54 ms vs 0.55 ms) and allocates fewer times (1 vs 21); the timing gap is within the observed variation. Its filter and descendant queries are slower in this sample.
-- `Query` includes location tracking. Its projection allocates 3.55 MiB, versus 1.55 MiB for theory, 2.99 MiB for ojg and 320.02 KiB for AsaiYusuke.
+- Streaming can skip unrelated values without building a complete decoded tree. Its benefit depends on the query and input; descendant queries can require decoding subtrees.
+- Use `QueryValues` when locations are unnecessary. `Query` also tracks locations, so its output costs differ.
+- Treat the tables as a versioned snapshot, not a live ranking. Compare revisions on the same machine and toolchain; timing differences within the observed variation are inconclusive.
 - End-to-end results include different decoders: `jsontext` here, `encoding/json` for AsaiYusuke, theory and PaesslerAG, and ojg's own parser. Queries are precompiled except PaesslerAG's `Get`, which parses on each iteration. AsaiYusuke uses no caller-supplied reusable result buffer.
 - Streaming consumes results without retaining them; other APIs collect slices. `StreamRaw` can also avoid result decoding. These are different output costs, not interchangeable workloads.
 - Only one in-memory input shape and size was tested. The measurements exclude file I/O and peak memory, and establish neither scaling trends nor performance on documents larger than memory.
@@ -293,6 +303,8 @@ From the repository root:
 cd benchmarks
 go test -mod=readonly -run "^$" -bench "^(BenchmarkEndToEnd|BenchmarkQueryOnly)$" -benchmem -benchtime=1s -count=8
 ```
+
+To regenerate the performance tables, run `go run ./cmd/benchreadme` from `benchmarks/`. Use `-h` to see the available options.
 
 ## Specification notes and limits
 

@@ -3,3 +3,6 @@
 .vscode/
 *.exe
 *.html
+
+# Local benchmark reports
+/benchmarks/results/
