@@ -12,20 +12,32 @@ import (
 // Reader and Decoder sources share their input position across copies and must
 // not be consumed concurrently. Value and JSON sources are replayable while
 // their input remains immutable.
+//
+// A Source is small and is passed by value at every step of Nodes, Values, Raw
+// and Results, so the text of a JSON, Reader or Decoder source lives in a
+// separate record instead of in the Source itself.
 type Source struct {
-	kind    sourceKind
-	value   *Value
+	value *Value // set by FromValue; nil for an empty value source
+	in    *input // nil for a value source, set by the other constructors
+}
+
+// input is the record shared by copies of a JSON, Reader or Decoder Source. It
+// is never modified after construction, so copies may share it freely.
+type input struct {
 	data    []byte
+	opts    []jsontext.Options
 	reader  io.Reader
 	decoder *jsontext.Decoder
-	opts    []jsontext.Options
+	kind    sourceKind
 }
+
+// isValue reports whether the source is an already decoded value.
+func (s Source) isValue() bool { return s.in == nil }
 
 type sourceKind uint8
 
 const (
-	sourceValue sourceKind = iota
-	sourceJSON
+	sourceJSON sourceKind = iota
 	sourceReader
 	sourceDecoder
 )
@@ -43,7 +55,7 @@ func FromValue(v *Value) Source {
 // Unselected values may be skipped without decoding. ErrNumberOutOfRange is
 // reported only for numbers that evaluation decodes.
 func FromJSON(data []byte, opts ...jsontext.Options) Source {
-	return Source{kind: sourceJSON, data: data, opts: slices.Clone(opts)}
+	return Source{in: &input{kind: sourceJSON, data: data, opts: slices.Clone(opts)}}
 }
 
 // FromReader queries a single JSON text from r. Apart from whitespace, r must
@@ -51,7 +63,7 @@ func FromJSON(data []byte, opts ...jsontext.Options) Source {
 // Stopping early leaves unread input unvalidated; the decoder may read ahead.
 // The source does not close r. Options are copied when the source is constructed.
 func FromReader(r io.Reader, opts ...jsontext.Options) Source {
-	return Source{kind: sourceReader, reader: r, opts: slices.Clone(opts)}
+	return Source{in: &input{kind: sourceReader, reader: r, opts: slices.Clone(opts)}}
 }
 
 // FromDecoder queries the next JSON value from dec, including a value nested
@@ -61,5 +73,5 @@ func FromReader(r io.Reader, opts ...jsontext.Options) Source {
 // errors encountered while skipping; All cannot report them after its consumer
 // has stopped. After an error the decoder state is unspecified.
 func FromDecoder(dec *jsontext.Decoder) Source {
-	return Source{kind: sourceDecoder, decoder: dec}
+	return Source{in: &input{kind: sourceDecoder, decoder: dec}}
 }

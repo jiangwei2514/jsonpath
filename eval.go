@@ -128,6 +128,33 @@ func (q *query) firstValue(root, cur *Value, limit int) (*Value, int) {
 	return w.first, w.count
 }
 
+// firstNode is like firstValue but returns the first node with its location.
+// q must be an absolute query evaluated at root. Only the location of the
+// first node is built: Results.One and Results.First need no more than that.
+func (q *query) firstNode(root *Value, limit int) (Node, int) {
+	if len(q.segments) == 0 {
+		return Node{Value: root, loc: rootLocation}, 1
+	}
+	if q.staticLoc != nil {
+		if v := q.evalSingular(root, root); v != nil {
+			return Node{Value: v, loc: q.staticLoc}, 1
+		}
+		return Node{}, 0
+	}
+	w := walker{root: root, segs: q.segments, lazy: q.lazy, limit: limit, mode: firstNodes}
+	start, loc := root, rootLocation
+	if q.prefixLen > 0 {
+		if start = evalSegments(root, q.segments[:q.prefixLen]); start == nil {
+			return Node{}, 0
+		}
+		w.segs = q.segments[q.prefixLen:]
+		loc = q.prefixLoc
+	}
+	w.start(loc)
+	w.walk(0, start)
+	return Node{Value: w.first, loc: w.firstLoc}, w.count
+}
+
 // exists reports whether q selects at least one node. Evaluation stops at the
 // first one, and no nodelist is built.
 func (q *query) exists(root, cur *Value) bool {
@@ -194,8 +221,10 @@ type walker struct {
 	limit int // stop after this many results (0 means no limit)
 	mode  walkMode
 	found bool   // a result node was reached (stopAtFirst)
-	count int    // number of result nodes (countOnly, firstValues)
-	first *Value // value of the first result node (firstValues)
+	count int    // number of result nodes (countOnly, firstValues, firstNodes)
+	first *Value // value of the first result node (firstValues, firstNodes)
+	// firstLoc is the location of the first result node (firstNodes).
+	firstLoc *location
 }
 
 // frame is one step of the path of the node being visited: the name of the
@@ -305,6 +334,7 @@ const (
 	stopAtFirst                       // report that a node was reached, then stop
 	countOnly                         // count the nodes
 	firstValues                       // keep the first value, count up to limit
+	firstNodes                        // keep the first value and location, count up to limit
 )
 
 // walk visits v, the node at the top of the frame stack, through segments i,
@@ -333,6 +363,12 @@ func (w *walker) walk(i int, v *Value) bool {
 	case firstValues:
 		if w.count == 0 {
 			w.first = v
+		}
+		w.count++
+		return w.count < w.limit
+	case firstNodes:
+		if w.count == 0 {
+			w.first, w.firstLoc = v, w.loc()
 		}
 		w.count++
 		return w.count < w.limit

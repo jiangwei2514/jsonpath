@@ -8,12 +8,23 @@ import (
 	"iter"
 )
 
+// resultKind identifies the output of a Results, so that the terminal
+// operations can branch on it without boxing a zero T into an interface.
+type resultKind uint8
+
+const (
+	resultNodes resultKind = iota
+	resultValues
+	resultRaw
+)
+
 // Results is a lazy, typed query bound to a Source. Obtain it from Path.Nodes,
 // Path.Values or Path.Raw; its zero value is not usable. Each terminal operation
 // evaluates the query anew, subject to the Source's replay and concurrency rules.
 type Results[T Node | *Value | jsontext.Value] struct {
 	path *Path
 	src  Source
+	kind resultKind
 }
 
 // ErrNoMatch is returned by Results.One when the query selects no node.
@@ -30,6 +41,12 @@ var ErrMultipleMatches = errors.New("jsonpath: query selected more than one node
 // valid until the next iteration; use bytes.Clone to keep it.
 func (r Results[T]) All() iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
+		if r.src.isValue() {
+			// A decoded value cannot fail, so the walk yields to the
+			// iterator directly instead of through an adapter closure.
+			r.walk(r.src.value, yield)
+			return
+		}
 		err := r.run(func(v T) bool { return yield(v, nil) }, false, false)
 		if err != nil {
 			var zero T
@@ -45,13 +62,23 @@ func (r Results[T]) All() iter.Seq2[T, error] {
 // directly selected JSON results borrow the read-only input buffer. Clone those
 // results to detach them; even a small result can keep the whole buffer alive.
 func (r Results[T]) Collect() ([]T, error) {
-	if r.src.kind == sourceValue {
-		return r.collectValue(r.src.value), nil
+	if r.src.isValue() {
+		// Fast paths: a decoded value is the common case of a small query, so
+		// the two direct outputs are inlined here instead of going through
+		// collectValue.
+		if root := r.src.value; root != nil {
+			switch r.kind {
+			case resultValues:
+				return any(r.path.q.collectValues(root, root, 0)).([]T), nil
+			case resultNodes:
+				return any([]Node(r.path.q.collect(root, root, rootLocation))).([]T), nil
+			}
+			return r.collectValue(root), nil
+		}
+		return nil, nil
 	}
-	var zero T
-	_, raw := any(zero).(jsontext.Value)
-	if r.src.kind == sourceJSON && r.path.streamPrefix == 0 && !raw {
-		root, err := ParseJSON(r.src.data, r.src.opts...)
+	if r.src.in.kind == sourceJSON && r.path.streamPrefix == 0 && r.kind != resultRaw {
+		root, err := ParseJSON(r.src.in.data, r.src.in.opts...)
 		if err != nil {
 			return nil, documentError(err)
 		}
@@ -74,19 +101,37 @@ func (r Results[T]) Collect() ([]T, error) {
 // Input errors take precedence over cardinality errors. On error the result
 // is zero. Raw ownership is the same as for Collect.
 func (r Results[T]) One() (T, error) {
-	v, n, err := r.first(2)
-	if err == nil {
-		switch n {
-		case 0:
-			err = ErrNoMatch
-		case 1:
-			return v, nil
-		default:
-			err = ErrMultipleMatches
+	var v T
+	var n int
+	if r.src.isValue() {
+		// Fast path: a decoded value is evaluated by the walker directly,
+		// without the closures of takeFirst, so the cost of a small query
+		// stays close to that of calling the walker itself. Values, the
+		// cheapest output, skips even the call to firstOf.
+		if root := r.src.value; root != nil && r.kind == resultValues {
+			var first *Value
+			first, n = r.path.q.firstValue(root, root, 2)
+			v = any(first).(T)
+		} else {
+			v, n = r.firstOf(root, 2)
+		}
+	} else {
+		var err error
+		if v, n, err = r.takeFirst(2); err != nil {
+			var zero T
+			return zero, err
 		}
 	}
-	var zero T
-	return zero, err
+	switch n {
+	case 0:
+		var zero T
+		return zero, ErrNoMatch
+	case 1:
+		return v, nil
+	default:
+		var zero T
+		return zero, ErrMultipleMatches
+	}
 }
 
 // First returns the first result and whether one exists. Evaluation stops at
@@ -94,7 +139,16 @@ func (r Results[T]) One() (T, error) {
 // On error it returns a zero result and false. Raw ownership is the same as
 // for Collect. FromValue never produces an input error.
 func (r Results[T]) First() (T, bool, error) {
-	v, n, err := r.first(1)
+	if r.src.isValue() {
+		// Fast path, as in One.
+		if root := r.src.value; root != nil && r.kind == resultValues {
+			first, n := r.path.q.firstValue(root, root, 1)
+			return any(first).(T), n > 0, nil
+		}
+		v, n := r.firstOf(r.src.value, 1)
+		return v, n > 0, nil
+	}
+	v, n, err := r.takeFirst(1)
 	if err != nil {
 		var zero T
 		return zero, false, err
@@ -102,38 +156,50 @@ func (r Results[T]) First() (T, bool, error) {
 	return v, n > 0, nil
 }
 
+// firstOf evaluates the query on root until it finds limit results, and
+// returns the first one, or zero, and the number of results found. One and
+// First evaluate Values themselves; firstOf handles them too for completeness.
+func (r Results[T]) firstOf(root *Value, limit int) (T, int) {
+	var zero T
+	if root == nil {
+		return zero, 0
+	}
+	switch r.kind {
+	case resultValues:
+		v, n := r.path.q.firstValue(root, root, limit)
+		return any(v).(T), n
+	case resultNodes:
+		nd, n := r.path.q.firstNode(root, limit)
+		return any(nd).(T), n
+	default:
+		v, n := r.path.q.firstValue(root, root, limit)
+		if n == 0 {
+			return zero, 0
+		}
+		return any(jsontext.Value(v.AppendJSON(nil))).(T), n
+	}
+}
+
 func (r Results[T]) collectValue(root *Value) []T {
 	if root == nil {
 		return nil
 	}
-	var zero T
-	switch any(zero).(type) {
-	case Node:
+	switch r.kind {
+	case resultNodes:
 		return any([]Node(r.path.q.collect(root, root, rootLocation))).([]T)
-	case *Value:
+	case resultValues:
 		return any(r.path.q.collectValues(root, root, 0)).([]T)
 	default:
-		var out []T
-		r.walk(root, func(v T) bool {
-			out = append(out, v)
-			return true
-		})
-		return out
-	}
-}
-
-func (r Results[T]) first(limit int) (T, int, error) {
-	var zero T
-	if r.src.kind == sourceValue {
-		if r.src.value == nil {
-			return zero, 0, nil
+		vals := r.path.q.collectValues(root, root, 0)
+		if len(vals) == 0 {
+			return nil
 		}
-		if _, ok := any(zero).(*Value); ok {
-			v, n := r.path.q.firstValue(r.src.value, r.src.value, limit)
-			return any(v).(T), n, nil
+		out := make([]jsontext.Value, len(vals))
+		for i, v := range vals {
+			out[i] = v.AppendJSON(nil)
 		}
+		return any(out).([]T)
 	}
-	return r.takeFirst(limit)
 }
 
 func (r Results[T]) takeFirst(limit int) (first T, count int, err error) {
@@ -148,20 +214,22 @@ func (r Results[T]) takeFirst(limit int) (first T, count int, err error) {
 }
 
 // walk evaluates decoded input without collecting an intermediate nodelist.
-func (r Results[T]) walk(root *Value, yield func(T) bool) {
+// It takes the iterator's yield, whose error is always nil here, so that All
+// does not wrap it in one more closure.
+func (r Results[T]) walk(root *Value, yield func(T, error) bool) {
 	if root == nil {
 		return
 	}
-	var zero T
-	_, nodes := any(zero).(Node)
-	emit := func(n Node) bool {
-		switch any(zero).(type) {
-		case Node:
-			return yield(any(n).(T))
-		case *Value:
-			return yield(any(n.Value).(T))
-		default:
-			return yield(any(jsontext.Value(n.Value.AppendJSON(nil))).(T))
+	nodes := r.kind == resultNodes
+	var emit func(Node) bool
+	switch r.kind {
+	case resultNodes:
+		emit = func(n Node) bool { return yield(any(n).(T), nil) }
+	case resultValues:
+		emit = func(n Node) bool { return yield(any(n.Value).(T), nil) }
+	default:
+		emit = func(n Node) bool {
+			return yield(any(jsontext.Value(n.Value.AppendJSON(nil))).(T), nil)
 		}
 	}
 	q := r.path.q
@@ -193,44 +261,42 @@ func (r Results[T]) walk(root *Value, yield func(T) bool) {
 }
 
 // run keeps transport, output conversion and completion policy independent.
+// It evaluates JSON, Reader and Decoder sources only: the terminal operations
+// handle a decoded value themselves.
 func (r Results[T]) run(yield func(T) bool, retain, complete bool) error {
-	if r.src.kind == sourceValue {
-		r.walk(r.src.value, yield)
-		return nil
-	}
+	in := r.src.in
 	var dec *jsontext.Decoder
-	switch r.src.kind {
+	switch in.kind {
 	case sourceJSON:
-		dec = newBufferedDecoder(r.src.data, r.src.opts)
+		dec = newBufferedDecoder(in.data, in.opts)
 	case sourceReader:
-		dec = jsontext.NewDecoder(r.src.reader, r.src.opts...)
+		dec = jsontext.NewDecoder(in.reader, in.opts...)
 	case sourceDecoder:
-		dec = r.src.decoder
+		dec = in.decoder
 	}
-	var zero T
 	var s *streamer
-	switch any(zero).(type) {
-	case Node:
+	switch r.kind {
+	case resultNodes:
 		s = r.path.newStreamer(dec, func(n Node, err error) bool {
 			return err == nil && yield(any(n).(T))
 		}, nil)
-	case *Value:
+	case resultValues:
 		s = r.path.newStreamer(dec, nil, func(v *Value, err error) bool {
 			return err == nil && yield(any(v).(T))
 		})
-	case jsontext.Value:
+	default:
 		s = r.path.newRawStreamer(dec, func(v jsontext.Value, err error) bool {
 			if err != nil {
 				return false
 			}
-			if retain && r.src.kind != sourceJSON {
+			if retain && in.kind != sourceJSON {
 				v = bytes.Clone(v)
 			}
 			return yield(any(v).(T))
 		})
 	}
-	if r.src.kind == sourceJSON {
-		s.buffered, s.vd.buffered, s.input = true, true, r.src.data
+	if in.kind == sourceJSON {
+		s.buffered, s.vd.buffered, s.input = true, true, in.data
 	}
 	depth := dec.StackDepth()
 	s.run()
@@ -238,7 +304,7 @@ func (r Results[T]) run(yield func(T) bool, retain, complete bool) error {
 		return documentError(s.err)
 	}
 	if s.stopped {
-		switch r.src.kind {
+		switch in.kind {
 		case sourceReader:
 			return nil
 		case sourceDecoder:
@@ -256,7 +322,7 @@ func (r Results[T]) run(yield func(T) bool, retain, complete bool) error {
 			}
 		}
 	}
-	if r.src.kind == sourceDecoder {
+	if in.kind == sourceDecoder {
 		return nil
 	}
 	return documentError(expectEOF(dec))

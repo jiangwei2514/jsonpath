@@ -111,13 +111,13 @@ func (p *Path) IsSingular() bool { return p.q.isSingular() }
 // Nodes selects nodes together with their Normalized Paths and JSON Pointers.
 // Evaluation starts only when a Results terminal operation is called.
 func (p *Path) Nodes(src Source) Results[Node] {
-	return Results[Node]{path: p, src: src}
+	return Results[Node]{path: p, src: src, kind: resultNodes}
 }
 
 // Values selects only values, without tracking node locations. It is cheaper
 // than Nodes when paths are not needed.
 func (p *Path) Values(src Source) Results[*Value] {
-	return Results[*Value]{path: p, src: src}
+	return Results[*Value]{path: p, src: src, kind: resultValues}
 }
 
 // Raw selects JSON text without tracking locations. Directly reached values
@@ -125,5 +125,5 @@ func (p *Path) Values(src Source) Results[*Value] {
 // must be decoded for evaluation use their compact encoding instead. FromValue
 // always produces compact encodings. See Results for text ownership rules.
 func (p *Path) Raw(src Source) Results[jsontext.Value] {
-	return Results[jsontext.Value]{path: p, src: src}
+	return Results[jsontext.Value]{path: p, src: src, kind: resultRaw}
 }
