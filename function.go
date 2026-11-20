@@ -36,28 +36,96 @@ func (t Type) String() string {
 	return fmt.Sprintf("Type(%d)", uint8(t))
 }
 
+// FunctionResult is the set of result types supported by [Function]: *Value
+// for ValueType, bool for LogicalType and NodeList for NodesType. Only these
+// types and aliases of them are supported, not user-defined types with the
+// same underlying type. It is a type constraint, not a runtime interface.
+type FunctionResult interface {
+	*Value | bool | NodeList
+}
+
 // Function is a function extension (RFC 9535 Section 2.4).
 //
-// Call receives one argument per parameter, represented according to the
-// parameter's declared type (*Value, bool or NodeList; a nil *Value denotes
-// Nothing), and must return a value represented according to Result. For
-// ValueType and NodesType results, an untyped nil is accepted as Nothing and
-// as the empty nodelist respectively. Returning a value of another type is a
-// programming error and causes a panic with a descriptive message.
+// T determines the result type: *Value for ValueType, bool for LogicalType or
+// NodeList for NodesType. Func must be non-nil and implements the function.
+// A nil *Value result denotes Nothing and a nil NodeList the empty nodelist.
+// The statically typed result prevents returning a value of the wrong type.
 //
-// Call must be safe for concurrent use. Evaluation may short-circuit, so it
-// must not depend on a fixed number or order of calls. The signature has no
-// error return or cancellation channel.
+// The implementation receives one argument per entry of Params, read with the
+// method of [Args] that matches the declared parameter type.
 //
-// args and argument NodeLists are read-only; copy their slices to retain them
-// after Call returns. Referenced Nodes and Values may be retained, but Values
-// remain immutable. A returned NodeList may reuse an argument slice, but must
-// not be modified after return.
-type Function struct {
+// The implementation must be safe for concurrent use. Evaluation may
+// short-circuit, so it must not depend on a fixed number or order of calls.
+// The signature has no error return or cancellation channel; a panic in the
+// implementation propagates to the caller of the query method.
+//
+// Args and argument NodeLists are read-only; copy the NodeList slices to
+// retain them after the call returns. Referenced Nodes and Values may be
+// retained, but Values remain immutable. A returned NodeList may reuse an
+// argument slice, but must not be modified after return.
+type Function[T FunctionResult] struct {
 	Name   string
 	Params []Type
-	Result Type
-	Call   func(args []any) any
+	Func   func(args Args) T
+}
+
+// function is an immutable registered function with a typed implementation.
+type function struct {
+	Name   string
+	Params []Type
+
+	Value   func(args Args) *Value
+	Logical func(args Args) bool
+	Nodes   func(args Args) NodeList
+}
+
+// Args holds the arguments of a function extension call, one per parameter.
+// Reading an argument with the method that does not match its declared type,
+// or with an index out of range, returns the zero value of the result (Nothing,
+// LogicalFalse or the empty nodelist) instead of panicking.
+type Args struct{ a []any }
+
+// Len returns the number of arguments, which is the number of parameters.
+func (a Args) Len() int { return len(a.a) }
+
+// Value returns argument i of a ValueType parameter; nil denotes Nothing.
+func (a Args) Value(i int) *Value {
+	if uint(i) < uint(len(a.a)) {
+		v, _ := a.a[i].(*Value)
+		return v
+	}
+	return nil
+}
+
+// Logical returns argument i of a LogicalType parameter.
+func (a Args) Logical(i int) bool {
+	if uint(i) < uint(len(a.a)) {
+		b, _ := a.a[i].(bool)
+		return b
+	}
+	return false
+}
+
+// Nodes returns argument i of a NodesType parameter.
+func (a Args) Nodes(i int) NodeList {
+	if uint(i) < uint(len(a.a)) {
+		l, _ := a.a[i].(NodeList)
+		return l
+	}
+	return nil
+}
+
+// result returns the result type of f, or 0 if f has no implementation.
+func (f *function) result() Type {
+	switch {
+	case f.Value != nil:
+		return ValueType
+	case f.Logical != nil:
+		return LogicalType
+	case f.Nodes != nil:
+		return NodesType
+	}
+	return 0
 }
 
 // builtinKind identifies an RFC 9535 built-in function, so that [funcCall] can
@@ -77,7 +145,7 @@ const (
 // or notBuiltin if fn is a function extension registered by the user. fn is
 // the function the parser found for name, so replacing a built-in function
 // with [Parser.Register] turns the specialized evaluation off.
-func builtinKindOf(name string, fn *Function) builtinKind {
+func builtinKindOf(name string, fn *function) builtinKind {
 	if builtinFuncs[name] != fn {
 		return notBuiltin
 	}
@@ -96,47 +164,31 @@ func builtinKindOf(name string, fn *Function) builtinKind {
 	return notBuiltin
 }
 
-// checkResult validates and normalizes a result returned by f.Call.
-func (f *Function) checkResult(r any) any {
-	switch f.Result {
-	case ValueType:
-		switch v := r.(type) {
-		case nil:
-			return (*Value)(nil)
-		case *Value:
-			return v
-		}
-	case LogicalType:
-		if b, ok := r.(bool); ok {
-			return b
-		}
-	case NodesType:
-		switch l := r.(type) {
-		case nil:
-			return NodeList(nil)
-		case NodeList:
-			return l
-		}
-	}
-	panic(fmt.Sprintf("jsonpath: function %s() has result type %v but returned %T", f.Name, f.Result, r))
-}
-
-func (f *Function) validate() error {
-	if f == nil || f.Call == nil {
-		return errors.New("jsonpath: function has no Call implementation")
+func (f *Function[T]) compile() (*function, error) {
+	if f == nil {
+		return nil, errors.New("jsonpath: nil function")
 	}
 	if !isFunctionName(f.Name) {
-		return fmt.Errorf("jsonpath: invalid function name %q", f.Name)
+		return nil, fmt.Errorf("jsonpath: invalid function name %q", f.Name)
 	}
 	for _, p := range f.Params {
 		if p < ValueType || p > NodesType {
-			return fmt.Errorf("jsonpath: function %s: invalid parameter type %v", f.Name, p)
+			return nil, fmt.Errorf("jsonpath: function %s: invalid parameter type %v", f.Name, p)
 		}
 	}
-	if f.Result < ValueType || f.Result > NodesType {
-		return fmt.Errorf("jsonpath: function %s: invalid result type %v", f.Name, f.Result)
+	if f.Func == nil {
+		return nil, fmt.Errorf("jsonpath: function %s: Func is nil", f.Name)
 	}
-	return nil
+	fn := &function{Name: f.Name, Params: f.Params}
+	switch impl := any(f.Func).(type) {
+	case func(Args) *Value:
+		fn.Value = impl
+	case func(Args) bool:
+		fn.Logical = impl
+	case func(Args) NodeList:
+		fn.Nodes = impl
+	}
+	return fn, nil
 }
 
 // isFunctionName reports whether s matches
@@ -153,43 +205,32 @@ func isFunctionName(s string) bool {
 	return true
 }
 
-func argValue(a any) *Value {
-	v, _ := a.(*Value)
-	return v
-}
-
-func builtinFunctions() []*Function {
-	return []*Function{
+func builtinFunctions() []*function {
+	return []*function{
 		{
 			// length(): RFC 9535 Section 2.4.4.
-			Name: "length", Params: []Type{ValueType}, Result: ValueType,
-			Call: func(args []any) any { return lengthValue(argValue(args[0])) },
+			Name: "length", Params: []Type{ValueType},
+			Value: func(a Args) *Value { return lengthValue(a.Value(0)) },
 		},
 		{
 			// count(): RFC 9535 Section 2.4.5.
-			Name: "count", Params: []Type{NodesType}, Result: ValueType,
-			Call: func(args []any) any {
-				l, _ := args[0].(NodeList)
-				return countValue(l)
-			},
+			Name: "count", Params: []Type{NodesType},
+			Value: func(a Args) *Value { return countValue(a.Nodes(0)) },
 		},
 		{
 			// match(): RFC 9535 Section 2.4.6.
-			Name: "match", Params: []Type{ValueType, ValueType}, Result: LogicalType,
-			Call: func(args []any) any { return regexpMatch(argValue(args[0]), argValue(args[1]), true) },
+			Name: "match", Params: []Type{ValueType, ValueType},
+			Logical: func(a Args) bool { return regexpMatch(a.Value(0), a.Value(1), true) },
 		},
 		{
 			// search(): RFC 9535 Section 2.4.7.
-			Name: "search", Params: []Type{ValueType, ValueType}, Result: LogicalType,
-			Call: func(args []any) any { return regexpMatch(argValue(args[0]), argValue(args[1]), false) },
+			Name: "search", Params: []Type{ValueType, ValueType},
+			Logical: func(a Args) bool { return regexpMatch(a.Value(0), a.Value(1), false) },
 		},
 		{
 			// value(): RFC 9535 Section 2.4.8.
-			Name: "value", Params: []Type{NodesType}, Result: ValueType,
-			Call: func(args []any) any {
-				l, _ := args[0].(NodeList)
-				return soleValue(l)
-			},
+			Name: "value", Params: []Type{NodesType},
+			Value: func(a Args) *Value { return soleValue(a.Nodes(0)) },
 		},
 	}
 }

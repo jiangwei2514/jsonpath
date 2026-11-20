@@ -15,12 +15,12 @@ import (
 // registered. Copying an initialized Parser shares its function registry;
 // use [NewParser] for independent registration.
 type Parser struct {
-	funcs map[string]*Function
+	funcs map[string]*function
 }
 
 // builtinFuncs holds the built-in functions; it must not be modified.
-var builtinFuncs = func() map[string]*Function {
-	m := make(map[string]*Function)
+var builtinFuncs = func() map[string]*function {
+	m := make(map[string]*function)
 	for _, f := range builtinFunctions() {
 		m[f.Name] = f
 	}
@@ -34,20 +34,21 @@ func NewParser() *Parser {
 }
 
 // Register adds a function extension, replacing any function with the same
-// name. f and its Params slice are copied, so later changes to f do not affect
-// the parser or the paths it has produced. State captured by Call is not copied.
+// name. T is inferred from f and determines the function's result type.
+// f and its Params slice are copied, so later changes to f do not affect the
+// parser or the paths it has produced. State captured by Func is not copied.
 // Replacing a function affects only paths parsed afterwards.
 // Register must not run concurrently with any other operation on the parser.
-func (p *Parser) Register(f *Function) error {
-	if err := f.validate(); err != nil {
+func (p *Parser) Register[T FunctionResult](f *Function[T]) error {
+	fc, err := f.compile()
+	if err != nil {
 		return err
 	}
-	fc := *f
 	fc.Params = slices.Clone(f.Params)
 	if p.funcs == nil {
 		p.funcs = maps.Clone(builtinFuncs)
 	}
-	p.funcs[fc.Name] = &fc
+	p.funcs[fc.Name] = fc
 	return nil
 }
 

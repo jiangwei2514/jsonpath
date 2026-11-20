@@ -458,14 +458,13 @@ func TestSyntaxErrorMessageBoundaries(t *testing.T) {
 
 func TestCustomFunction(t *testing.T) {
 	p := NewParser()
-	err := p.Register(&Function{
+	err := p.Register(&Function[*Value]{
 		Name:   "upper",
 		Params: []Type{ValueType},
-		Result: ValueType,
-		Call: func(args []any) any {
-			v, _ := args[0].(*Value)
+		Func: func(args Args) *Value {
+			v := args.Value(0)
 			if v.Kind() != jsontext.KindString {
-				return (*Value)(nil)
+				return nil
 			}
 			return String(strings.ToUpper(v.text()))
 		},
@@ -473,7 +472,7 @@ func TestCustomFunction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Register(&Function{Name: "Bad", Result: ValueType, Call: func([]any) any { return nil }}); err == nil {
+	if err := p.Register(&Function[*Value]{Name: "Bad", Func: func(Args) *Value { return nil }}); err == nil {
 		t.Error("Register accepted invalid function name")
 	}
 	path, err := p.Parse(`$[?upper(@.name) == 'BOB'].id`)
@@ -492,6 +491,89 @@ func TestCustomFunction(t *testing.T) {
 	}
 }
 
+func TestFunctionResultTypes(t *testing.T) {
+	p := NewParser()
+	if err := p.Register(&Function[*Value]{
+		Name: "identity", Params: []Type{ValueType},
+		Func: func(a Args) *Value { return a.Value(0) },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Register(&Function[bool]{
+		Name: "not", Params: []Type{LogicalType},
+		Func: func(a Args) bool { return !a.Logical(0) },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Register(&Function[NodeList]{
+		Name: "nodes", Params: []Type{NodesType},
+		Func: func(a Args) NodeList { return a.Nodes(0) },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	input := `[{"value":1},{"value":null},{}]`
+	doc := mustParseJSON(t, []byte(input))
+	for _, tt := range []struct {
+		query string
+		want  int
+	}{
+		{`$[?identity(@.value) == 1]`, 1},
+		{`$[?identity(@.missing) == value(@.missing)]`, 3},
+		{`$[?not(@.value)]`, 1},
+		{`$[?not(not(@.value))]`, 2},
+		{`$[?nodes(@.value)]`, 2},
+		{`$[?count(nodes(@.missing)) == 0]`, 3},
+		{`$[?identity(value(nodes(@.value))) == 1 && not(not(nodes(@.value)))]`, 1},
+	} {
+		t.Run(tt.query, func(t *testing.T) {
+			path := p.MustParse(tt.query)
+			if got := len(path.QueryValues(doc)); got != tt.want {
+				t.Errorf("QueryValues selected %d nodes, want %d", got, tt.want)
+			}
+			if nodes, err := path.QueryJSON([]byte(input)); err != nil || len(nodes) != tt.want {
+				t.Errorf("QueryJSON selected %d nodes, error = %v, want %d", len(nodes), err, tt.want)
+			}
+			if nodes, err := collect(t, path.Stream(strings.NewReader(input))); err != nil || len(nodes) != tt.want {
+				t.Errorf("Stream selected %d nodes, error = %v, want %d", len(nodes), err, tt.want)
+			}
+		})
+	}
+	for _, query := range []string{
+		`$[?identity(@.value)]`,
+		`$[?not(@.value) == true]`,
+		`$[?nodes(@.value) == 1]`,
+		`$[?nodes(identity(@.value))]`,
+	} {
+		if _, err := p.Parse(query); err == nil {
+			t.Errorf("Parse(%s) accepted incompatible function types", query)
+		}
+	}
+	for name, register := range map[string]func() error{
+		"nil value":     func() error { return p.Register[*Value](nil) },
+		"nil nodes":     func() error { return p.Register[NodeList](nil) },
+		"no value impl": func() error { return p.Register(&Function[*Value]{Name: "bad"}) },
+		"no nodes impl": func() error { return p.Register(&Function[NodeList]{Name: "bad"}) },
+	} {
+		if err := register(); err == nil {
+			t.Errorf("Register(%s) succeeded, want error", name)
+		}
+	}
+
+	old := p.MustParse(`$[?identity(@.value) == 1]`)
+	if err := p.Register(&Function[bool]{
+		Name: "identity", Params: []Type{ValueType},
+		Func: func(a Args) bool { return a.Value(0) != nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(old.QueryValues(doc)); got != 1 {
+		t.Errorf("old path selected %d nodes after changing the result type, want 1", got)
+	}
+	if got := len(p.MustParse(`$[?identity(@.value)]`).QueryValues(doc)); got != 2 {
+		t.Errorf("new path selected %d nodes after changing the result type, want 2", got)
+	}
+}
+
 func TestFunctionReregister(t *testing.T) {
 	for _, tt := range []struct {
 		name, function, query, input string
@@ -505,17 +587,17 @@ func TestFunctionReregister(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			p := NewParser()
 			if tt.function == "accept" {
-				if err := p.Register(&Function{
-					Name: tt.function, Params: tt.params, Result: LogicalType,
-					Call: func([]any) any { return false },
+				if err := p.Register(&Function[bool]{
+					Name: tt.function, Params: tt.params,
+					Func: func(Args) bool { return false },
 				}); err != nil {
 					t.Fatal(err)
 				}
 			}
 			old := p.MustParse(tt.query)
-			if err := p.Register(&Function{
-				Name: tt.function, Params: tt.params, Result: LogicalType,
-				Call: func([]any) any { return true },
+			if err := p.Register(&Function[bool]{
+				Name: tt.function, Params: tt.params,
+				Func: func(Args) bool { return true },
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -558,12 +640,11 @@ func TestFunctionReregister(t *testing.T) {
 // source of the nodes passed to a function.
 func TestFunctionNodesType(t *testing.T) {
 	p := NewParser()
-	if err := p.Register(&Function{
+	if err := p.Register(&Function[NodeList]{
 		Name:   "twice",
 		Params: []Type{NodesType},
-		Result: NodesType,
-		Call: func(args []any) any {
-			l, _ := args[0].(NodeList)
+		Func: func(args Args) NodeList {
+			l := args.Nodes(0)
 			return append(l, l...) // every node twice
 		},
 	}); err != nil {
@@ -616,9 +697,9 @@ func TestMatchPattern(t *testing.T) {
 	// Replacing a built-in function with a function extension turns the
 	// specialized evaluation off.
 	p := NewParser()
-	if err := p.Register(&Function{
-		Name: "match", Params: []Type{ValueType, ValueType}, Result: LogicalType,
-		Call: func([]any) any { return true },
+	if err := p.Register(&Function[bool]{
+		Name: "match", Params: []Type{ValueType, ValueType},
+		Func: func(Args) bool { return true },
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -632,9 +713,9 @@ func TestMatchPattern(t *testing.T) {
 func TestEarlyStop(t *testing.T) {
 	calls := 0
 	p := NewParser()
-	if err := p.Register(&Function{
-		Name: "seen", Params: []Type{ValueType}, Result: LogicalType,
-		Call: func([]any) any { calls++; return true },
+	if err := p.Register(&Function[bool]{
+		Name: "seen", Params: []Type{ValueType},
+		Func: func(Args) bool { calls++; return true },
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1710,16 +1791,17 @@ func TestParserAPI(t *testing.T) {
 	if _, err := zp.Parse(`$[?length(@) > 1]`); err != nil {
 		t.Errorf("zero Parser cannot parse built-in function: %v", err)
 	}
-	f := &Function{
-		Name: "nothing", Params: []Type{ValueType}, Result: ValueType,
-		Call: func([]any) any { return nil },
+	f := &Function[*Value]{
+		Name: "nothing", Params: []Type{ValueType},
+		Func: func(Args) *Value { return nil },
 	}
 	if err := zp.Register(f); err != nil {
 		t.Fatal(err)
 	}
 	path := zp.MustParse(`$[?nothing(@) == 1]`)
+	f.Name = "changed"
 	f.Params[0] = NodesType
-	f.Call = func([]any) any { return newInt(1) }
+	f.Func = func(Args) *Value { return newInt(1) }
 	doc := Array(newInt(1), newInt(2))
 	if got := path.QueryValues(doc); len(got) != 0 {
 		t.Errorf("registered function changed after Register: got %v", got)
@@ -1729,20 +1811,31 @@ func TestParserAPI(t *testing.T) {
 	}
 
 	bad := NewParser()
-	if err := bad.Register(&Function{
-		Name: "bad", Params: []Type{ValueType}, Result: LogicalType,
-		Call: func([]any) any { return newInt(1) },
+	for name, f := range map[string]*Function[bool]{
+		"nil":           nil,
+		"no impl":       {Name: "bad", Params: []Type{ValueType}},
+		"bad type":      {Name: "bad", Params: []Type{0}, Func: func(Args) bool { return true }},
+		"bad high type": {Name: "bad", Params: []Type{NodesType + 1}, Func: func(Args) bool { return true }},
+	} {
+		if err := bad.Register(f); err == nil {
+			t.Errorf("Register(%s) succeeded, want error", name)
+		}
+	}
+
+	// Reading an argument with the wrong accessor or index yields the zero
+	// value instead of panicking.
+	if err := bad.Register(&Function[bool]{
+		Name: "lenient", Params: []Type{ValueType},
+		Func: func(a Args) bool {
+			return a.Len() == 1 && a.Value(0) != nil && a.Nodes(0) == nil && !a.Logical(0) &&
+				a.Value(-1) == nil && a.Value(1) == nil && a.Nodes(1) == nil && !a.Logical(1)
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	func() {
-		defer func() {
-			if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "bad()") {
-				t.Errorf("wrong result type: recover() = %v", r)
-			}
-		}()
-		bad.MustParse(`$[?bad(@)]`).Query(doc)
-	}()
+	if got := len(bad.MustParse(`$[?lenient(@)]`).Query(doc)); got != doc.Len() {
+		t.Errorf("lenient() selected %d nodes, want %d", got, doc.Len())
+	}
 
 	p := MustParse(`$[*]`)
 	for _, tt := range []struct {

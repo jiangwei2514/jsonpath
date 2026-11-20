@@ -58,7 +58,7 @@ const maxSafeInt = 1<<53 - 1
 const maxNesting = 1000
 
 type parser struct {
-	funcs map[string]*Function
+	funcs map[string]*function
 	src   string
 	pos   int
 	// depth is the number of logical expressions being parsed, see maxNesting.
@@ -798,7 +798,7 @@ func (p *parser) parseFunction(name string, start int) (expr, error) {
 		}
 	case builtinValue:
 		// The argument is nearly always a query; resolve it once here so
-		// invoke() never has to build a nodelist for it.
+		// evaluation never has to build a nodelist for it.
 		if a := args[0]; a.kind == exprQuery {
 			call.valueQuery = a.query
 		}
@@ -814,7 +814,7 @@ func (p *parser) toLogical(e expr, pos int) (logicalExpr, error) {
 	case exprQuery:
 		return existsExpr{q: e.query, singular: e.query.isSingular()}, nil
 	case exprFunc:
-		switch e.call.fn.Result {
+		switch e.call.fn.result() {
 		case LogicalType:
 			return funcLogicalExpr{e.call}, nil
 		case NodesType:
@@ -836,8 +836,8 @@ func (p *parser) toComparable(e expr, pos int) (valueExpr, error) {
 		}
 		return singularQueryExpr{e.query}, nil
 	case exprFunc:
-		if e.call.fn.Result != ValueType {
-			return nil, p.errorf(pos, "result of %s() is %v and is not comparable", e.call.fn.Name, e.call.fn.Result)
+		if r := e.call.fn.result(); r != ValueType {
+			return nil, p.errorf(pos, "result of %s() is %v and is not comparable", e.call.fn.Name, r)
 		}
 		return funcValueExpr{e.call}, nil
 	}
@@ -870,7 +870,7 @@ func (p *parser) toArg(e expr, typ Type, pos int, fname string) (funcArg, error)
 		switch {
 		case e.kind == exprQuery:
 			return funcArg{typ: typ, nodes: queryNodesExpr{e.query}}, nil
-		case e.kind == exprFunc && e.call.fn.Result == NodesType:
+		case e.kind == exprFunc && e.call.fn.result() == NodesType:
 			return funcArg{typ: typ, nodes: funcNodesExpr{e.call}}, nil
 		}
 		return funcArg{}, p.errorf(pos, "argument of %s() must be NodesType (a query)", fname)

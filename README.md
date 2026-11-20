@@ -147,18 +147,16 @@ The `*Raw` APIs return JSON text for forwarding or decoding with `json.Unmarshal
 <details>
 <summary>Custom function example</summary>
 
-Register functions before parsing queries that use them. Callbacks must be safe for concurrent use and return the declared type:
+Register functions before parsing queries that use them. Use `Function[T]` with a non-nil `Func` callback; `T` must be `*Value`, `bool` or `NodeList`, corresponding to `ValueType`, `LogicalType` or `NodesType`. `Register` infers `T` from the function. Callbacks must be safe for concurrent use:
 
 ```go
 func printUpperMatches() error {
     parser := jsonpath.NewParser()
-    if err := parser.Register(&jsonpath.Function{
+    if err := parser.Register(&jsonpath.Function[*jsonpath.Value]{
         Name:   "upper",
         Params: []jsonpath.Type{jsonpath.ValueType},
-        Result: jsonpath.ValueType,
-        Call: func(args []any) any {
-            v, _ := args[0].(*jsonpath.Value)
-            s, ok := v.As[string]()
+        Func: func(args jsonpath.Args) *jsonpath.Value {
+            s, ok := args.Value(0).As[string]()
             if !ok {
                 return nil
             }

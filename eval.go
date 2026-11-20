@@ -721,21 +721,12 @@ func (e existsExpr) test(root, cur *Value) bool {
 
 type funcLogicalExpr struct{ call *funcCall }
 
-func (e funcLogicalExpr) test(root, cur *Value) bool {
-	// match() and search() are the built-in LogicalType functions; calling
-	// them directly skips the dispatch of invoke and the boxing of the result.
-	if k := e.call.kind; k == builtinMatch || k == builtinSearch {
-		return e.call.match(root, cur)
-	}
-	b, _ := e.call.invoke(root, cur).(bool)
-	return b
-}
+func (e funcLogicalExpr) test(root, cur *Value) bool { return e.call.logical(root, cur) }
 
 type funcExistsExpr struct{ call *funcCall }
 
 func (e funcExistsExpr) test(root, cur *Value) bool {
-	l, _ := e.call.invoke(root, cur).(NodeList)
-	return len(l) > 0
+	return len(e.call.nodes(root, cur)) > 0
 }
 
 type cmpOp uint8
@@ -818,10 +809,7 @@ func (e singularQueryExpr) value(root, cur *Value) *Value {
 
 type funcValueExpr struct{ call *funcCall }
 
-func (e funcValueExpr) value(root, cur *Value) *Value {
-	v, _ := e.call.invoke(root, cur).(*Value)
-	return v
-}
+func (e funcValueExpr) value(root, cur *Value) *Value { return e.call.value(root, cur) }
 
 // nodesExpr is an expression of NodesType.
 type nodesExpr interface {
@@ -836,10 +824,7 @@ func (e queryNodesExpr) nodes(root, cur *Value) NodeList {
 
 type funcNodesExpr struct{ call *funcCall }
 
-func (e funcNodesExpr) nodes(root, cur *Value) NodeList {
-	l, _ := e.call.invoke(root, cur).(NodeList)
-	return l
-}
+func (e funcNodesExpr) nodes(root, cur *Value) NodeList { return e.call.nodes(root, cur) }
 
 // funcArg is a compiled function argument for a parameter of type typ.
 type funcArg struct {
@@ -850,7 +835,7 @@ type funcArg struct {
 }
 
 type funcCall struct {
-	fn   *Function
+	fn   *function
 	args []funcArg
 	// kind is the built-in function fn was compiled from, or notBuiltin.
 	kind builtinKind
@@ -861,15 +846,16 @@ type funcCall struct {
 	re        *regexp.Regexp
 	reLiteral bool
 	// valueQuery is the argument of a value() call whose argument is a
-	// query, resolved once by the parser so invoke can evaluate it directly
+	// query, resolved once by the parser so value can evaluate it directly
 	// instead of through the NodesType argument machinery. It is nil if the
 	// argument is not a query (e.g. a nested function call).
 	valueQuery *query
 }
 
-func (c *funcCall) invoke(root, cur *Value) any {
-	// Built-in functions are evaluated without building the []any argument
-	// list; they are the ones called once per candidate in filters.
+// value evaluates a call of a function with a ValueType result.
+func (c *funcCall) value(root, cur *Value) *Value {
+	// Built-in functions are evaluated without building the argument list;
+	// they are the ones called once per candidate in filters.
 	switch c.kind {
 	case builtinLength:
 		return lengthValue(c.args[0].value.value(root, cur))
@@ -879,8 +865,6 @@ func (c *funcCall) invoke(root, cur *Value) any {
 			return newInt(int64(q.q.countNodes(root, cur)))
 		}
 		return countValue(c.args[0].nodes.nodes(root, cur))
-	case builtinMatch, builtinSearch:
-		return c.match(root, cur)
 	case builtinValue:
 		if q := c.valueQuery; q != nil {
 			// A singular query selects at most one node by construction, so
@@ -894,10 +878,28 @@ func (c *funcCall) invoke(root, cur *Value) any {
 			if v, n := q.firstValue(root, cur, 2); n == 1 {
 				return v
 			}
-			return (*Value)(nil)
+			return nil
 		}
 		return soleValue(c.args[0].nodes.nodes(root, cur))
 	}
+	return c.fn.Value(c.evalArgs(root, cur))
+}
+
+// logical evaluates a call of a function with a LogicalType result.
+func (c *funcCall) logical(root, cur *Value) bool {
+	if k := c.kind; k == builtinMatch || k == builtinSearch {
+		return c.match(root, cur)
+	}
+	return c.fn.Logical(c.evalArgs(root, cur))
+}
+
+// nodes evaluates a call of a function with a NodesType result.
+func (c *funcCall) nodes(root, cur *Value) NodeList {
+	return c.fn.Nodes(c.evalArgs(root, cur))
+}
+
+// evalArgs evaluates the arguments of a call of a function extension.
+func (c *funcCall) evalArgs(root, cur *Value) Args {
 	args := make([]any, len(c.args))
 	for i, a := range c.args {
 		switch a.typ {
@@ -909,7 +911,7 @@ func (c *funcCall) invoke(root, cur *Value) any {
 			args[i] = a.nodes.nodes(root, cur)
 		}
 	}
-	return c.fn.checkResult(c.fn.Call(args))
+	return Args{args}
 }
 
 // match evaluates a built-in match() or search() call.
