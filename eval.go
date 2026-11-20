@@ -129,8 +129,13 @@ func (q *query) firstValue(root, cur *Value, limit int) (*Value, int) {
 }
 
 // firstNode is like firstValue but returns the first node with its location.
-// q must be an absolute query evaluated at root. Only the location of the
-// first node is built: Results.One and Results.First need no more than that.
+// q must be an absolute query evaluated at root.
+//
+// The walk tracks locations as collect does: eagerly, unless q has a
+// descendant segment. Building them only for the first result would save the
+// locations of the other visited nodes, but without a descendant segment a
+// walk visits few nodes that are not results, and the frame stack that lazy
+// tracking pushes on every step costs more than the locations it saves.
 func (q *query) firstNode(root *Value, limit int) (Node, int) {
 	if len(q.segments) == 0 {
 		return Node{Value: root, loc: rootLocation}, 1
@@ -265,6 +270,12 @@ func (w *walker) start(loc *location) {
 		w.track = trackNone
 	case w.lazy:
 		w.track = trackLazy
+		if w.frames == nil {
+			// A frame stack grown from nil reallocates at every power of
+			// two, which costs a query that emits a single node more than
+			// the locations of its path.
+			w.frames = make([]frame, 0, minFrames)
+		}
 		w.frames = append(w.frames, frame{loc: loc})
 	default:
 		w.track = trackEager
@@ -385,6 +396,10 @@ func (w *walker) walk(i int, v *Value) bool {
 // minNodeListCap is the capacity of the nodelist a walker allocates for its
 // first result node.
 const minNodeListCap = 4
+
+// minFrames is the capacity of the frame stack a lazy walker allocates when it
+// starts, which covers the depth of most documents.
+const minFrames = 8
 
 // evalSingular evaluates a singular query, returning nil for Nothing.
 func (q *query) evalSingular(root, cur *Value) *Value {
