@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"regexp"
@@ -2106,5 +2107,236 @@ func TestParserAPI(t *testing.T) {
 	}
 	if got := Array(mustResult(p.Values(FromValue(doc)).Collect())...).String(); got != `[1,2]` {
 		t.Errorf("QueryValues = %s", got)
+	}
+}
+
+// checkTerminals asserts that every terminal operation of r reports want
+// instead of panicking.
+func checkTerminals[T Node | *Value | jsontext.Value](t *testing.T, name string, r Results[T], want error) {
+	t.Helper()
+	if _, err := r.Collect(); !errors.Is(err, want) {
+		t.Errorf("%s: Collect error = %v, want %v", name, err, want)
+	}
+	if _, err := r.One(); !errors.Is(err, want) {
+		t.Errorf("%s: One error = %v, want %v", name, err, want)
+	}
+	if _, ok, err := r.First(); ok || !errors.Is(err, want) {
+		t.Errorf("%s: First = %v, %v, want false, %v", name, ok, err, want)
+	}
+	n := 0
+	for _, err := range r.All() {
+		n++
+		if !errors.Is(err, want) {
+			t.Errorf("%s: All error = %v, want %v", name, err, want)
+		}
+	}
+	if n != 1 {
+		t.Errorf("%s: All yielded %d times, want 1", name, n)
+	}
+}
+
+// TestMisuseErrors checks that misuse of the API is reported as an error by
+// the terminal operations rather than as a panic.
+func TestMisuseErrors(t *testing.T) {
+	var nilPath, zeroPath = (*Path)(nil), &Path{}
+	var nilParser *Parser
+	var nilDecoder *jsontext.Decoder
+	good := MustParse("$")
+
+	checkTerminals(t, "zero Results", Results[Node]{}, ErrInvalidPath)
+	checkTerminals(t, "nil Path.Nodes", nilPath.Nodes(FromValue(nil)), ErrInvalidPath)
+	checkTerminals(t, "zero Path.Values", zeroPath.Values(FromValue(nil)), ErrInvalidPath)
+	checkTerminals(t, "zero Path.Raw", zeroPath.Raw(FromJSON([]byte(`1`))), ErrInvalidPath)
+	checkTerminals(t, "FromReader(nil)", good.Values(FromReader(nil)), ErrNilInput)
+	checkTerminals(t, "FromDecoder(nil)", good.Nodes(FromDecoder(nilDecoder)), ErrNilInput)
+	checkTerminals(t, "FromReader(nil) Raw", good.Raw(FromReader(nil)), ErrNilInput)
+
+	if nilPath.IsSingular() || zeroPath.IsSingular() {
+		t.Error("IsSingular of a nil or zero Path = true, want false")
+	}
+	if got := nilPath.String(); got != "" {
+		t.Errorf("nil Path.String() = %q, want empty", got)
+	}
+	if got := zeroPath.String(); got != "" {
+		t.Errorf("zero Path.String() = %q, want empty", got)
+	}
+
+	p, err := nilParser.Parse("$[?length(@) == 1]")
+	if err != nil || p.String() != "$[?length(@) == 1]" {
+		t.Errorf("nil Parser.Parse = %v, %v, want a built-in path", p, err)
+	}
+	if got := nilParser.MustParse("$"); got.String() != "$" {
+		t.Errorf("nil Parser.MustParse = %q", got)
+	}
+	if err := nilParser.Register(&Function[bool]{Name: "f", Func: func(Args) bool { return true }}); err == nil {
+		t.Error("nil Parser.Register succeeded, want an error")
+	}
+}
+
+// TestMisuseErrorEdges covers the details of the nil checks: error
+// classification, precedence, repeated and early-stopped iteration, and valid
+// inputs that must not be mistaken for misuse.
+func TestMisuseErrorEdges(t *testing.T) {
+	good := MustParse("$")
+
+	t.Run("classification", func(t *testing.T) {
+		_, errPath := (*Path)(nil).Values(FromValue(nil)).Collect()
+		_, errInput := good.Values(FromReader(nil)).Collect()
+		if errors.Is(errPath, ErrNilInput) || errors.Is(errInput, ErrInvalidPath) {
+			t.Errorf("errors are confused: path=%v input=%v", errPath, errInput)
+		}
+		if errors.Is(errPath, ErrNoMatch) || errors.Is(errInput, ErrNoMatch) {
+			t.Error("misuse must not be reported as ErrNoMatch")
+		}
+	})
+
+	t.Run("invalid path wins over nil input", func(t *testing.T) {
+		_, err := (*Path)(nil).Values(FromReader(nil)).Collect()
+		if !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("error = %v, want ErrInvalidPath", err)
+		}
+	})
+
+	t.Run("results are zero on error", func(t *testing.T) {
+		nodes, err := good.Nodes(FromDecoder(nil)).Collect()
+		if nodes != nil || err == nil {
+			t.Errorf("Collect = %v, %v, want nil and an error", nodes, err)
+		}
+		v, err := good.Values(FromReader(nil)).One()
+		if v != nil || err == nil {
+			t.Errorf("One = %v, %v, want nil and an error", v, err)
+		}
+		n, ok, err := good.Nodes(FromReader(nil)).First()
+		if ok || n != (Node{}) || err == nil {
+			t.Errorf("First = %v, %v, %v, want zero, false and an error", n, ok, err)
+		}
+	})
+
+	t.Run("All yields the error on every range", func(t *testing.T) {
+		seq := good.Values(FromReader(nil)).All()
+		for i := 0; i < 3; i++ {
+			n := 0
+			for v, err := range seq {
+				n++
+				if v != nil || !errors.Is(err, ErrNilInput) {
+					t.Errorf("range %d: got %v, %v", i, v, err)
+				}
+			}
+			if n != 1 {
+				t.Errorf("range %d yielded %d items, want 1", i, n)
+			}
+		}
+	})
+
+	t.Run("All stops when the consumer breaks", func(t *testing.T) {
+		n := 0
+		good.Nodes(FromDecoder(nil)).All()(func(Node, error) bool {
+			n++
+			return false
+		})
+		if n != 1 {
+			t.Errorf("yield called %d times, want 1", n)
+		}
+	})
+
+	t.Run("All checks at call time", func(t *testing.T) {
+		// A misused Results must not evaluate anything: the reader below
+		// would fail the test if it were read.
+		r := Results[Node]{src: FromReader(failingReader{t})}
+		for _, err := range r.All() {
+			if !errors.Is(err, ErrInvalidPath) {
+				t.Errorf("error = %v, want ErrInvalidPath", err)
+			}
+		}
+	})
+
+	t.Run("valid inputs are not misuse", func(t *testing.T) {
+		for name, src := range map[string]Source{
+			"zero Source":      {},
+			"FromValue(nil)":   FromValue(nil),
+			"FromValue(value)": FromValue(Array(Int(1))),
+			"FromJSON":         FromJSON([]byte(`[1]`)),
+			"FromReader":       FromReader(strings.NewReader(`[1]`)),
+			"FromDecoder":      FromDecoder(jsontext.NewDecoder(strings.NewReader(`[1]`))),
+		} {
+			if _, err := good.Values(src).Collect(); errors.Is(err, ErrNilInput) || errors.Is(err, ErrInvalidPath) {
+				t.Errorf("%s: Collect error = %v, want no misuse error", name, err)
+			}
+		}
+		// A nil or empty JSON text is an invalid document, not a nil input.
+		_, err := good.Values(FromJSON(nil)).Collect()
+		if err == nil || errors.Is(err, ErrNilInput) {
+			t.Errorf("FromJSON(nil) error = %v, want a document error", err)
+		}
+	})
+
+	t.Run("valid paths keep working", func(t *testing.T) {
+		got, err := MustParse(`$[*]`).Values(FromJSON([]byte(`[1,2]`))).Collect()
+		if err != nil || len(got) != 2 {
+			t.Errorf("Collect = %v, %v, want two values", got, err)
+		}
+	})
+
+	t.Run("nil Parser", func(t *testing.T) {
+		var p *Parser
+		var se *SyntaxError
+		if _, err := p.Parse("$["); !errors.As(err, &se) {
+			t.Errorf("nil Parser.Parse(invalid) error = %v, want *SyntaxError", err)
+		}
+		if _, err := p.Parse("$[?nosuch(@)]"); err == nil {
+			t.Error("nil Parser.Parse accepted an unregistered function")
+		}
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Error("nil Parser.MustParse(invalid) did not panic")
+				}
+			}()
+			p.MustParse("$[")
+		}()
+		// A nil Register must not turn a later Parse into a registered one.
+		if err := p.Register(&Function[bool]{Name: "f", Func: func(Args) bool { return true }}); err == nil {
+			t.Error("nil Parser.Register succeeded, want an error")
+		}
+		if _, err := p.Parse("$[?f(@)]"); err == nil {
+			t.Error("function registered on a nil Parser became visible")
+		}
+	})
+
+	t.Run("zero Parser", func(t *testing.T) {
+		var p Parser
+		if _, err := p.Parse("$[?length(@) == 1]"); err != nil {
+			t.Errorf("zero Parser.Parse error = %v", err)
+		}
+	})
+}
+
+// failingReader fails the test if it is read.
+type failingReader struct{ t *testing.T }
+
+func (r failingReader) Read([]byte) (int, error) {
+	r.t.Helper()
+	r.t.Error("reader was read although the Results is invalid")
+	return 0, io.EOF
+}
+
+// TestMustFillMismatch checks that a length function disagreeing with its
+// writer panics instead of producing a corrupted location.
+func TestMustFillMismatch(t *testing.T) {
+	for _, size := range []int{len("/abc") - 1, len("/abc") + 1} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("mustFill with %d bytes for /abc did not panic", size)
+				}
+			}()
+			b := make([]byte, size)
+			mustFill(appendPointerToken(b[:0:size], "abc"), size)
+		}()
+	}
+	b := make([]byte, len("/a~1b"))
+	mustFill(appendPointerToken(b[:0:len(b)], "a/b"), len(b))
+	if string(b) != "/a~1b" {
+		t.Errorf("appendPointerToken wrote %q, want %q", b, "/a~1b")
 	}
 }

@@ -1542,6 +1542,7 @@ type block[A any] struct {
 func newBlock[A, T any](kind jsontext.Kind, entries []T) *Value {
 	b := new(block[A])
 	e := unsafe.Slice((*T)(unsafe.Pointer(&b.e)), len(entries))
+	//lint:ignore S1001 copy calls typedslicecopy, which is slower for a few entries.
 	for i, x := range entries {
 		e[i] = x
 	}

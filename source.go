@@ -28,6 +28,17 @@ type input struct {
 	kind    sourceKind
 }
 
+// missing reports whether a Reader or Decoder source was built from nil.
+func (in *input) missing() bool {
+	switch in.kind {
+	case sourceReader:
+		return in.reader == nil
+	case sourceDecoder:
+		return in.decoder == nil
+	}
+	return false
+}
+
 // isValue reports whether the source is an already decoded value.
 func (s Source) isValue() bool { return s.in == nil }
 
@@ -64,6 +75,7 @@ func FromJSON(data []byte, opts ...jsontext.Options) Source {
 // decoder may read ahead; the reader's position is not guaranteed to support
 // resuming a document or reading the next one. Use FromDecoder for consecutive
 // values. The source does not close r. Options are copied at construction.
+// A nil r is reported as [ErrNilInput] by the Results terminal operations.
 func FromReader(r io.Reader, opts ...jsontext.Options) Source {
 	return Source{in: &input{kind: sourceReader, reader: r, opts: slices.Clone(opts)}}
 }
@@ -74,6 +86,7 @@ func FromReader(r io.Reader, opts ...jsontext.Options) Source {
 // Stopping early skips the remainder of the current value. One and First report
 // errors encountered while skipping; All cannot report them after its consumer
 // has stopped. After an error the decoder state is unspecified.
+// A nil dec is reported as [ErrNilInput] by the Results terminal operations.
 func FromDecoder(dec *jsontext.Decoder) Source {
 	return Source{in: &input{kind: sourceDecoder, decoder: dec}}
 }

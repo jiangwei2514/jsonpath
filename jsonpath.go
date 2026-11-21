@@ -2,6 +2,7 @@ package jsonpath
 
 import (
 	"encoding/json/jsontext"
+	"errors"
 	"maps"
 	"slices"
 )
@@ -37,7 +38,11 @@ func NewParser() *Parser {
 // parser or the paths it has produced. State captured by Func is not copied.
 // Replacing a function affects only paths parsed afterwards.
 // Register must not run concurrently with any other operation on the parser.
+// It returns an error if p is nil.
 func (p *Parser) Register[T FunctionResult](f *Function[T]) error {
+	if p == nil {
+		return errors.New("jsonpath: Register called on a nil *Parser")
+	}
 	fc, err := f.compile()
 	if err != nil {
 		return err
@@ -51,8 +56,12 @@ func (p *Parser) Register[T FunctionResult](f *Function[T]) error {
 }
 
 // Parse parses a JSONPath query. Errors are of type *SyntaxError.
+// A nil p parses with the built-in functions only.
 func (p *Parser) Parse(query string) (*Path, error) {
-	funcs := p.funcs
+	var funcs map[string]*function
+	if p != nil {
+		funcs = p.funcs
+	}
 	if funcs == nil {
 		funcs = builtinFuncs
 	}
@@ -87,9 +96,11 @@ func MustParse(query string) *Path {
 }
 
 // Path is a compiled JSONPath query. It is safe for concurrent use.
-// A Path must be obtained from [Parse] or [Parser.Parse]; its zero value is
-// not usable. Concurrent queries require immutable input Values and must not
-// share a Reader or Decoder.
+// A Path must be obtained from [Parse] or [Parser.Parse]. The zero value and
+// nil are not usable: IsSingular reports false, String returns "", and the
+// Results from Nodes, Values and Raw return [ErrInvalidPath] from their
+// terminal operations. Concurrent queries require
+// immutable input Values and must not share a Reader or Decoder.
 type Path struct {
 	src string
 	q   *query
@@ -100,24 +111,35 @@ type Path struct {
 	streamPlans  []streamPlan
 }
 
-// String returns the source text of the query.
-func (p *Path) String() string { return p.src }
+// String returns the source text of the query, or "" for a nil or zero Path.
+func (p *Path) String() string {
+	if p == nil {
+		return ""
+	}
+	return p.src
+}
+
+// valid reports whether p was obtained from Parse.
+func (p *Path) valid() bool { return p != nil && p.q != nil }
 
 // IsSingular reports whether the query follows the singular-query grammar of
 // RFC 9535 Section 2.3.5.1, which guarantees at most one node. It is not a
 // general cardinality analysis; for example, $[0:1] is not singular.
-func (p *Path) IsSingular() bool { return p.q.isSingular() }
+// It reports false for a nil or zero Path.
+func (p *Path) IsSingular() bool {
+	return p.valid() && p.q.isSingular()
+}
 
 // Nodes selects nodes together with their Normalized Paths and JSON Pointers.
 // Evaluation starts only when a Results terminal operation is called.
 func (p *Path) Nodes(src Source) Results[Node] {
-	return Results[Node]{path: p, src: src, kind: resultNodes}
+	return Results[Node]{path: p.orNil(), src: src, kind: resultNodes}
 }
 
 // Values selects only values, without tracking node locations. It is cheaper
 // than Nodes when paths are not needed.
 func (p *Path) Values(src Source) Results[*Value] {
-	return Results[*Value]{path: p, src: src, kind: resultValues}
+	return Results[*Value]{path: p.orNil(), src: src, kind: resultValues}
 }
 
 // Raw selects JSON text without tracking locations. Directly reached values
@@ -125,5 +147,13 @@ func (p *Path) Values(src Source) Results[*Value] {
 // must be decoded for evaluation use their compact encoding instead. FromValue
 // always produces compact encodings. See Results for text ownership rules.
 func (p *Path) Raw(src Source) Results[jsontext.Value] {
-	return Results[jsontext.Value]{path: p, src: src, kind: resultRaw}
+	return Results[jsontext.Value]{path: p.orNil(), src: src, kind: resultRaw}
+}
+
+// orNil returns p, or nil if p is not usable, so that Results can detect it.
+func (p *Path) orNil() *Path {
+	if p.valid() {
+		return p
+	}
+	return nil
 }

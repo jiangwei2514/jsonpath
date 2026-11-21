@@ -19,7 +19,8 @@ const (
 )
 
 // Results is a lazy, typed query bound to a Source, not a cached result set.
-// Obtain it from Path.Nodes, Path.Values or Path.Raw; its zero value is not usable.
+// Obtain it from Path.Nodes, Path.Values or Path.Raw; the terminal operations
+// of a zero Results return ErrInvalidPath.
 // Constructing or copying Results does not evaluate the query or copy its input.
 // Each call to Collect, One or First, and each iteration of All, evaluates anew.
 // Value and JSON sources are replayable while their inputs remain immutable.
@@ -40,6 +41,25 @@ var ErrNoMatch = errors.New("jsonpath: query selected no node")
 // than one node.
 var ErrMultipleMatches = errors.New("jsonpath: query selected more than one node")
 
+// ErrInvalidPath is returned by the terminal operations of a Results obtained
+// from a nil or zero Path, or of a zero Results.
+var ErrInvalidPath = errors.New("jsonpath: nil or zero Path; obtain it from Parse")
+
+// ErrNilInput is returned by the terminal operations when the Source was built
+// by FromReader with a nil reader or by FromDecoder with a nil decoder.
+var ErrNilInput = errors.New("jsonpath: nil Reader or Decoder input")
+
+// check reports a misuse of the API that is detected when evaluation starts.
+func (r Results[T]) check() error {
+	if r.path == nil {
+		return ErrInvalidPath
+	}
+	if in := r.src.in; in != nil && in.missing() {
+		return ErrNilInput
+	}
+	return nil
+}
+
 // All yields results in RFC 9535 order. It may yield results before detecting
 // invalid JSON; an error is yielded last, with a zero result, and ends iteration.
 // Stopping early follows the Source's input-consumption rules.
@@ -47,6 +67,15 @@ var ErrMultipleMatches = errors.New("jsonpath: query selected more than one node
 // valid during the yield call or range-loop body. Use bytes.Clone there before
 // retaining it, including before an early break or passing it to another goroutine.
 func (r Results[T]) All() iter.Seq2[T, error] {
+	// Misuse is detected once, here, so that the iterator below stays free of
+	// the check. The error is still yielded, not dropped, so an empty
+	// iterator is not used.
+	if err := r.check(); err != nil {
+		return func(yield func(T, error) bool) {
+			var zero T
+			yield(zero, err)
+		}
+	}
 	return func(yield func(T, error) bool) {
 		if r.src.isValue() {
 			// A decoded value cannot fail, so the walk yields to the
@@ -71,6 +100,9 @@ func (r Results[T]) All() iter.Seq2[T, error] {
 // results borrow the input buffer. Use bytes.Clone to detach borrowed results;
 // even a small result can keep the whole buffer alive.
 func (r Results[T]) Collect() ([]T, error) {
+	if err := r.check(); err != nil {
+		return nil, err
+	}
 	if r.src.isValue() {
 		// Fast paths: a decoded value is the common case of a small query, so
 		// the two direct outputs are inlined here instead of going through
@@ -114,6 +146,9 @@ func (r Results[T]) Collect() ([]T, error) {
 // On error the result is zero. Raw ownership is the same as for Collect.
 func (r Results[T]) One() (T, error) {
 	var v T
+	if err := r.check(); err != nil {
+		return v, err
+	}
 	var n int
 	if r.src.isValue() {
 		// Fast path: a decoded value is evaluated by the walker directly,
@@ -153,6 +188,10 @@ func (r Results[T]) One() (T, error) {
 // invalid. On error it returns a zero result and false. Raw ownership is the same
 // as for Collect. FromValue never produces an input error.
 func (r Results[T]) First() (T, bool, error) {
+	if err := r.check(); err != nil {
+		var zero T
+		return zero, false, err
+	}
 	if r.src.isValue() {
 		// Fast path, as in One.
 		if root := r.src.value; root != nil && r.kind == resultValues {

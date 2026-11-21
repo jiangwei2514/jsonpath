@@ -45,6 +45,9 @@
 // skip errors, but All cannot report them after its consumer has stopped. After
 // a decoder error, recovery is not guaranteed.
 //
+// Misuse is reported by the terminal operations rather than by panics: a nil or
+// zero Path yields [ErrInvalidPath], and a nil reader or decoder yields [ErrNilInput].
+//
 // # Result ownership
 //
 // Nodes and Values may be retained but their Values remain immutable and may be
@@ -75,8 +78,6 @@
 //
 // # Streaming
 //
-// [Source] chooses the input; [Path.Nodes], [Path.Values] and [Path.Raw]
-// choose the output; [Results] chooses iteration, collection or a single match.
 // [FromReader] and [FromDecoder] evaluate directly on a jsontext token stream.
 // Results.All yields matches as soon as they are found, in the same order as
 // evaluation on [FromValue]. That order is one of the orders RFC 9535 allows: the

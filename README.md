@@ -30,7 +30,7 @@ go get github.com/jiangwei2514/jsonpath
 - **Go API**: exported names, signatures and documented behavior for supported inputs remain source-compatible within 1.x. This includes result ordering, ownership, input-consumption rules and `errors.Is` classifications. Deprecated APIs remain available throughout 1.x, with replacements documented before removal in a major release.
 - **Toolchains**: the current minimum is Go 1.27. CI tests the minimum and latest stable Go releases without experimental flags. Patch releases will not raise the minimum; a minor release may raise it, with the requirement and migration impact recorded in its release notes.
 - **Platforms**: Linux/amd64 and Windows/amd64 are the primary supported targets. Other Go OS/architecture combinations are best effort; successful cross-compilation is not a runtime-test guarantee. No ABI, struct layout or `unsafe` representation is promised.
-- **Standards corrections**: fixes for incorrect results, accepted invalid queries, RFC errata or security issues may change affected behavior in patch or minor releases and will be called out in release notes. Code must not rely on behavior outside the documented standards profile.
+- **Standards corrections**: fixes for incorrect results, accepted invalid queries or RFC errata may change affected behavior in patch or minor releases and will be called out in release notes. Code must not rely on behavior outside the documented standards profile.
 - **Unicode**: regexp categories follow the Unicode version in the selected Go toolchain. Category membership can change with a Go upgrade; pin the toolchain if identical Unicode-dependent results are required.
 - **Implementation details**: execution plans, the exact `Streamable()` answer, allocations, timing and error-message wording are not stability guarantees. Error locations describe the failing operation but may vary with the decoder's read strategy; use error types and `errors.Is`, not string matching.
 
@@ -188,7 +188,7 @@ func printUniqueName(data []byte) error {
 }
 ```
 
-`First()` returns `(result, found, err)` instead: check `err` before `found`; zero matches are not an error, and multiple matches are allowed. `Nodes(src).One()` and `Nodes(src).First()` return a `Node`; the corresponding `Raw` calls return `jsontext.Value`. `IsSingular()` classifies the query grammar, not whether the input contains a match. See [validation and early stopping](#validation-and-early-stopping) for source-specific completion rules.
+`First()` returns `(result, found, err)` instead: check `err` before `found`; zero matches are not an error, and multiple matches are allowed. A nil or zero `Path` or `Results` yields `ErrInvalidPath`, and `FromReader(nil)` or `FromDecoder(nil)` yields `ErrNilInput`, from every terminal operation (`All` yields it as its only item); the library does not panic for these. `Nodes(src).One()` and `Nodes(src).First()` return a `Node`; the corresponding `Raw` calls return `jsontext.Value`. `IsSingular()` classifies the query grammar, not whether the input contains a match. See [validation and early stopping](#validation-and-early-stopping) for source-specific completion rules.
 
 ### Raw JSON text
 
@@ -458,7 +458,7 @@ go test -run '^$' -fuzz '^FuzzStreamQuery$' -fuzztime=30s
 
 `TestCompliance` runs the bundled `testdata/cts/cts.json` from the official [Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite). It fails if the file cannot be read. The CTS badge links to the suite; it is not a live CI status.
 
-CI runs the minimum and latest stable Go versions on Linux and Windows, including 32-bit tests, plus race/pointer checks and all five fuzz targets. In addition to `FuzzValue` and `FuzzAsIntegers`, `FuzzParse` mutates query text, `FuzzIRegexp` checks constant/dynamic patterns, and `FuzzStreamQuery` jointly mutates queries, documents and reader chunk sizes. The streaming fuzz compares bounded result prefixes and verifies the decoder position after completion or early stopping; its input/result caps are test resource bounds, not library limits.
+CI runs the minimum and latest stable Go versions on Linux and Windows, including 32-bit tests, plus race/pointer checks, `gofmt`, `go mod tidy -diff`, `staticcheck -checks all`, `govulncheck` and all five fuzz targets. In addition to `FuzzValue` and `FuzzAsIntegers`, `FuzzParse` mutates query text, `FuzzIRegexp` checks constant/dynamic patterns, and `FuzzStreamQuery` jointly mutates queries, documents and reader chunk sizes. The streaming fuzz compares bounded result prefixes and verifies the decoder position after completion or early stopping; its input/result caps are test resource bounds, not library limits.
 
 From `benchmarks/`, also run `go test ./...` to validate all compared implementations' selected values and the README generator. Benchmark correctness checks run outside timed loops.
 

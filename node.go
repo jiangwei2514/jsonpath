@@ -180,7 +180,7 @@ func (n Node) NormalizedPath() string {
 	for l, end := n.loc, size; l != nil && l.parent != nil; l = l.parent {
 		if l.isName {
 			start := end - normalizedNameLen(l.name)
-			appendNormalizedName(b[:start], l.name)
+			mustFill(appendNormalizedName(b[start:start:end], l.name), end-start)
 			end = start
 		} else {
 			start := end - 2 - intLen(l.index)
@@ -219,7 +219,7 @@ func (n Node) Pointer() jsontext.Pointer {
 	for l, end := n.loc, size; l != nil && l.parent != nil; l = l.parent {
 		if l.isName {
 			start := end - pointerTokenLen(l.name)
-			appendPointerToken(b[:start], l.name)
+			mustFill(appendPointerToken(b[start:start:end], l.name), end-start)
 			end = start
 		} else {
 			start := end - 1 - intLen(l.index)
@@ -238,6 +238,16 @@ func intLen(i int) int {
 		n++
 	}
 	return n
+}
+
+// mustFill checks w, the text appended to b[start:start:end] for a location
+// step whose length was computed as n = end-start. The capacity of that slice
+// is n, so append wrote into b only if len(w) == n; otherwise the length and
+// append functions disagree, and the location would be silently corrupted.
+func mustFill(w []byte, n int) {
+	if len(w) != n {
+		panic("jsonpath: internal error: location length mismatch")
+	}
 }
 
 // writeInt writes the decimal digits of i into dst, which must have exactly
@@ -320,14 +330,11 @@ func pointerTokenLen(name string) int {
 }
 
 // appendPointerToken appends the JSON Pointer token of name, which is what
-// [jsontext.Pointer.AppendToken] does.
-func appendPointerToken(b []byte, name string) {
+// [jsontext.Pointer.AppendToken] does. It writes pointerTokenLen(name) bytes.
+func appendPointerToken(b []byte, name string) []byte {
 	b = append(b, '/')
 	if plainName(name) {
-		// b must have exactly pointerTokenLen(name) bytes, so this writes
-		// into the caller's buffer rather than growing it.
-		b = append(b, name...)
-		return
+		return append(b, name...)
 	}
 	for _, r := range name {
 		switch r {
@@ -339,8 +346,11 @@ func appendPointerToken(b []byte, name string) {
 			b = utf8.AppendRune(b, r)
 		}
 	}
+	return b
 }
 
+// appendNormalizedName appends the Normalized Path name selector of name. It
+// writes normalizedNameLen(name) bytes.
 func appendNormalizedName(b []byte, name string) []byte {
 	const hex = "0123456789abcdef"
 	b = append(b, '[', '\'')
