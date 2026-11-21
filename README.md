@@ -286,7 +286,7 @@ See the [Function](https://pkg.go.dev/github.com/jiangwei2514/jsonpath#Function)
 ### Values and reuse
 
 - Values preserve object member order and number text. `Array` and `Object` copy input slices but share child values; `Int`, `Uint`, `Float` and `Number` build numbers; `ValueOf` converts Go values into JSON.
-- `Object` requires valid UTF-8 member names and panics on invalid names; it never normalizes names. Duplicate names are permitted with first-match lookup semantics, but use unique names for unambiguous node locations. JSON decoding rejects invalid UTF-8 and duplicate names by default; `jsontext.AllowInvalidUTF8(true)` explicitly enables replacement of malformed UTF-8.
+- `String` and `Object` replace each byte that is not part of valid UTF-8 (in string content and member names) with U+FFFD, the same as decoding with `jsontext.AllowInvalidUTF8(true)`; names are not otherwise normalized. Duplicate names are permitted with first-match lookup semantics, but use unique names for unambiguous node locations. JSON decoding rejects invalid UTF-8 and duplicate names by default; `jsontext.AllowInvalidUTF8(true)` explicitly enables replacement of malformed UTF-8.
 - Values and the internal slices returned by `Elems` and `Members` are read-only. Query results may share values with the input tree. Use `Null()` for JSON null; a nil `*Value` means a missing value.
 - Create reusable paths with `Parse` or `MustParse`; they can be queried concurrently against immutable values. Do not share Reader/Decoder inputs concurrently.
 

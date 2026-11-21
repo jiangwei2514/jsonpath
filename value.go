@@ -401,9 +401,26 @@ func isJSONNumber(s string) bool {
 	return i == len(s)
 }
 
-// String returns a JSON string. It panics if s is longer than
+// String returns a JSON string. Each byte of s that is not part of valid
+// UTF-8 is replaced by U+FFFD, as decoding with
+// [jsontext.AllowInvalidUTF8] does. It panics if the result is longer than
 // [math.MaxUint32] bytes.
-func String(s string) *Value { return newString(s) }
+func String(s string) *Value { return newString(toValidUTF8(s)) }
+
+// toValidUTF8 returns s with each byte that is not part of a valid UTF-8
+// sequence replaced by U+FFFD, like jsontext replaces invalid UTF-8 in a
+// string it decodes. Unlike [strings.ToValidUTF8], a run of invalid bytes
+// becomes one U+FFFD per byte. A valid s is returned as it is.
+func toValidUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	b := make([]byte, 0, len(s)+2*utf8.UTFMax)
+	for _, r := range s {
+		b = utf8.AppendRune(b, r)
+	}
+	return string(b)
+}
 
 // Array returns a JSON array. elems is copied; nil elements become null.
 // It panics if there are more than [math.MaxUint32] elements.
@@ -422,8 +439,9 @@ func Array(elems ...*Value) *Value {
 }
 
 // Object returns a JSON object. members is copied; nil values become null.
-// It panics if a member name is not valid UTF-8 or there are more than
-// [math.MaxUint32] members. Names are never normalized.
+// Like [String], each byte of a member name that is not part of valid UTF-8
+// is replaced by U+FFFD; names are not otherwise normalized. It panics if
+// there are more than [math.MaxUint32] members.
 // If names are duplicated, lookups return the first matching member.
 func Object(members ...Member) *Value {
 	if len(members) == 0 {
@@ -431,9 +449,7 @@ func Object(members ...Member) *Value {
 	}
 	v, ms := newObject(len(members))
 	for i, m := range members {
-		if !utf8.ValidString(m.Name) {
-			panic("jsonpath: object member name is not valid UTF-8")
-		}
+		m.Name = toValidUTF8(m.Name)
 		if m.Value == nil {
 			m.Value = nullValue
 		}

@@ -255,17 +255,13 @@ func TestStaticLocations(t *testing.T) {
 }
 
 func TestObjectUTF8Names(t *testing.T) {
-	for _, name := range []string{"\xff", "a\xffb", "\xc0\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80"} {
+	for _, name := range []string{"\xff", "a\xffb", "\xc0\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xe2\x82", "a\xe2\x82\xffb"} {
 		t.Run(fmt.Sprintf("%x", name), func(t *testing.T) {
-			func() {
-				defer func() {
-					if recover() == nil {
-						t.Error("Object accepted an invalid UTF-8 member name")
-					}
-				}()
-				Object(Member{name, Int(1)}, Member{"\ufffd", Int(2)})
-			}()
-			data := []byte("{\"" + name + "\":1}")
+			built := Object(Member{name, String(name)}, Member{"\ufffd", Int(2)})
+			if m := built.Members()[0]; !utf8.ValidString(m.Name) || !utf8.ValidString(m.Value.text()) {
+				t.Errorf("Object/String kept invalid UTF-8: %q, %q", m.Name, m.Value.text())
+			}
+			data := []byte("{\"" + name + "\":\"" + name + "\"}")
 			for _, parse := range []func([]byte, ...jsontext.Options) (*Value, error){
 				ParseJSON,
 				func(data []byte, opts ...jsontext.Options) (*Value, error) {
@@ -278,6 +274,9 @@ func TestObjectUTF8Names(t *testing.T) {
 				root, err := parse(data, jsontext.AllowInvalidUTF8(true))
 				if err != nil {
 					t.Fatal(err)
+				}
+				if g, w := built.Members()[0], root.Members()[0]; g.Name != w.Name || g.Value.text() != w.Value.text() {
+					t.Errorf("Object/String = %q: %q, decoding = %q: %q", g.Name, g.Value.text(), w.Name, w.Value.text())
 				}
 				n := mustNodes(MustParse(`$.*`).Nodes(FromValue(root)).Collect())[0]
 				if !utf8.ValidString(n.NormalizedPath()) || !utf8.ValidString(string(n.Pointer())) {
