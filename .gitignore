@@ -4,5 +4,8 @@
 *.exe
 *.html
 
+# Coverage
+coverage.out
+
 # Local benchmark reports
 /benchmarks/results/

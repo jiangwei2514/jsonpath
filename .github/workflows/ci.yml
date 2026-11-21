@@ -39,7 +39,14 @@ jobs:
           cache-dependency-path: benchmarks/go.sum
 
       - name: Test library
-        run: go test -mod=readonly -count=1 -timeout=10m -cover ./...
+        run: go test -mod=readonly -count=1 -timeout=10m "-coverprofile=coverage.out" ./...
+
+      - name: Upload coverage
+        if: matrix.os == 'ubuntu-latest' && matrix.go == 'stable'
+        uses: codecov/codecov-action@v5
+        with:
+          files: coverage.out
+          token: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Vet library
         run: go vet -mod=readonly ./...
