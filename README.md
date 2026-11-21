@@ -277,7 +277,7 @@ go run ./cmd/benchreadme   # regenerate the tables above
 
 ## Compatibility
 
-Within 1.x, exported APIs and documented behavior stay source-compatible. The minimum Go version is 1.27 and is never raised in a patch release. Linux/amd64 and Windows/amd64 are primary targets; others are best effort. Fixes for standards bugs may change affected behavior and will be noted in release notes. Execution plans, allocations and error wording are not guaranteed.
+This module is at v0.x (first release: v0.1.0), so exported APIs may still change in minor releases; breaking changes will be noted in release notes. Patch releases stay source-compatible. The minimum Go version is 1.27 and is never raised in a patch release. Linux/amd64 and Windows/amd64 are primary targets; others are best effort. Fixes for standards bugs may change affected behavior and will be noted in release notes. Execution plans, allocations and error wording are not guaranteed.
 
 ## Testing
 
