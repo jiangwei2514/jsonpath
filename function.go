@@ -85,9 +85,6 @@ type function struct {
 // LogicalFalse or the empty nodelist) instead of panicking.
 type Args struct{ a []any }
 
-// Len returns the number of arguments, which is the number of parameters.
-func (a Args) Len() int { return len(a.a) }
-
 // Value returns argument i of a ValueType parameter; nil denotes Nothing.
 func (a Args) Value(i int) *Value {
 	if uint(i) < uint(len(a.a)) {

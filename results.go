@@ -46,7 +46,8 @@ var ErrMultipleMatches = errors.New("jsonpath: query selected more than one node
 var ErrInvalidPath = errors.New("jsonpath: nil or zero Path; obtain it from Parse")
 
 // ErrNilInput is returned by the terminal operations when the Source was built
-// by FromReader with a nil reader or by FromDecoder with a nil decoder.
+// by FromReader with a nil reader or by FromDecoder with a nil decoder, and by
+// DecodeValue when passed a nil decoder.
 var ErrNilInput = errors.New("jsonpath: nil Reader or Decoder input")
 
 // check reports a misuse of the API that is detected when evaluation starts.

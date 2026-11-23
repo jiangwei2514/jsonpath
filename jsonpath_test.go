@@ -2073,7 +2073,7 @@ func TestParserAPI(t *testing.T) {
 	if err := bad.Register(&Function[bool]{
 		Name: "lenient", Params: []Type{ValueType},
 		Func: func(a Args) bool {
-			return a.Len() == 1 && a.Value(0) != nil && a.Nodes(0) == nil && !a.Logical(0) &&
+			return a.Value(0) != nil && a.Nodes(0) == nil && !a.Logical(0) &&
 				a.Value(-1) == nil && a.Value(1) == nil && a.Nodes(1) == nil && !a.Logical(1)
 		},
 	}); err != nil {

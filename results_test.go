@@ -131,6 +131,134 @@ func TestDuplicateNameBufferedLocations(t *testing.T) {
 	}
 }
 
+func TestDecodeValueErrors(t *testing.T) {
+	t.Run("Nil", func(t *testing.T) {
+		if v, err := DecodeValue(nil); v != nil || !errors.Is(err, ErrNilInput) {
+			t.Errorf("DecodeValue(nil) = %v, %v; want nil, ErrNilInput", v, err)
+		}
+	})
+	for _, tc := range []struct {
+		name, input string
+		want        error
+	}{
+		{"Empty", "", io.EOF},
+		{"Whitespace", " \n\t ", io.EOF},
+		{"IncompleteArray", `[1,`, io.ErrUnexpectedEOF},
+		{"IncompleteObject", `{"a":`, io.ErrUnexpectedEOF},
+		{"IncompleteString", `"abc`, io.ErrUnexpectedEOF},
+		{"IncompleteNumber", `1e`, io.ErrUnexpectedEOF},
+		{"IncompleteLiteral", `tru`, io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := jsontext.NewDecoder(iotest.OneByteReader(strings.NewReader(tc.input)))
+			if v, err := DecodeValue(dec); v != nil || !errors.Is(err, tc.want) {
+				t.Fatalf("DecodeValue(%q) = %v, %v; want nil, %v", tc.input, v, err, tc.want)
+			}
+			if tc.want == io.EOF {
+				if v, err := DecodeValue(dec); v != nil || err != io.EOF {
+					t.Errorf("DecodeValue after EOF = %v, %v; want nil, io.EOF", v, err)
+				}
+				if _, err := ParseJSON([]byte(tc.input)); !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Errorf("ParseJSON(%q) error = %v; want io.ErrUnexpectedEOF", tc.input, err)
+				}
+				if _, err := ReadJSON(strings.NewReader(tc.input)); !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Errorf("ReadJSON(%q) error = %v; want io.ErrUnexpectedEOF", tc.input, err)
+				}
+			}
+		})
+	}
+	t.Run("Syntax", func(t *testing.T) {
+		v, err := DecodeValue(jsontext.NewDecoder(strings.NewReader(`?`)))
+		var syntaxErr *jsontext.SyntacticError
+		if v != nil || !errors.As(err, &syntaxErr) {
+			t.Errorf("DecodeValue(?) = %v, %v; want nil, *jsontext.SyntacticError", v, err)
+		}
+	})
+	t.Run("ReadError", func(t *testing.T) {
+		want := errors.New("read failure")
+		v, err := DecodeValue(jsontext.NewDecoder(iotest.ErrReader(want)))
+		if v != nil || !errors.Is(err, want) {
+			t.Errorf("DecodeValue = %v, %v; want nil, %v", v, err, want)
+		}
+	})
+}
+
+func TestDecodeValueConsecutive(t *testing.T) {
+	want := []string{`{"a":[1]}`, `[2,"é"]`, `"text"`, `3`, `true`, `false`, `null`}
+	input := strings.Join(want, " \n ") + " \n\t"
+	for name, r := range map[string]io.Reader{
+		"Buffer":        bytes.NewBufferString(input),
+		"OneByteReader": iotest.OneByteReader(strings.NewReader(input)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dec := jsontext.NewDecoder(r)
+			var values []*Value
+			for i, text := range want {
+				v, err := DecodeValue(dec)
+				if err != nil || v == nil || v.String() != text {
+					t.Fatalf("value %d = %v, %v; want %s, nil", i, v, err, text)
+				}
+				values = append(values, v)
+			}
+			if v, err := DecodeValue(dec); v != nil || err != io.EOF {
+				t.Errorf("DecodeValue after last value = %v, %v; want nil, io.EOF", v, err)
+			}
+			for i, v := range values {
+				if v.String() != want[i] {
+					t.Errorf("retained value %d changed to %s; want %s", i, v, want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestDecodeValueNested(t *testing.T) {
+	dec := jsontext.NewDecoder(iotest.OneByteReader(strings.NewReader(`[{"a":1},[2,3],null] {"tail":4}`)))
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != jsontext.KindBeginArray {
+		t.Fatalf("opening token = %v, %v; want [, nil", tok, err)
+	}
+	for _, want := range []string{`{"a":1}`, `[2,3]`, `null`} {
+		if v, err := DecodeValue(dec); err != nil || v == nil || v.String() != want {
+			t.Fatalf("nested value = %v, %v; want %s, nil", v, err, want)
+		}
+	}
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != jsontext.KindEndArray {
+		t.Fatalf("closing token = %v, %v; want ], nil", tok, err)
+	}
+	if v, err := DecodeValue(dec); err != nil || v == nil || v.String() != `{"tail":4}` {
+		t.Fatalf("next value = %v, %v; want {\"tail\":4}, nil", v, err)
+	}
+	if v, err := DecodeValue(dec); v != nil || err != io.EOF {
+		t.Errorf("DecodeValue after last value = %v, %v; want nil, io.EOF", v, err)
+	}
+
+	dec = jsontext.NewDecoder(strings.NewReader(`[`))
+	if _, err := dec.ReadToken(); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := DecodeValue(dec); v != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("DecodeValue in incomplete array = %v, %v; want nil, io.ErrUnexpectedEOF", v, err)
+	}
+}
+
+func TestDecodeValueOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		opts        jsontext.Options
+		want        string
+	}{
+		{"DuplicateNames", `{"a":1,"a":2}`, jsontext.AllowDuplicateNames(true), `{"a":1,"a":2}`},
+		{"InvalidUTF8", "\"\xff\"", jsontext.AllowInvalidUTF8(true), "\"\ufffd\""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := jsontext.NewDecoder(strings.NewReader(tc.input), tc.opts)
+			if v, err := DecodeValue(dec); err != nil || v == nil || v.String() != tc.want {
+				t.Errorf("DecodeValue = %v, %v; want %s, nil", v, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestReadJSONDuplicateStopsAtName(t *testing.T) {
 	prefix := `{"outer":{"x":1,"x"`
 	data := []byte(prefix + `:"` + strings.Repeat("z", 8192) + `"}}`)

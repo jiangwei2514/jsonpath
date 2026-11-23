@@ -510,7 +510,8 @@ func (v *Value) text() string {
 }
 
 // Len returns the number of elements of an array or members of an object,
-// and 0 for other kinds.
+// including members with duplicate names. It returns 0 for nil and other kinds,
+// including strings.
 func (v *Value) Len() int {
 	if v == nil {
 		return 0
@@ -998,9 +999,24 @@ func expectEOF(dec *jsontext.Decoder) error {
 	return nil
 }
 
-// DecodeValue reads the next JSON value from dec. Numbers outside the range of
-// float64 are rejected with [ErrNumberOutOfRange], like [ParseJSON].
+// DecodeValue reads the next JSON value from dec, including a value nested
+// inside a document the caller is navigating. It consumes only that value and
+// does not check for trailing data. The decoder's options govern duplicate
+// member names and invalid UTF-8. Numbers outside the range of float64 are
+// rejected with [ErrNumberOutOfRange], like [ParseJSON].
+//
+// It returns [ErrNilInput] for a nil decoder and [io.EOF] when no value remains
+// at the top level. Premature EOF within a value returns an error matching
+// [io.ErrUnexpectedEOF]. After a decoding error other than io.EOF, the decoder
+// state is unspecified.
 func DecodeValue(dec *jsontext.Decoder) (*Value, error) {
+	if dec == nil {
+		return nil, ErrNilInput
+	}
+	if dec.PeekKind() == jsontext.KindInvalid {
+		_, err := dec.ReadToken()
+		return nil, err
+	}
 	return decodeValue(dec, false, false)
 }
 
