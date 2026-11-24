@@ -102,6 +102,11 @@ type streamPlan struct {
 	// as a whole. When the results are yielded as text, the decoded candidate
 	// only serves the filter, so the other members are skipped; see filterRaw.
 	testProj map[string]struct{}
+	// direct is set for the first plan of the singular segments that end the
+	// streamed ones, when a segment before them can visit many values; see
+	// markDirect. On a buffered stream the value is then read as text and the
+	// descendant the chain selects is found in it by bytes, see direct.
+	direct bool
 }
 
 // planFor returns the plan that evaluates s on the token stream, and reports
@@ -177,11 +182,32 @@ func streamPrefix(q *query, absRef bool) (int, []streamPlan) {
 	for i, s := range q.segments {
 		p, ok := planFor(s, q.segments, i)
 		if !ok {
+			markDirect(q.segments[:i], plans)
 			return i, plans
 		}
 		plans = append(plans, p)
 	}
+	markDirect(q.segments, plans)
 	return len(q.segments), plans
+}
+
+// markDirect sets streamPlan.direct on the first plan of the static segments
+// (see staticStep) that end the streamed ones, as in $.a[*].b.c[3] or
+// $.a[2:5].b, where the chain is .b.c[3] or .b: the value it starts from is
+// read as text, and the descendant the chain selects is found in that text
+// without decoding the rest. segs are the streamed segments, and plans their
+// plans.
+//
+// The chain must be preceded by a segment, since the value that a query starts
+// from, such as $.a.b, is visited once, so that reading it as text would only
+// scan it twice. Whatever the segment before the chain is, it reaches the chain
+// once per value it selects.
+func markDirect(segs []*segment, plans []streamPlan) {
+	k := staticTail(segs)
+	if k == 0 || k == len(segs) {
+		return
+	}
+	plans[k].direct = true
 }
 
 // streamedSegments reports how many leading segments of the query are
@@ -693,6 +719,9 @@ func (s *streamer) value(i int, loc *location) bool {
 		return s.emit(v, loc, i)
 	}
 	p := &s.plans[i]
+	if p.direct && s.buffered {
+		return s.direct(s.plans[i:], loc)
+	}
 	switch s.dec.PeekKind() {
 	case jsontext.KindBeginObject:
 		switch p.mode {
@@ -762,6 +791,98 @@ func (s *streamer) arrayEach(i int, loc *location, sel func(j int64) bool) bool 
 		}
 	}
 	return s.delim()
+}
+
+// direct applies the singular segments tail, which end the streamed segments,
+// to the next value of a buffered decoder, which is located at loc.
+//
+// The value is read as text, which the decoder validates with a byte scan, and
+// the descendant the chain selects is found in that text by bytes. Neither the
+// value nor its other members are decoded, and the selected descendant is
+// decoded only when it is not yielded as text (see final).
+func (s *streamer) direct(tail []streamPlan, loc *location) bool {
+	if k := s.dec.PeekKind(); k != tail[0].kind() {
+		// The first selector selects nothing from this value.
+		return s.skip()
+	}
+	raw, err := s.dec.ReadValue()
+	if err != nil {
+		return s.fail(err)
+	}
+	at := 0
+	for k := range tail {
+		p := &tail[k]
+		var ok bool
+		if p.names != nil {
+			if raw[at] != '{' {
+				return true
+			}
+			at, ok = s.vd.findMember(raw, at, p.names[0])
+		} else {
+			if raw[at] != '[' {
+				return true
+			}
+			at, ok = findElem(raw, at, p.indexes[0])
+		}
+		if !ok {
+			return true
+		}
+	}
+	for k := range tail {
+		if p := &tail[k]; p.names != nil {
+			loc = loc.child(&s.locs, p.names[0])
+		} else {
+			loc = loc.elem(&s.locs, int(p.indexes[0]))
+		}
+	}
+	if s.final(len(s.plans)) {
+		// raw is valid only until the next read, so the text of the result is
+		// taken from the input, see readRaw.
+		end := rawValueEnd(raw, at)
+		off := s.dec.InputOffset() - int64(len(raw))
+		return s.yieldText(s.input[off+int64(at) : off+int64(end) : off+int64(end)])
+	}
+	v, _, err := s.vd.rawValue(raw, at)
+	if err != nil {
+		return s.fail(err)
+	}
+	return s.emit(v, loc, len(s.plans))
+}
+
+// kind returns the kind of value that the singular plan p selects from.
+func (p *streamPlan) kind() jsontext.Kind {
+	if p.names != nil {
+		return jsontext.KindBeginObject
+	}
+	return jsontext.KindBeginArray
+}
+
+// findMember returns the index in raw, the validated text of an object that
+// starts at raw[at], of the value of its first member named name.
+func (d *valueDecoder) findMember(raw []byte, at int, name string) (int, bool) {
+	for i := rawSpace(raw, at+1); raw[i] != '}'; i = rawNext(raw, i) {
+		nameEnd, esc := rawStringEnd(raw, i)
+		n := d.unquote(raw[i:nameEnd], esc)
+		i = rawSpace(raw, rawSpace(raw, nameEnd)+1) // past the colon
+		if string(n) == name {
+			return i, true
+		}
+		i = rawValueEnd(raw, i)
+	}
+	return 0, false
+}
+
+// findElem returns the index in raw, the validated text of an array that
+// starts at raw[at], of its element at index idx.
+func findElem(raw []byte, at int, idx int64) (int, bool) {
+	i := rawSpace(raw, at+1)
+	for j := int64(0); raw[i] != ']'; j++ {
+		if j == idx {
+			return i, true
+		}
+		i = rawNext(raw, rawValueEnd(raw, i))
+	}
+	return 0, false
 }
 
 // objectFilter applies the filter selector of segment i to an object. Members

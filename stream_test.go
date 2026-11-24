@@ -934,6 +934,49 @@ func TestStreamWindowAllocs(t *testing.T) {
 	}
 }
 
+// TestStreamDirect checks the evaluation of a wildcard followed by singular
+// segments on the text of each child (see streamPlan.direct) against
+// evaluation in memory, for nodes, values and raw text.
+func TestStreamDirect(t *testing.T) {
+	docs := []string{
+		`{"a":{"b":{"c":1,"d":[1,2,{"e":"x"}]},"x":null},"b":[1,{"b":2}],"c":{"b":{"c":"y\"z"},"x":{"c":3}},"d":7,"e":{"b":[]}}`,
+		" [ { \"a\" : [ 1 , { \"b\" : [ true , \"s\\u00e9\" ] } ] } , [ 5 , [ 6 ] ] , { \"a\" : 3 } , 4 , \"a\" , { } , [ ] ] ",
+		`[{"a":{"b":{"c":1}}},{"a":{"b":[0]}},{"a":[{"b":2}]},{"a":{}},{"x":{"b":{"c":2}}}]`,
+		`[[[1,2],[3]],[[4]],[],[[]],{"0":[1]}]`,
+	}
+	queries := []string{
+		`$[*].a`, `$[*].b`, `$[*][0]`, `$[*][1]`, `$[*].a.b`, `$[*].a.b.c`, `$[*].a[1].b`, `$[*][0][0]`,
+		`$[*][1][0]`, `$[*].a.b[0]`, `$[*].a.b..c`, `$[*].a[*]`, `$.a[*].b`, `$.a[*].b.c`, `$.a[*].b.d[2].e`,
+		`$[*][*].b`, `$[*][*][0]`, `$.c[*].c`, `$[*]['b'][0]`, `$[*]['a']['b']['c']`, `$[*][1000]`, `$[*].a.*`,
+		`$[0:3].a`, `$[1:].a.b`, `$[-2:].a`, `$[:-1][0]`, `$[0,2].a.b`, `$['a','b'].b`, `$['b','a'][1].b`,
+		`$[-1].a`, `$[-1][0]`, `$[0,-1].a`, `$.a['b','x'].c`, `$['a','c'].b.c`, `$.a[?@.c].d`, `$[?@.a][0]`,
+		`$.a.b.c`, `$.a.b.d[2].e`, `$[0].a.b`, `$[1][0]`,
+	}
+	for _, doc := range docs {
+		v, err := ParseJSON([]byte(doc))
+		if err != nil {
+			t.Fatalf("document %s: %v", doc, err)
+		}
+		for _, query := range queries {
+			p := MustParse(query)
+			want := mustNodes(p.Nodes(FromValue(v)).Collect())
+			got, err := p.Nodes(FromJSON([]byte(doc))).Collect()
+			if err != nil || !Array(nodeValues(got)...).Equal(Array(nodeValues(want)...)) || !slices.Equal(nodePaths(got), nodePaths(want)) {
+				t.Errorf("Nodes(%s) on %s\n got: %v %q, %v\nwant: %v %q", query, doc,
+					Array(nodeValues(got)...), nodePaths(got), err, Array(nodeValues(want)...), nodePaths(want))
+			}
+			vals, err := p.Values(FromJSON([]byte(doc))).Collect()
+			if err != nil || !Array(vals...).Equal(Array(nodeValues(want)...)) {
+				t.Errorf("Values(%s) on %s = %v, %v; want %v", query, doc, Array(vals...), err, Array(nodeValues(want)...))
+			}
+			raws, err := queryJSONRaw(p, []byte(doc))
+			if err != nil || !Array(raws...).Equal(Array(nodeValues(want)...)) {
+				t.Errorf("Raw(%s) on %s = %v, %v; want %v", query, doc, Array(raws...), err, Array(nodeValues(want)...))
+			}
+		}
+	}
+}
+
 // TestStreamDuplicateNames checks that, with duplicate names allowed, several
 // name selectors select the first member with each name, like Value.Get.
 func TestStreamDuplicateNames(t *testing.T) {
@@ -1623,6 +1666,67 @@ func BenchmarkStreamQueryJSON(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// BenchmarkStreamDirect compares, on a buffered stream, a wildcard followed by
+// singular segments evaluated on the text of each child (direct) with the same
+// plan evaluated on the token stream (token).
+func BenchmarkStreamDirect(b *testing.B) {
+	data := largeDocument(20000)
+	for _, tt := range []struct {
+		name, query string
+	}{
+		{"Name", `$.skip[*].name`},
+		{"NameLast", `$.skip[*].tags`},
+		{"Chain", `$.skip[*].tags[1]`},
+		{"Missing", `$.skip[*].nothing`},
+		{"Items", `$.items[*].price`},
+		{"Slice", `$.skip[100:19000].name`},
+		{"SliceStep", `$.skip[::2].tags[1]`},
+		{"SliceNegEnd", `$.skip[:-1].name`},
+		{"Indexes", `$.skip[1,5,9].name`},
+		{"One", `$.skip[5000].name`},
+		{"Root", `$.target`},
+	} {
+		direct := MustParse(tt.query)
+		token := *direct
+		token.streamPlans = slices.Clone(direct.streamPlans)
+		for i := range token.streamPlans {
+			token.streamPlans[i].direct = false
+		}
+		for _, v := range []struct {
+			name string
+			p    *Path
+		}{{"direct", direct}, {"token", &token}} {
+			b.Run(tt.name+"/Nodes/"+v.name, func(b *testing.B) {
+				b.SetBytes(int64(len(data)))
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := v.p.Nodes(FromJSON(data)).Collect(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			b.Run(tt.name+"/Values/"+v.name, func(b *testing.B) {
+				b.SetBytes(int64(len(data)))
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := v.p.Values(FromJSON(data)).Collect(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			b.Run(tt.name+"/Raw/"+v.name, func(b *testing.B) {
+				b.SetBytes(int64(len(data)))
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := v.p.Raw(FromJSON(data)).Collect(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
 	}
 }
 

@@ -57,6 +57,34 @@ func staticStep(s *segment) (location, bool) {
 	return location{}, false
 }
 
+// staticHead returns the number of leading segments of segs for which
+// staticStep holds: the ones whose path is known at parse time from the root.
+func staticHead(segs []*segment) int {
+	n := 0
+	for n < len(segs) {
+		if _, ok := staticStep(segs[n]); !ok {
+			break
+		}
+		n++
+	}
+	return n
+}
+
+// staticTail returns the index of the first of the trailing segments of segs
+// for which staticStep holds, or len(segs) if there is none. Such a chain
+// selects at most one descendant of the node it starts from, which a streamed
+// query finds without decoding the rest of that node, see markDirect.
+func staticTail(segs []*segment) int {
+	n := len(segs)
+	for n > 0 {
+		if _, ok := staticStep(segs[n-1]); !ok {
+			break
+		}
+		n--
+	}
+	return n
+}
+
 // staticLocations computes, once at parse time, the locations that a query
 // made of segs can share across evaluations, from the leading segments for
 // which staticStep holds:
@@ -73,11 +101,8 @@ func staticStep(s *segment) (location, bool) {
 // prefixLoc only point to it.
 func staticLocations(segs []*segment) (whole *location, prefixLen int, prefixLoc *location) {
 	l := rootLocation
-	for _, s := range segs {
-		step, ok := staticStep(s)
-		if !ok {
-			break
-		}
+	for _, s := range segs[:staticHead(segs)] {
+		step, _ := staticStep(s)
 		step.parent = l
 		l = &step
 		prefixLen++
