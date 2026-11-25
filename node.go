@@ -3,6 +3,7 @@ package jsonpath
 import (
 	"encoding/json/jsontext"
 	"math"
+	"strconv"
 	"unicode/utf8"
 )
 
@@ -12,29 +13,27 @@ type Node struct {
 	loc   *location
 }
 
-// location is a linked list from a node up to the root of the document.
+// location is an immutable path suffix linked to a precomputed prefix.
 // A nil *location means the location is not tracked.
+//
+// With a parent, index is either a resolved non-negative array index, or
+// locNameIndex with text holding a member name (including the empty name).
+// Without a parent, text holds a Normalized Path followed by its JSON Pointer,
+// and index is the byte offset between them. The root is the prefix "$" + "".
+// This keeps both dynamic steps and static prefixes in four machine words,
+// without a separate tag or static-path allocation.
 type location struct {
 	parent *location
-	name   string
+	text   string
 	index  int
-	isName bool
-	// static holds the path of the node when it was selected by a query whose
-	// path does not depend on the document, see staticLocations. The fields
-	// above are then unused, and the node is not part of a linked list.
-	static *staticPath
 }
 
-// staticPath is the location of a node selected by a query made only of
-// segments for which staticStep holds. Such a path does not depend on the
-// document, so the parser builds it once and every node the query selects
-// shares it.
-type staticPath struct {
-	normalized string           // Normalized Path (RFC 9535 Section 2.7)
-	pointer    jsontext.Pointer // JSON Pointer (RFC 6901)
-}
+const (
+	locNameIndex   = -1
+	pathBufferSize = 256
+)
 
-var rootLocation = &location{}
+var rootLocation = &location{text: "$", index: 1}
 
 // staticStep reports whether the child that segment s selects is known at parse
 // time, and returns that step of the path (without its parent). This is the
@@ -47,7 +46,7 @@ func staticStep(s *segment) (location, bool) {
 	}
 	switch sel := s.selectors[0].(type) {
 	case *nameSelector:
-		return location{name: sel.name, isName: true}, true
+		return location{text: sel.name, index: locNameIndex}, true
 	case *indexSelector:
 		// An index beyond the range of int cannot select an element.
 		if sel.index >= 0 && sel.index <= math.MaxInt {
@@ -90,34 +89,57 @@ func staticTail(segs []*segment) int {
 // which staticStep holds:
 //
 //   - whole is the location of the node the query selects when all of segs
-//     are such segments (and there is at least one), and nil otherwise. It
-//     carries the precomputed paths (see staticPath).
+//     are such segments (and there is at least one), and nil otherwise.
 //   - Otherwise, prefixLen is the number of leading such segments and
 //     prefixLoc the location of the node they select from the root, or 0 and
 //     nil if there is none.
 //
-// The returned locations are immutable: they can be shared by every node and
-// every evaluation, across goroutines. The locations the walker creates below
-// prefixLoc only point to it.
+// Both whole and prefixLoc are precomputed anchors, not chains of steps. They
+// are immutable and shared across evaluations and goroutines; dynamic suffixes
+// only point to them, and formatting copies the prefix without re-escaping it.
 func staticLocations(segs []*segment) (whole *location, prefixLen int, prefixLoc *location) {
-	l := rootLocation
-	for _, s := range segs[:staticHead(segs)] {
-		step, _ := staticStep(s)
-		step.parent = l
-		l = &step
-		prefixLen++
-	}
-	switch {
-	case prefixLen == 0:
+	prefixLen = staticHead(segs)
+	if prefixLen == 0 {
 		return nil, 0, nil
-	case prefixLen < len(segs):
-		return nil, prefixLen, l
 	}
-	n := Node{loc: l}
-	return &location{static: &staticPath{
-		normalized: n.NormalizedPath(),
-		pointer:    n.Pointer(),
-	}}, 0, nil
+	head := segs[:prefixLen]
+	size := 1 // '$'
+	for _, s := range head {
+		step, _ := staticStep(s)
+		if step.index == locNameIndex {
+			size += normalizedNameLen(step.text) + pointerTokenLen(step.text)
+		} else {
+			size += 3 + 2*intLen(step.index)
+		}
+	}
+	b := make([]byte, 1, size)
+	b[0] = '$'
+	for _, s := range head {
+		step, _ := staticStep(s)
+		if step.index == locNameIndex {
+			b = appendNormalizedName(b, step.text)
+		} else {
+			b = append(b, '[')
+			b = strconv.AppendInt(b, int64(step.index), 10)
+			b = append(b, ']')
+		}
+	}
+	split := len(b)
+	for _, s := range head {
+		step, _ := staticStep(s)
+		if step.index == locNameIndex {
+			b = appendPointerToken(b, step.text)
+		} else {
+			b = append(b, '/')
+			b = strconv.AppendInt(b, int64(step.index), 10)
+		}
+	}
+	mustFill(b, size)
+	l := &location{text: string(b), index: split}
+	if prefixLen == len(segs) {
+		return l, 0, nil
+	}
+	return nil, prefixLen, l
 }
 
 // locArena allocates the locations of the nodes one evaluation visits.
@@ -168,7 +190,7 @@ func (l *location) child(a *locArena, name string) *location {
 	if l == nil {
 		return nil
 	}
-	return a.new(location{parent: l, name: name, isName: true})
+	return a.new(location{parent: l, text: name, index: locNameIndex})
 }
 
 // elem is like child for the element of an array at index i.
@@ -183,29 +205,90 @@ func (l *location) elem(a *locArena, i int) *location {
 // node, such as $['store']['book'][0]. It returns "" if the location of the
 // node is not tracked (nodes passed to function extensions).
 //
-// The path is written backwards into a buffer of the exact size: the steps
-// are stored from the node up to the root, so building it front to back would
-// need an intermediate slice of steps.
+// Dynamic steps are written backwards into a stack buffer in one pass. On
+// overflow, only unwritten ancestors are measured to allocate exact heap space;
+// the written suffix and overflowing step's length are reused.
 func (n Node) NormalizedPath() string {
 	if n.loc == nil {
 		return ""
 	}
-	if sp := n.loc.static; sp != nil {
-		return sp.normalized
+	if n.loc.parent == nil {
+		return n.loc.text[:n.loc.index]
 	}
-	size := 1 // '$'
-	for l := n.loc; l != nil && l.parent != nil; l = l.parent {
-		if l.isName {
-			size += normalizedNameLen(l.name)
+	return n.loc.normalizedPath()
+}
+
+func (loc *location) normalizedPath() string {
+	var buf [pathBufferSize]byte
+	b := buf[:]
+	end := len(b)
+	l := loc
+	for l.parent != nil {
+		if l.index == locNameIndex {
+			size := normalizedNameLen(l.text)
+			if size >= end {
+				return l.normalizedPathRest(size, b[end:])
+			}
+			start := end - size
+			mustFill(appendNormalizedName(b[start:start:end], l.text), size)
+			end = start
 		} else {
-			size += 2 + intLen(l.index)
+			size := 2 + intLen(l.index)
+			if size >= end {
+				return l.normalizedPathRest(size, b[end:])
+			}
+			start := end - size
+			b[start] = '['
+			writeInt(b[start+1:end-1], l.index)
+			b[end-1] = ']'
+			end = start
 		}
+		l = l.parent
 	}
+	path := l.text[:l.index]
+	if len(path) > end {
+		out := make([]byte, len(path)+len(b)-end)
+		copy(out, path)
+		copy(out[len(path):], b[end:])
+		return string(out)
+	}
+	end -= len(path)
+	copy(b[end:], path)
+	return string(b[end:])
+}
+
+// normalizedPathRest reuses the written suffix and the overflowing step's
+// length, and measures only its ancestors to allocate an exact-sized buffer.
+func (loc *location) normalizedPathRest(firstSize int, suffix []byte) string {
+	prefix := loc.parent
+	size := firstSize + len(suffix)
+	for prefix.parent != nil {
+		if prefix.index == locNameIndex {
+			size += normalizedNameLen(prefix.text)
+		} else {
+			size += 2 + intLen(prefix.index)
+		}
+		prefix = prefix.parent
+	}
+	path := prefix.text[:prefix.index]
+	size += len(path)
 	b := make([]byte, size)
-	for l, end := n.loc, size; l != nil && l.parent != nil; l = l.parent {
-		if l.isName {
-			start := end - normalizedNameLen(l.name)
-			mustFill(appendNormalizedName(b[start:start:end], l.name), end-start)
+	end := size - len(suffix)
+	copy(b[end:], suffix)
+	start := end - firstSize
+	if loc.index == locNameIndex {
+		mustFill(appendNormalizedName(b[start:start:end], loc.text), firstSize)
+	} else {
+		b[start] = '['
+		writeInt(b[start+1:end-1], loc.index)
+		b[end-1] = ']'
+	}
+	end = start
+	for l := loc.parent; l.parent != nil; l = l.parent {
+		if l.index == locNameIndex {
+			size := normalizedNameLen(l.text)
+			start := end - size
+			mustFill(appendNormalizedName(b[start:start:end], l.text), size)
 			end = start
 		} else {
 			start := end - 2 - intLen(l.index)
@@ -215,7 +298,7 @@ func (n Node) NormalizedPath() string {
 			end = start
 		}
 	}
-	b[0] = '$'
+	copy(b, path)
 	return string(b)
 }
 
@@ -226,25 +309,80 @@ func (n Node) Pointer() jsontext.Pointer {
 	if n.loc == nil {
 		return ""
 	}
-	if sp := n.loc.static; sp != nil {
-		return sp.pointer
+	if n.loc.parent == nil {
+		return jsontext.Pointer(n.loc.text[n.loc.index:])
 	}
-	size := 0
-	for l := n.loc; l != nil && l.parent != nil; l = l.parent {
-		if l.isName {
-			size += pointerTokenLen(l.name)
+	return n.loc.pointer()
+}
+
+func (loc *location) pointer() jsontext.Pointer {
+	var buf [pathBufferSize]byte
+	b := buf[:]
+	end := len(b)
+	l := loc
+	for l.parent != nil {
+		if l.index == locNameIndex {
+			size := pointerTokenLen(l.text)
+			if size > end {
+				return jsontext.Pointer(l.pointerRest(size, b[end:]))
+			}
+			start := end - size
+			mustFill(appendPointerToken(b[start:start:end], l.text), size)
+			end = start
 		} else {
-			size += 1 + intLen(l.index)
+			size := 1 + intLen(l.index)
+			if size > end {
+				return jsontext.Pointer(l.pointerRest(size, b[end:]))
+			}
+			start := end - size
+			b[start] = '/'
+			writeInt(b[start+1:end], l.index)
+			end = start
 		}
+		l = l.parent
 	}
-	if size == 0 {
-		return ""
+	path := l.text[l.index:]
+	if len(path) > end {
+		out := make([]byte, len(path)+len(b)-end)
+		copy(out, path)
+		copy(out[len(path):], b[end:])
+		return jsontext.Pointer(out)
 	}
+	end -= len(path)
+	copy(b[end:], path)
+	return jsontext.Pointer(b[end:])
+}
+
+// pointerRest is the JSON Pointer counterpart of normalizedPathRest.
+func (loc *location) pointerRest(firstSize int, suffix []byte) string {
+	prefix := loc.parent
+	size := firstSize + len(suffix)
+	for prefix.parent != nil {
+		if prefix.index == locNameIndex {
+			size += pointerTokenLen(prefix.text)
+		} else {
+			size += 1 + intLen(prefix.index)
+		}
+		prefix = prefix.parent
+	}
+	path := prefix.text[prefix.index:]
+	size += len(path)
 	b := make([]byte, size)
-	for l, end := n.loc, size; l != nil && l.parent != nil; l = l.parent {
-		if l.isName {
-			start := end - pointerTokenLen(l.name)
-			mustFill(appendPointerToken(b[start:start:end], l.name), end-start)
+	end := size - len(suffix)
+	copy(b[end:], suffix)
+	start := end - firstSize
+	if loc.index == locNameIndex {
+		mustFill(appendPointerToken(b[start:start:end], loc.text), firstSize)
+	} else {
+		b[start] = '/'
+		writeInt(b[start+1:end], loc.index)
+	}
+	end = start
+	for l := loc.parent; l.parent != nil; l = l.parent {
+		if l.index == locNameIndex {
+			size := pointerTokenLen(l.text)
+			start := end - size
+			mustFill(appendPointerToken(b[start:start:end], l.text), size)
 			end = start
 		} else {
 			start := end - 1 - intLen(l.index)
@@ -253,7 +391,8 @@ func (n Node) Pointer() jsontext.Pointer {
 			end = start
 		}
 	}
-	return jsontext.Pointer(b)
+	copy(b, path)
+	return string(b)
 }
 
 // intLen returns the number of decimal digits of a non-negative index.
@@ -284,42 +423,30 @@ func writeInt(dst []byte, i int) {
 	}
 }
 
-// needsNormalizedEscape reports whether name has a byte that a Normalized Path
-// must escape: a control character, a single quote or a backslash.
-//
-// Scanning bytes is the same as scanning runes here: the bytes of a multi-byte
-// rune are all >= 0x80, so a rune that needs an escape is always written as the
-// single ASCII byte this finds. Invalid UTF-8 is copied as it is either way.
-func needsNormalizedEscape(name string) bool {
+// normalizedEscapeIndex returns the first byte that needs escaping, or len(name).
+func normalizedEscapeIndex(name string) int {
 	for i := 0; i < len(name); i++ {
 		if c := name[i]; c < 0x20 || c == '\'' || c == '\\' {
-			return true
+			return i
 		}
 	}
-	return false
+	return len(name)
 }
 
 // normalizedNameLen returns the number of bytes appendNormalizedName writes
-// for name. The two functions must agree.
+// for name. Only ASCII bytes need escaping; all other bytes are copied as is.
 func normalizedNameLen(name string) int {
-	// Most member names are plain ASCII with nothing to escape.
-	if !needsNormalizedEscape(name) {
-		return 4 + len(name) // [' ']
-	}
-	n := 4 // [' ']
-	for i := 0; i < len(name); {
-		r, size := utf8.DecodeRuneInString(name[i:])
-		switch r {
-		case '\b', '\f', '\n', '\r', '\t', '\'', '\\':
-			n += 2
-		default:
-			if r < 0x20 {
-				n += 6 // \u00XX
-			} else {
-				n += size
+	n := 4 + len(name) // [' ']
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c < 0x20 || c == '\'' || c == '\\' {
+			switch c {
+			case '\b', '\f', '\n', '\r', '\t', '\'', '\\':
+				n++
+			default:
+				n += 5 // \u00XX replaces one byte with six
 			}
 		}
-		i += size
 	}
 	return n
 }
@@ -379,13 +506,14 @@ func appendPointerToken(b []byte, name string) []byte {
 func appendNormalizedName(b []byte, name string) []byte {
 	const hex = "0123456789abcdef"
 	b = append(b, '[', '\'')
-	if !needsNormalizedEscape(name) {
-		b = append(b, name...)
-		return append(b, '\'', ']')
-	}
-	for i := 0; i < len(name); {
-		r, size := utf8.DecodeRuneInString(name[i:])
-		switch r {
+	start := 0
+	for i := normalizedEscapeIndex(name); i < len(name); i++ {
+		c := name[i]
+		if c >= 0x20 && c != '\'' && c != '\\' {
+			continue
+		}
+		b = append(b, name[start:i]...)
+		switch c {
 		case '\b':
 			b = append(b, '\\', 'b')
 		case '\f':
@@ -401,13 +529,10 @@ func appendNormalizedName(b []byte, name string) []byte {
 		case '\\':
 			b = append(b, '\\', '\\')
 		default:
-			if r < 0x20 {
-				b = append(b, '\\', 'u', '0', '0', hex[r>>4], hex[r&0xF])
-			} else {
-				b = append(b, name[i:i+size]...)
-			}
+			b = append(b, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xF])
 		}
-		i += size
+		start = i + 1
 	}
+	b = append(b, name[start:]...)
 	return append(b, '\'', ']')
 }

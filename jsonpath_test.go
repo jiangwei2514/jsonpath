@@ -180,15 +180,18 @@ func TestLocations(t *testing.T) {
 // reference for Node.NormalizedPath and Node.Pointer, which fill the buffer
 // backwards to avoid the intermediate slice of steps.
 func referencePath(l *location) string {
+	if l == nil {
+		return ""
+	}
 	var steps []*location
-	for ; l != nil && l.parent != nil; l = l.parent {
+	for ; l.parent != nil; l = l.parent {
 		steps = append(steps, l)
 	}
 	slices.Reverse(steps)
-	b := []byte{'$'}
+	b := []byte(l.text[:l.index])
 	for _, s := range steps {
-		if s.isName {
-			b = appendNormalizedName(b, s.name)
+		if s.index == locNameIndex {
+			b = appendNormalizedName(b, s.text)
 		} else {
 			b = append(b, '[')
 			b = strconv.AppendInt(b, int64(s.index), 10)
@@ -199,20 +202,133 @@ func referencePath(l *location) string {
 }
 
 func referencePointer(l *location) jsontext.Pointer {
+	if l == nil {
+		return ""
+	}
 	var steps []*location
-	for ; l != nil && l.parent != nil; l = l.parent {
+	for ; l.parent != nil; l = l.parent {
 		steps = append(steps, l)
 	}
 	slices.Reverse(steps)
-	var p jsontext.Pointer
+	p := jsontext.Pointer(l.text[l.index:])
 	for _, s := range steps {
-		if s.isName {
-			p = p.AppendToken(s.name)
+		if s.index == locNameIndex {
+			p = p.AppendToken(s.text)
 		} else {
 			p = p.AppendToken(strconv.Itoa(s.index))
 		}
 	}
 	return p
+}
+
+func TestLocationTracking(t *testing.T) {
+	var a locArena
+	var untracked *location
+	if untracked.child(nil, "") != nil || untracked.elem(nil, 0) != nil {
+		t.Fatal("untracked parent created a location")
+	}
+	for _, tt := range []struct {
+		loc           *location
+		path, pointer string
+	}{
+		{nil, "", ""},
+		{rootLocation, "$", ""},
+		{rootLocation.child(&a, ""), "$['']", "/"},
+		{rootLocation.elem(&a, 0), "$[0]", "/0"},
+		{rootLocation.elem(&a, math.MaxInt), "$[" + strconv.Itoa(math.MaxInt) + "]", "/" + strconv.Itoa(math.MaxInt)},
+	} {
+		n := Node{loc: tt.loc}
+		if got := n.NormalizedPath(); got != tt.path {
+			t.Errorf("NormalizedPath = %q, want %q", got, tt.path)
+		}
+		if got := string(n.Pointer()); got != tt.pointer {
+			t.Errorf("Pointer = %q, want %q", got, tt.pointer)
+		}
+	}
+}
+
+func TestLocationConcurrent(t *testing.T) {
+	elems := make([]*Value, 500)
+	for i := range elems {
+		elems[i] = Object(Member{"b", Int(int64(i))})
+	}
+	doc := Object(Member{"a'~/", Array(elems...)})
+	p := MustParse(`$['a\'~/'][*].b`)
+	retained := mustNodes(p.Nodes(FromValue(doc)).Collect())
+	if len(retained) != len(elems) {
+		t.Fatalf("got %d nodes, want %d", len(retained), len(elems))
+	}
+	runtime.GC()
+	check := func(t *testing.T, nodes []Node) {
+		t.Helper()
+		if len(nodes) != len(elems) {
+			t.Fatalf("got %d nodes, want %d", len(nodes), len(elems))
+		}
+		for i, n := range nodes {
+			wantPath := fmt.Sprintf(`$['a\'~/'][%d]['b']`, i)
+			wantPointer := jsontext.Pointer(fmt.Sprintf("/a'~0~1/%d/b", i))
+			if path, pointer := n.NormalizedPath(), n.Pointer(); path != wantPath || pointer != wantPointer {
+				t.Fatalf("location[%d] = (%q, %q), want (%q, %q)", i, path, pointer, wantPath, wantPointer)
+			}
+		}
+	}
+	for i := range 8 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			for range 10 {
+				check(t, mustNodes(p.Nodes(FromValue(doc)).Collect()))
+				check(t, retained)
+			}
+		})
+	}
+}
+
+func TestLocationTokens(t *testing.T) {
+	names := []string{"", "héllo", "𝄞", "a\xe2\x82\xffb", "\xed\xa0\x80", strings.Repeat("it's~/\n𝄞", 32)}
+	for i := range 256 {
+		names = append(names, string([]byte{byte(i)}), string([]byte{0xe2, byte(i), 0xac}))
+	}
+	for _, name := range names {
+		got := appendPointerToken(nil, name)
+		want := jsontext.Pointer("").AppendToken(name)
+		if string(got) != string(want) || len(got) != pointerTokenLen(name) {
+			t.Errorf("Pointer token(%q) = %q (%d), want %q (%d)", name, got, pointerTokenLen(name), want, len(want))
+		}
+		if got := appendNormalizedName(nil, name); len(got) != normalizedNameLen(name) {
+			t.Errorf("Normalized name(%q) has length %d, want %d", name, len(got), normalizedNameLen(name))
+		}
+	}
+}
+
+func TestPathBufferFallback(t *testing.T) {
+	var arena locArena
+	locs := []*location{nil, rootLocation, MustParse(`$.a[0]`).q.staticLoc}
+	names := []string{"", "a", "it's~/\n𝄞", "a\xffb", strings.Repeat("member", 64), strings.Repeat("\\'\x00", 200)}
+	for _, name := range names {
+		locs = append(locs, rootLocation.child(&arena, name).elem(&arena, 123456789))
+	}
+	deep := MustParse("$" + strings.Repeat(".a", 100) + ".*").q.prefixLoc
+	for i := range 300 {
+		deep = deep.child(&arena, names[i%len(names)]).elem(&arena, i)
+		if i%20 == 0 {
+			locs = append(locs, deep)
+		}
+	}
+	for _, loc := range locs {
+		n := Node{loc: loc}
+		if got, want := n.NormalizedPath(), referencePath(loc); got != want {
+			t.Fatalf("NormalizedPath = %q, want %q", got, want)
+		}
+		if got, want := n.Pointer(), referencePointer(loc); got != want {
+			t.Fatalf("Pointer = %q, want %q", got, want)
+		}
+		if allocs := testing.AllocsPerRun(10, func() {
+			_ = n.NormalizedPath()
+			_ = n.Pointer()
+		}); allocs > 4 {
+			t.Fatalf("formatting allocated %v times, want at most 4", allocs)
+		}
+	}
 }
 
 // TestStaticLocations checks the paths that the parser builds once (see
@@ -299,6 +415,13 @@ func TestPaths(t *testing.T) {
 		"", "a", "a b", "it's", `a\b`, `a"b`, "a\tb", "a\nb", "a\rb", "a\bb", "a\fb",
 		"a\x00b", "a\x1fb", "~", "/", "~/", "a~b/c", "héllo", "日本語", "𝄞",
 		"\ufffd", "a\ufffdb", "\u0378", "\U0010ffff",
+		strings.Repeat("member", 64), strings.Repeat("it's~/\n𝄞", 32),
+	}
+	for i := range 0x20 {
+		names = append(names, "a"+string(rune(i))+"𝄞~/'\\z")
+	}
+	for _, size := range []int{pathBufferSize - 5, pathBufferSize - 4, pathBufferSize - 1, pathBufferSize} {
+		names = append(names, strings.Repeat("a", size))
 	}
 	for _, name := range names {
 		root := Object(Member{name, newInt(1)})

@@ -274,6 +274,50 @@ func BenchmarkPaths(b *testing.B) {
 	})
 }
 
+func BenchmarkPathShapes(b *testing.B) {
+	longName := strings.Repeat("member", 64)
+	for _, tt := range []struct {
+		name, key, query string
+		depth            int
+		arrays           bool
+	}{
+		{"Short", "id", `$.a.*`, 1, false},
+		{"DeepPrefix", "id", "$" + strings.Repeat(".a", 32) + ".*", 32, false},
+		{"DeepDynamic", "id", `$..id`, 32, false},
+		{"LongPlain", longName, `$.*`, 0, false},
+		{"LongEscaped", strings.Repeat("it's~/\n𝄞", 32), `$.*`, 0, false},
+		{"DeepLongPlain", longName, "$.." + string(appendNormalizedName(nil, longName)), 32, false},
+		{"VeryDeep", "id", `$..id`, 256, false},
+		{"DeepArrays", "id", `$..id`, 32, true},
+	} {
+		doc := Object(Member{tt.key, Int(1)})
+		for range tt.depth {
+			if tt.arrays {
+				doc = Object(Member{"a", Array(doc)})
+			} else {
+				doc = Object(Member{"a", doc})
+			}
+		}
+		nodes := mustNodes(MustParse(tt.query).Nodes(FromValue(doc)).Collect())
+		if len(nodes) != 1 {
+			b.Fatalf("%s: got %d nodes, want 1", tt.name, len(nodes))
+		}
+		n := nodes[0]
+		b.Run(tt.name+"/NormalizedPath", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = n.NormalizedPath()
+			}
+		})
+		b.Run(tt.name+"/Pointer", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = n.Pointer()
+			}
+		})
+	}
+}
+
 // BenchmarkGet measures member lookup on objects of different widths, which
 // decides where object.lookupIndex should start building an index.
 func BenchmarkGet(b *testing.B) {
