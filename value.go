@@ -1100,6 +1100,16 @@ const nameCacheSize = 64
 // never share a slab, so keeping one of them does not keep the others alive.
 func (d *valueDecoder) decode(dec *jsontext.Decoder) (*Value, error) {
 	d.reset()
+	if k := dec.PeekKind(); k == jsontext.KindString || k == jsontext.KindNumber {
+		raw, err := dec.ReadValue()
+		if err != nil {
+			return nil, err
+		}
+		if k == jsontext.KindString {
+			raw = d.unquote(raw, true)
+		}
+		return standaloneText(k, raw)
+	}
 	return d.value(dec)
 }
 
@@ -1417,6 +1427,36 @@ func (d *valueDecoder) leafText(kind jsontext.Kind, b []byte) (*Value, error) {
 	return v, nil
 }
 
+// standaloneText keeps a small leaf and its copied text in one allocation.
+// Unlike a slab, the block contains no sibling leaves that a result can retain.
+func standaloneText(kind jsontext.Kind, text []byte) (*Value, error) {
+	if !fitsLen(len(text)) {
+		return nil, errValueTooLong
+	}
+	var v *Value
+	switch n := len(text); {
+	case n <= 8:
+		v = newBlock[[8]byte](kind, text)
+	case n <= 16:
+		v = newBlock[[16]byte](kind, text)
+	case n <= 32:
+		v = newBlock[[32]byte](kind, text)
+	case n <= 64:
+		v = newBlock[[64]byte](kind, text)
+	default:
+		s := string(text)
+		v = &Value{kind: kind, l: uint32(n), p: unsafe.Pointer(unsafe.StringData(s))}
+	}
+	if kind == jsontext.KindNumber {
+		f, ok := numberValue(v.str())
+		if !ok {
+			return nil, ErrNumberOutOfRange
+		}
+		v.f = f
+	}
+	return v, nil
+}
+
 // stageSize is the number of entries of a container that stage holds on the
 // stack. It is the size of the largest block, see block.
 const stageSize = 8
@@ -1537,7 +1577,7 @@ func objectOf(members []Member) *Value {
 	return v
 }
 
-// block is an array or object Value allocated together with its entries,
+// block is a Value allocated together with its entries or standalone leaf text,
 // whose backing array A holds up to a few of them. Most containers of a
 // document are small, and allocating each of them in one piece instead of two
 // saves the allocations and lets the garbage collector scan one object instead
@@ -1549,9 +1589,9 @@ type block[A any] struct {
 	e A
 }
 
-// newBlock returns an array or object Value, of the given kind, of a copy of
-// entries, which must be *Value elements for an array or Members for an
-// object, and fit in A.
+// newBlock returns a Value of the given kind and a copy of entries, which
+// must be *Value elements for an array, Members for an object, or text bytes
+// for a string or number, and fit in A.
 //
 // The entries are copied one by one: copy calls typedslicecopy, whose cost is
 // significant for the few entries of a block.

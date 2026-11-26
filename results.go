@@ -362,7 +362,7 @@ func (r Results[T]) run(yield func(T) bool, retain, complete bool) error {
 		case sourceReader:
 			return nil
 		case sourceDecoder:
-			err := skipToDepth(dec, depth)
+			err := skipToDepth(dec, depth, false)
 			if complete {
 				return documentError(err)
 			}
@@ -371,7 +371,7 @@ func (r Results[T]) run(yield func(T) bool, retain, complete bool) error {
 			if !complete {
 				return nil
 			}
-			if err := skipToDepth(dec, depth); err != nil {
+			if err := skipToDepth(dec, depth, true); err != nil {
 				return documentError(err)
 			}
 		}

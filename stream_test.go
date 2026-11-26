@@ -977,6 +977,273 @@ func TestStreamDirect(t *testing.T) {
 	}
 }
 
+func TestBufferedStopValidation(t *testing.T) {
+	for _, doc := range []string{
+		`{"a":[{"v":1},{"v":2}],"b":{"c":[3,4]}}`,
+		`{"a":[{"v":1},{"v":1e10000}],"b":0}`,
+		`{"a":[{"v":1},{"v":2,"v":3}],"b":0}`,
+		"{\"a\":[{\"v\":1},{\"v\":\"\xff\"}]}",
+		`{"a":[{"v":1},{"v":2}]`,
+	} {
+		run := func(buffered bool) (*jsontext.Decoder, error) {
+			dec := newBufferedDecoder([]byte(doc+" 99"), nil)
+			for range 3 {
+				if _, err := dec.ReadToken(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := dec.ReadValue(); err != nil {
+				t.Fatal(err)
+			}
+			return dec, skipToDepth(dec, 0, buffered)
+		}
+		legacy, wantErr := run(false)
+		fast, gotErr := run(true)
+		if (wantErr == nil) != (gotErr == nil) {
+			t.Fatalf("%s: token error=%v, byte error=%v", doc, wantErr, gotErr)
+		}
+		if gotErr != nil {
+			var want, got *jsontext.SyntacticError
+			if errors.As(wantErr, &want) != errors.As(gotErr, &got) {
+				t.Fatalf("error types differ: %v, %v", wantErr, gotErr)
+			}
+			if want != nil && (want.ByteOffset != got.ByteOffset || want.JSONPointer != got.JSONPointer) {
+				t.Fatalf("error locations differ: %v, %v", wantErr, gotErr)
+			}
+			if errors.Is(wantErr, jsontext.ErrDuplicateName) != errors.Is(gotErr, jsontext.ErrDuplicateName) {
+				t.Fatalf("duplicate errors differ: %v, %v", wantErr, gotErr)
+			}
+			continue
+		}
+		if legacy.InputOffset() != fast.InputOffset() {
+			t.Fatalf("offsets differ: %d, %d", legacy.InputOffset(), fast.InputOffset())
+		}
+		if next, err := fast.ReadValue(); err != nil || string(next) != "99" {
+			t.Fatalf("next value=%s, error=%v", next, err)
+		}
+	}
+}
+
+func TestStreamIndexedSelectors(t *testing.T) {
+	var elems []*Value
+	var members []Member
+	for i := range 12 {
+		v := Object(Member{"v", Int(int64(i))})
+		elems = append(elems, v)
+		members = append(members, Member{fmt.Sprintf("k%d", i), v})
+	}
+	members = append(members, Member{"k1", Object(Member{"v", Int(999)})})
+	for _, root := range []*Value{Array(elems...), Object(members...)} {
+		data := root.AppendJSON(nil)
+		for _, n := range []int{8, 16, 17, 64} {
+			names, indexes, mixed := []string{`'missing'`}, []string{"99"}, []string{`'missing'`, "99"}
+			for i := range n {
+				name := fmt.Sprintf("'k%d'", (n-i)%12)
+				index := fmt.Sprint((n - i) % 12)
+				if i%3 == 0 {
+					index = "-1"
+				}
+				names = append(names, name)
+				indexes = append(indexes, index)
+				mixed = append(mixed, name, index)
+			}
+			for _, keys := range [][]string{names, indexes, mixed} {
+				p := MustParse("$[" + strings.Join(keys, ",") + "].v")
+				fallback := *p
+				fallback.streamPlans = slices.Clone(p.streamPlans)
+				for i := range fallback.streamPlans {
+					fallback.streamPlans[i].nameKeys = nil
+					fallback.streamPlans[i].indexKeys = nil
+				}
+				for _, input := range []string{"JSON", "Reader", "Decoder"} {
+					source := func() Source {
+						switch input {
+						case "Reader":
+							return FromReader(iotest.OneByteReader(bytes.NewReader(data)), jsontext.AllowDuplicateNames(true))
+						case "Decoder":
+							return FromDecoder(jsontext.NewDecoder(bytes.NewReader(data), jsontext.AllowDuplicateNames(true)))
+						default:
+							return FromJSON(data, jsontext.AllowDuplicateNames(true))
+						}
+					}
+					want, err := fallback.Nodes(source()).Collect()
+					if err != nil {
+						t.Fatal(err)
+					}
+					got, err := p.Nodes(source()).Collect()
+					if err != nil || !Array(nodeValues(got)...).Equal(Array(nodeValues(want)...)) || !slices.Equal(nodePaths(got), nodePaths(want)) {
+						t.Fatalf("%s: indexed nodes differ from linear nodes", input)
+					}
+					vals, err := p.Values(source()).Collect()
+					if err != nil || !Array(vals...).Equal(Array(nodeValues(want)...)) {
+						t.Fatalf("%s: indexed values differ from linear values", input)
+					}
+					wantRaw, err := fallback.Raw(source()).Collect()
+					if err != nil {
+						t.Fatal(err)
+					}
+					gotRaw, err := p.Raw(source()).Collect()
+					if err != nil || !slices.EqualFunc(gotRaw, wantRaw, func(a, b jsontext.Value) bool { return bytes.Equal(a, b) }) {
+						t.Fatalf("%s: indexed raw differs from linear raw", input)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestStreamSimpleFilter(t *testing.T) {
+	docs := []string{
+		`[{"id":0,"v":0},{"id":1,"v":null},{"id":2},{"id":3,"v":"a"},{"id":4,"v":[1,2]},{"id":5,"v":{"a":2}},7,null]`,
+		`{"a":{"id":0,"v":1},"b":{"id":1,"v":null},"c":{"id":2},"d":7}`,
+		`[{"id":0,"v":1,"v":2},{"id":1,"v":null},{"id":2,"v":false}]`,
+		"[{\"id\":0,\"v\":\"\xff\"},{\"id\":1,\"v\":\"a\"}]",
+	}
+	filters := []string{`@.v`, `!@.v`, `@.v == 0`, `@.v != null`, `@.v < 2`, `@.v <= null`, `0 > @.v`, `0 >= @.v`, `@.v == 'a'`, `@.v[0] == 1`, `@.v[-1] > 1`, `@.v.a == 2`, `@.missing == null`, `@.v == @.id`, `@.v || @.id`}
+	opts := []jsontext.Options{jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true)}
+	for _, doc := range docs {
+		for _, filter := range filters {
+			for _, tail := range []string{"", `.id`, `.v[0]`, `..id`} {
+				query := `$[?` + filter + `]` + tail
+				p := MustParse(query)
+				fallback := *p
+				fallback.streamPlans = slices.Clone(p.streamPlans)
+				for i := range fallback.streamPlans {
+					fallback.streamPlans[i].simple = nil
+				}
+				for _, reader := range []bool{false, true} {
+					source := func() Source {
+						if reader {
+							return FromReader(iotest.OneByteReader(strings.NewReader(doc)), opts...)
+						}
+						return FromJSON([]byte(doc), opts...)
+					}
+					want, err := fallback.Nodes(source()).Collect()
+					if err != nil {
+						t.Fatal(err)
+					}
+					got, err := p.Nodes(source()).Collect()
+					if err != nil || !Array(nodeValues(got)...).Equal(Array(nodeValues(want)...)) || !slices.Equal(nodePaths(got), nodePaths(want)) {
+						t.Fatalf("Nodes(%s), Reader=%t: %v %q, %v; want %v %q", query, reader, Array(nodeValues(got)...), nodePaths(got), err, Array(nodeValues(want)...), nodePaths(want))
+					}
+					vals, err := p.Values(source()).Collect()
+					if err != nil || !Array(vals...).Equal(Array(nodeValues(want)...)) {
+						t.Fatalf("Values(%s), Reader=%t: %v, %v", query, reader, Array(vals...), err)
+					}
+					wantRaw, err := fallback.Raw(source()).Collect()
+					if err != nil {
+						t.Fatal(err)
+					}
+					gotRaw, err := p.Raw(source()).Collect()
+					if err != nil || !slices.EqualFunc(gotRaw, wantRaw, func(a, b jsontext.Value) bool { return bytes.Equal(a, b) }) {
+						t.Fatalf("Raw(%s), Reader=%t: %q, %v; want %q", query, reader, gotRaw, err, wantRaw)
+					}
+				}
+			}
+		}
+	}
+	for _, doc := range []string{`[{"v":1,"v":1e10000,"id":0}]`, `[1e10000]`, `[{"v":0,"id":1e10000}]`} {
+		for _, query := range []string{`$[?@.v == 1]`, `$[?@.v == 1].id`} {
+			for _, reader := range []bool{false, true} {
+				src := FromJSON([]byte(doc), opts...)
+				if reader {
+					src = FromReader(strings.NewReader(doc), opts...)
+				}
+				_, err := MustParse(query).Values(src).Collect()
+				if !errors.Is(err, ErrNumberOutOfRange) {
+					t.Fatalf("%s on %s, Reader=%t: %v", query, doc, reader, err)
+				}
+			}
+		}
+	}
+}
+
+func TestStreamStandaloneLeaves(t *testing.T) {
+	texts := []string{`0`, `-0`, `1.50E1`, `9007199254740993`, `"\u00e9\/\n"`, `""`}
+	for _, n := range []int{1, 8, 9, 16, 17, 32, 33, 64, 65, 4097} {
+		text, err := json.Marshal(strings.Repeat("x", n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		texts = append(texts, string(text))
+	}
+	data := []byte("[" + strings.Join(texts, ",") + "]")
+	want, err := ParseJSON(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals, err := MustParse(`$[*]`).Values(FromReader(iotest.OneByteReader(bytes.NewReader(data)))).Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(data)
+	if !Array(vals...).Equal(want) {
+		t.Fatalf("retained leaves = %v; want %v", Array(vals...), want)
+	}
+	for i, v := range vals {
+		if !bytes.Equal(v.AppendJSON(nil), want.Elems()[i].AppendJSON(nil)) {
+			t.Fatalf("leaf %d changed its encoding", i)
+		}
+	}
+}
+
+func TestStreamKeptTail(t *testing.T) {
+	docs := []string{
+		`[{"v":{"s":"\u00e9","a":[0,{"s":"x\/y"}]}},{"v":null},{"v":{"s":"last","a":[1,2]}}]`,
+		`{"a":{"v":{"s":"\u00e9"}},"z":{"v":{"s":"last"}}}`,
+		`[{"v":{"s":"first","s":"second"}},{"v":{"s":"last"}}]`,
+		"[{\"v\":{\"s\":\"first\"}},{\"v\":{\"s\":\"\xff\"}}]",
+	}
+	opts := []jsontext.Options{jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true)}
+	for _, doc := range docs {
+		for _, head := range []string{`$[-1]`, `$[-4:]`, `$[:-1]`, `$[:-1:2]`, `$[2,0,2]`, `$[-1,0,-1]`, `$['z','a','z']`} {
+			for _, tail := range []string{`.v.s`, `.v.a[1]`, `.v.missing`, `.v..s`} {
+				query := head + tail
+				p := MustParse(query)
+				fallback := *p
+				fallback.streamPlans = slices.Clone(p.streamPlans)
+				for i := range fallback.streamPlans {
+					fallback.streamPlans[i].direct = false
+				}
+				src := FromJSON([]byte(doc), opts...)
+				want, err := fallback.Nodes(src).Collect()
+				if err != nil {
+					t.Fatalf("fallback Nodes(%s): %v", query, err)
+				}
+				got, err := p.Nodes(src).Collect()
+				if err != nil || !Array(nodeValues(got)...).Equal(Array(nodeValues(want)...)) || !slices.Equal(nodePaths(got), nodePaths(want)) {
+					t.Fatalf("Nodes(%s): %v %q, %v; want %v %q", query, Array(nodeValues(got)...), nodePaths(got), err, Array(nodeValues(want)...), nodePaths(want))
+				}
+				vals, err := p.Values(src).Collect()
+				if err != nil || !Array(vals...).Equal(Array(nodeValues(want)...)) {
+					t.Fatalf("Values(%s): %v, %v", query, Array(vals...), err)
+				}
+				wantRaw, err := fallback.Raw(src).Collect()
+				if err != nil {
+					t.Fatalf("fallback Raw(%s): %v", query, err)
+				}
+				gotRaw, err := p.Raw(src).Collect()
+				if err != nil || !slices.EqualFunc(gotRaw, wantRaw, func(a, b jsontext.Value) bool { return bytes.Equal(a, b) }) {
+					t.Fatalf("Raw(%s): %q, %v; want %q", query, gotRaw, err, wantRaw)
+				}
+				if len(got) > 0 {
+					var first Node
+					for n, err := range p.Nodes(src).All() {
+						if err != nil {
+							t.Fatal(err)
+						}
+						first = n
+						break
+					}
+					if !first.Value.Equal(got[0].Value) || first.NormalizedPath() != got[0].NormalizedPath() {
+						t.Fatalf("All(%s) stopped at %v", query, first)
+					}
+				}
+			}
+		}
+	}
+}
+
 // TestStreamDuplicateNames checks that, with duplicate names allowed, several
 // name selectors select the first member with each name, like Value.Get.
 func TestStreamDuplicateNames(t *testing.T) {
@@ -1429,6 +1696,226 @@ func TestStreamDifferential(t *testing.T) {
 	}
 }
 
+func BenchmarkStreamKeys(b *testing.B) {
+	var obj, arr strings.Builder
+	obj.WriteByte('{')
+	for i := range 10000 {
+		if i > 0 {
+			obj.WriteByte(',')
+		}
+		fmt.Fprintf(&obj, `"k%d":%d`, i, i)
+	}
+	obj.WriteByte('}')
+	arr.WriteByte('[')
+	for i := range 20000 {
+		if i > 0 {
+			arr.WriteByte(',')
+		}
+		fmt.Fprint(&arr, i)
+	}
+	arr.WriteByte(']')
+	names, indexes, mixed := []string{`'missing'`}, []string{"20001"}, []string{"-1"}
+	for i := range 128 {
+		names = append(names, fmt.Sprintf("'k%d'", i))
+		indexes = append(indexes, fmt.Sprint(i))
+		mixed = append(mixed, fmt.Sprint(i))
+	}
+	for _, tt := range []struct {
+		name, query string
+		data        []byte
+	}{
+		{"Names", "$[" + strings.Join(names, ",") + "]", []byte(obj.String())},
+		{"Indexes", "$[" + strings.Join(indexes, ",") + "]", []byte(arr.String())},
+		{"Mixed", "$[" + strings.Join(mixed, ",") + "]", []byte(arr.String())},
+	} {
+		indexed := MustParse(tt.query)
+		linear := *indexed
+		linear.streamPlans = slices.Clone(indexed.streamPlans)
+		for i := range linear.streamPlans {
+			linear.streamPlans[i].nameKeys = nil
+			linear.streamPlans[i].indexKeys = nil
+		}
+		for _, v := range []struct {
+			name string
+			p    *Path
+		}{{"indexed", indexed}, {"linear", &linear}} {
+			b.Run(tt.name+"/"+v.name, func(b *testing.B) {
+				b.SetBytes(int64(len(tt.data)))
+				b.ReportAllocs()
+				for b.Loop() {
+					for _, err := range v.p.Values(FromReader(bytes.NewReader(tt.data))).All() {
+						if err != nil {
+							b.Fatal(err)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkBufferedStop(b *testing.B) {
+	data := largeDocument(20000)
+	for _, tt := range []struct {
+		name, query string
+	}{{"Name", `$.skip[*].name`}, {"Items", `$.items[*].id`}} {
+		p := MustParse(tt.query)
+		for _, buffered := range []bool{false, true} {
+			name := "tokens"
+			if buffered {
+				name = "bytes"
+			}
+			b.Run(tt.name+"/"+name, func(b *testing.B) {
+				b.SetBytes(int64(len(data)))
+				b.ReportAllocs()
+				for b.Loop() {
+					dec := newBufferedDecoder(data, nil)
+					s := p.newStreamer(dec, nil, func(*Value, error) bool { return false })
+					s.buffered, s.vd.buffered, s.input = true, true, data
+					if s.run() || !s.stopped || s.err != nil {
+						b.Fatalf("stop=%t, error=%v", s.stopped, s.err)
+					}
+					if err := skipToDepth(dec, 0, buffered); err != nil {
+						b.Fatal(err)
+					}
+					if err := expectEOF(dec); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkJSONTerminals(b *testing.B) {
+	data := largeDocument(20000)
+	for _, tt := range []struct {
+		name, query string
+	}{
+		{"Name", `$.skip[*].name`},
+		{"Items", `$.items[*].id`},
+	} {
+		p := MustParse(tt.query)
+		for _, one := range []bool{false, true} {
+			name := "First"
+			if one {
+				name = "One"
+			}
+			b.Run(tt.name+"/"+name, func(b *testing.B) {
+				b.SetBytes(int64(len(data)))
+				b.ReportAllocs()
+				for b.Loop() {
+					results := p.Values(FromJSON(data))
+					if one {
+						if _, err := results.One(); err != ErrMultipleMatches {
+							b.Fatal(err)
+						}
+					} else if _, ok, err := results.First(); err != nil || !ok {
+						b.Fatalf("First: %t, %v", ok, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkStreamFilter(b *testing.B) {
+	data := largeDocument(20000)
+	for _, tt := range []struct {
+		name, query string
+		raw         bool
+	}{
+		{"Projection", `$.items[?@.price == 99].id`, false},
+		{"Wide", `$.skip[?@.id < 10000].name`, false},
+		{"Raw", `$.items[?@.price < 50]`, true},
+		{"Compound", `$.items[?@.price == 99 && @.id >= 0].id`, false},
+	} {
+		compiled := MustParse(tt.query)
+		generic := *compiled
+		generic.streamPlans = slices.Clone(compiled.streamPlans)
+		for i := range generic.streamPlans {
+			generic.streamPlans[i].simple = nil
+		}
+		for _, buffered := range []bool{false, true} {
+			input := "Reader"
+			if buffered {
+				input = "JSON"
+			}
+			for _, v := range []struct {
+				name string
+				p    *Path
+			}{{"compiled", compiled}, {"generic", &generic}} {
+				b.Run(tt.name+"/"+input+"/"+v.name, func(b *testing.B) {
+					b.SetBytes(int64(len(data)))
+					b.ReportAllocs()
+					for b.Loop() {
+						src := FromJSON(data)
+						if !buffered {
+							src = FromReader(bytes.NewReader(data))
+						}
+						if tt.raw {
+							for _, err := range v.p.Raw(src).All() {
+								if err != nil {
+									b.Fatal(err)
+								}
+							}
+						} else {
+							for _, err := range v.p.Values(src).All() {
+								if err != nil {
+									b.Fatal(err)
+								}
+							}
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func BenchmarkStandaloneLeaves(b *testing.B) {
+	for _, tt := range []struct {
+		name, text string
+	}{
+		{"Number", `12345`},
+		{"String", `"short-string"`},
+	} {
+		data := []byte("[" + strings.Repeat(tt.text+",", 19999) + tt.text + "]")
+		for _, standalone := range []bool{false, true} {
+			name := "slab"
+			if standalone {
+				name = "standalone"
+			}
+			b.Run(tt.name+"/"+name, func(b *testing.B) {
+				b.SetBytes(int64(len(data)))
+				b.ReportAllocs()
+				for b.Loop() {
+					dec := jsontext.NewDecoder(bytes.NewReader(data))
+					if _, err := dec.ReadToken(); err != nil {
+						b.Fatal(err)
+					}
+					var d valueDecoder
+					for dec.PeekKind() != jsontext.KindEndArray {
+						var err error
+						if standalone {
+							_, err = d.decode(dec)
+						} else {
+							d.reset()
+							_, err = d.value(dec)
+						}
+						if err != nil {
+							b.Fatal(err)
+						}
+					}
+					if _, err := dec.ReadToken(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
 func BenchmarkParseJSON(b *testing.B) {
 	data := largeDocument(20000)
 	b.SetBytes(int64(len(data)))
@@ -1669,6 +2156,95 @@ func BenchmarkStreamQueryJSON(b *testing.B) {
 	}
 }
 
+// BenchmarkStreamKeptTail isolates keptIndex: every selected value is held for
+// selector order or an array bound, so no result uses the ordinary direct path.
+// Both variants scan the same input; full disables only the kept-tail plans.
+func BenchmarkStreamKeptTail(b *testing.B) {
+	var numbers, doc strings.Builder
+	for i := range 128 {
+		if i > 0 {
+			numbers.WriteByte(',')
+		}
+		fmt.Fprint(&numbers, i)
+	}
+	padding := strings.Repeat("x", 512)
+	doc.WriteByte('[')
+	for i := range 64 {
+		if i > 0 {
+			doc.WriteByte(',')
+		}
+		fmt.Fprintf(&doc, `{"values":[%s],"padding":%q,"meta":{"id":%d}}`, numbers.String(), padding, i)
+	}
+	doc.WriteByte(']')
+	data := []byte(doc.String())
+	root, err := ParseJSON(data)
+	if err != nil {
+		b.Fatal(err)
+	}
+	pending := []string{"1000"}
+	for i := 15; i >= 0; i-- {
+		pending = append(pending, fmt.Sprint(i))
+	}
+	pending = append(pending, "15", "0")
+	for _, tt := range []struct {
+		name, query string
+	}{
+		{"Pending", "$[" + strings.Join(pending, ",") + "].meta.id"},
+		{"NegativeIndex", `$[-1].meta.id`},
+		{"SliceStart", `$[-16:].meta.id`},
+		{"SliceEnd", `$[:-1].meta.id`},
+		{"Suffix", `$[-16:].meta..id`},
+	} {
+		tail := MustParse(tt.query)
+		if tail.streamPrefix <= 1 || !tail.streamPlans[1].direct {
+			b.Fatalf("%s has no kept tail", tt.query)
+		}
+		full := *tail
+		full.streamPlans = slices.Clone(tail.streamPlans)
+		for i := range full.streamPlans {
+			full.streamPlans[i].direct = false
+		}
+		want, err := tail.Nodes(FromValue(root)).Collect()
+		if err != nil || len(want) == 0 {
+			b.Fatalf("reference %s: %d results, %v", tt.query, len(want), err)
+		}
+		for _, v := range []struct {
+			name   string
+			p      *Path
+			resume int
+		}{{"tail", tail, tail.streamPrefix}, {"full", &full, 1}} {
+			s := streamer{buffered: true, segs: v.p.q.segments, plans: v.p.streamPlans, prefix: v.p.streamPrefix}
+			if next := s.keptIndex(1); next != v.resume {
+				b.Fatalf("%s/%s resumes at %d, want %d", tt.name, v.name, next, v.resume)
+			}
+			got, err := v.p.Nodes(FromJSON(data)).Collect()
+			if err != nil || !slices.EqualFunc(got, want, func(a, b Node) bool {
+				return a.Value.Equal(b.Value) && a.NormalizedPath() == b.NormalizedPath()
+			}) {
+				b.Fatalf("%s/%s changes results, order or locations: %v", tt.name, v.name, err)
+			}
+			b.Run(tt.name+"/Values/"+v.name, func(b *testing.B) {
+				b.SetBytes(int64(len(data)))
+				b.ReportAllocs()
+				for b.Loop() {
+					if got, err := v.p.Values(FromJSON(data)).Collect(); err != nil || len(got) != len(want) {
+						b.Fatalf("%d results, %v; want %d", len(got), err, len(want))
+					}
+				}
+			})
+			b.Run(tt.name+"/Nodes/"+v.name, func(b *testing.B) {
+				b.SetBytes(int64(len(data)))
+				b.ReportAllocs()
+				for b.Loop() {
+					if got, err := v.p.Nodes(FromJSON(data)).Collect(); err != nil || len(got) != len(want) {
+						b.Fatalf("%d results, %v; want %d", len(got), err, len(want))
+					}
+				}
+			})
+		}
+	}
+}
+
 // BenchmarkStreamDirect compares, on a buffered stream, a wildcard followed by
 // singular segments evaluated on the text of each child (direct) with the same
 // plan evaluated on the token stream (token).
@@ -1685,6 +2261,10 @@ func BenchmarkStreamDirect(b *testing.B) {
 		{"Slice", `$.skip[100:19000].name`},
 		{"SliceStep", `$.skip[::2].tags[1]`},
 		{"SliceNegEnd", `$.skip[:-1].name`},
+		{"SliceNegStart", `$.skip[-1000:].name`},
+		{"NegativeIndex", `$.skip[-1].tags[1]`},
+		{"Pending", `$.skip[1,0].tags[1]`},
+		{"WindowMissing", `$.skip[:-1].nothing`},
 		{"Indexes", `$.skip[1,5,9].name`},
 		{"One", `$.skip[5000].name`},
 		{"Root", `$.target`},

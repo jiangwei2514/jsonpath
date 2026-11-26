@@ -50,10 +50,10 @@ import (
 // stipulated; the children of an array are visited in array order, as those
 // sections require.
 //
-// A value that is kept for its turn in selector order, or selected from a
-// window, is decoded in full, and the segments after it are evaluated on it
-// in memory. It therefore costs its whole size even if the rest of the query
-// selects only a small part of it.
+// A buffered value kept in selector order or in a window can be followed by
+// a singular tail that is evaluated directly on its validated text; only the
+// selected descendant is decoded. Other kept values are decoded in full and
+// the remaining segments are evaluated on them in memory.
 //
 // [Path.Raw] yields the JSON text of the values.
 // A value that is a result when the stream reaches it, as input of the end of
@@ -86,6 +86,12 @@ type streamPlan struct {
 	mode    streamMode
 	names   []string // streamNames: the name selectors, in selector order
 	indexes []int64  // streamNames: the index selectors, in selector order
+	// Long selector lists map keys to chains in selector order. Heads and links
+	// store the selector index plus one, with zero marking the end of a chain.
+	nameKeys   map[string]int
+	nameLinks  []int
+	indexKeys  map[int64]int
+	indexLinks []int
 	// hold is the number of trailing array elements that must be kept before
 	// the length of the array is known: the largest -index over the index
 	// selectors, or the window a negative slice bound needs.
@@ -107,6 +113,116 @@ type streamPlan struct {
 	// markDirect. On a buffered stream the value is then read as text and the
 	// descendant the chain selects is found in it by bytes, see direct.
 	direct bool
+	simple *streamPredicate
+}
+
+// streamPredicate tests one named member without constructing its parent object.
+// Function calls and expressions that observe the whole candidate stay generic.
+type streamPredicate struct {
+	name    string
+	tail    []*segment
+	literal *Value
+	op      cmpOp
+	exists  bool
+	reverse bool
+	negate  bool
+}
+
+func simplePredicate(e logicalExpr) *streamPredicate {
+	var p *streamPredicate
+	var q *query
+	switch e := e.(type) {
+	case notExpr:
+		p = simplePredicate(e.x)
+		if p != nil {
+			p.negate = !p.negate
+		}
+		return p
+	case andExpr:
+		if len(e) == 1 {
+			return simplePredicate(e[0])
+		}
+		return nil
+	case orExpr:
+		if len(e) == 1 {
+			return simplePredicate(e[0])
+		}
+		return nil
+	case existsExpr:
+		if !e.singular {
+			return nil
+		}
+		q = e.q
+		p = &streamPredicate{exists: true}
+	case compareExpr:
+		if left, ok := e.left.(singularQueryExpr); ok {
+			if right, ok := e.right.(literalExpr); ok {
+				q = left.q
+				p = &streamPredicate{op: e.op, literal: right.v}
+			}
+		} else if left, ok := e.left.(literalExpr); ok {
+			if right, ok := e.right.(singularQueryExpr); ok {
+				q = right.q
+				p = &streamPredicate{op: e.op, literal: left.v, reverse: true}
+			}
+		}
+	}
+	if p == nil || !q.relative || len(q.segments) == 0 {
+		return nil
+	}
+	first := q.segments[0]
+	if first.descendant || len(first.selectors) != 1 {
+		return nil
+	}
+	name, ok := first.selectors[0].(*nameSelector)
+	if !ok {
+		return nil
+	}
+	p.name, p.tail = name.name, q.segments[1:]
+	return p
+}
+
+func (p *streamPredicate) test(v *Value) bool {
+	v = evalSegments(v, p.tail)
+	var ok bool
+	if p.exists {
+		ok = v != nil
+	} else {
+		l, r := v, p.literal
+		if p.reverse {
+			l, r = r, l
+		}
+		switch p.op {
+		case opEq:
+			ok = l.Equal(r)
+		case opNe:
+			ok = !l.Equal(r)
+		case opLt:
+			ok = less(l, r)
+		case opLe:
+			ok = lessEq(l, r)
+		case opGt:
+			ok = less(r, l)
+		case opGe:
+			ok = lessEq(r, l)
+		}
+	}
+	return ok != p.negate
+}
+
+const streamKeyThreshold = 16
+
+func compileStreamKeys[K comparable](keys []K) (map[K]int, []int) {
+	if len(keys) <= streamKeyThreshold {
+		return nil, nil
+	}
+	heads := make(map[K]int, len(keys))
+	links := make([]int, len(keys))
+	for k := len(keys) - 1; k >= 0; k-- {
+		links[k] = heads[keys[k]]
+		heads[keys[k]] = k + 1
+	}
+	return heads, links
 }
 
 // planFor returns the plan that evaluates s on the token stream, and reports
@@ -133,6 +249,8 @@ func planFor(s *segment, segs []*segment, i int) (streamPlan, bool) {
 				return streamPlan{}, false
 			}
 		}
+		p.nameKeys, p.nameLinks = compileStreamKeys(p.names)
+		p.indexKeys, p.indexLinks = compileStreamKeys(p.indexes)
 		return p, true
 	}
 	switch sel := s.selectors[0].(type) {
@@ -147,7 +265,7 @@ func planFor(s *segment, segs []*segment, i int) (streamPlan, bool) {
 	case wildcardSelector:
 		return streamPlan{mode: streamWildcard}, true
 	case *filterSelector:
-		p := streamPlan{mode: streamFilter, filter: sel, proj: projectableNames(sel, segs, i)}
+		p := streamPlan{mode: streamFilter, filter: sel, proj: projectableNames(sel, segs, i), simple: simplePredicate(sel.expr)}
 		if i+1 == len(segs) {
 			p.testProj = filterNames(sel)
 		}
@@ -227,14 +345,18 @@ func newBufferedDecoder(data []byte, opts []jsontext.Options) *jsontext.Decoder 
 
 // skipToDepth consumes the rest of the current value, after the consumer
 // stopped the iteration early, so that dec is positioned after it.
-func skipToDepth(dec *jsontext.Decoder, depth int) error {
+func skipToDepth(dec *jsontext.Decoder, depth int, buffered bool) error {
 	for dec.StackDepth() > depth {
 		var err error
 		switch dec.PeekKind() {
 		case jsontext.KindEndObject, jsontext.KindEndArray:
 			_, err = dec.ReadToken()
 		default:
-			err = dec.SkipValue()
+			if buffered {
+				_, err = dec.ReadValue()
+			} else {
+				err = dec.SkipValue()
+			}
 		}
 		if err != nil {
 			return err
@@ -408,6 +530,44 @@ func keepKey[K comparable](keys []K, b *streamBuf, key K, first int, st selState
 		if !b.sels[k].done && keys[k] == key {
 			b.sels[k] = st
 		}
+	}
+}
+
+func matchChain(links []int, b *streamBuf, head int) (first, n int) {
+	first = -1
+	for k := head; k != 0; k = links[k-1] {
+		at := k - 1
+		if at >= b.next && !b.sels[at].done {
+			if first < 0 {
+				first = at
+			}
+			n++
+		}
+	}
+	return first, n
+}
+
+func keepChain(links []int, b *streamBuf, head int, st selState) {
+	for k := head; k != 0; k = links[k-1] {
+		if !b.sels[k-1].done {
+			b.sels[k-1] = st
+		}
+	}
+}
+
+func (p *streamPlan) keepName(b *streamBuf, name string, first int, st selState) {
+	if p.nameKeys != nil {
+		keepChain(p.nameLinks, b, p.nameKeys[name], st)
+	} else {
+		keepKey(p.names, b, name, first, st)
+	}
+}
+
+func (p *streamPlan) keepIndex(b *streamBuf, index int64, first int, st selState) {
+	if p.indexKeys != nil {
+		keepChain(p.indexLinks, b, p.indexKeys[index], st)
+	} else {
+		keepKey(p.indexes, b, index, first, st)
 	}
 }
 
@@ -596,11 +756,12 @@ func (s *streamer) emit(v *Value, loc *location, i int) bool {
 // selector order (RFC 9535 Section 2.5.1.2); the ones that a later selector
 // matched stay in memory.
 func (s *streamer) emitPending(i int, b *streamBuf) bool {
+	next := s.keptIndex(i + 1)
 	for b.next < len(b.sels) && b.sels[b.next].done {
 		st := &b.sels[b.next]
 		if v := st.v; v != nil {
 			st.v = nil
-			if !s.emit(v, st.loc, i+1) {
+			if !s.emit(v, st.loc, next) {
 				return false
 			}
 		} else if raw := st.raw; raw != nil {
@@ -612,6 +773,25 @@ func (s *streamer) emitPending(i int, b *streamBuf) bool {
 		b.next++
 	}
 	return true
+}
+
+// keptIndex returns the resume segment index: the segment after any tail
+// evaluated while preparing a kept value, not the tail's length. i is the next
+// segment for the original, unprojected value.
+//
+// Returning s.prefix requires preparation to apply [i, s.prefix), keep only
+// its selected descendant, and advance the location through that same tail.
+// Emission must resume at s.prefix: a non-streamable suffix must still run;
+// s.prefix == len(s.segs) means the descendant is already a query result.
+//
+// Returning i keeps the original value and location, with evaluation starting
+// at i. This helper applies no selectors itself. Preparation and emission must
+// use the same decision, or the tail is skipped or evaluated twice.
+func (s *streamer) keptIndex(i int) int {
+	if s.buffered && i < s.prefix && s.plans[i].direct {
+		return s.prefix
+	}
+	return i
 }
 
 // decode reads the next value of the decoder, which goes on to be evaluated.
@@ -662,6 +842,13 @@ func (s *streamer) keepNext(i int, loc *location) (selState, error) {
 		}
 		return selState{done: true, raw: s.keepRaw(raw)}, nil
 	}
+	if s.keptIndex(i) != i {
+		raw, err := s.readRaw()
+		if err != nil {
+			return selState{}, err
+		}
+		return s.windowed(i, raw, loc)
+	}
 	v, err := s.decode()
 	if err != nil {
 		return selState{}, err
@@ -677,7 +864,19 @@ func (s *streamer) windowed(i int, raw []byte, loc *location) (selState, error) 
 	if s.final(i) {
 		return selState{done: true, raw: raw}, nil
 	}
-	v, err := s.vd.decodeText(raw)
+	var v *Value
+	var err error
+	if s.keptIndex(i) != i {
+		tail := s.plans[i:]
+		at, ok := s.vd.findTail(raw, tail)
+		if !ok {
+			return selState{done: true}, nil
+		}
+		v, _, err = s.vd.rawValue(raw, at)
+		loc = s.tailLoc(tail, loc)
+	} else {
+		v, err = s.vd.decodeText(raw)
+	}
 	if err != nil {
 		return selState{}, err
 	}
@@ -809,32 +1008,11 @@ func (s *streamer) direct(tail []streamPlan, loc *location) bool {
 	if err != nil {
 		return s.fail(err)
 	}
-	at := 0
-	for k := range tail {
-		p := &tail[k]
-		var ok bool
-		if p.names != nil {
-			if raw[at] != '{' {
-				return true
-			}
-			at, ok = s.vd.findMember(raw, at, p.names[0])
-		} else {
-			if raw[at] != '[' {
-				return true
-			}
-			at, ok = findElem(raw, at, p.indexes[0])
-		}
-		if !ok {
-			return true
-		}
+	at, ok := s.vd.findTail(raw, tail)
+	if !ok {
+		return true
 	}
-	for k := range tail {
-		if p := &tail[k]; p.names != nil {
-			loc = loc.child(&s.locs, p.names[0])
-		} else {
-			loc = loc.elem(&s.locs, int(p.indexes[0]))
-		}
-	}
+	loc = s.tailLoc(tail, loc)
 	if s.final(len(s.plans)) {
 		// raw is valid only until the next read, so the text of the result is
 		// taken from the input, see readRaw.
@@ -847,6 +1025,44 @@ func (s *streamer) direct(tail []streamPlan, loc *location) bool {
 		return s.fail(err)
 	}
 	return s.emit(v, loc, len(s.plans))
+}
+
+// findTail locates the descendant selected by a singular tail in validated raw.
+func (d *valueDecoder) findTail(raw []byte, tail []streamPlan) (int, bool) {
+	at := 0
+	for k := range tail {
+		p := &tail[k]
+		var ok bool
+		if p.names != nil {
+			if raw[at] != '{' {
+				return 0, false
+			}
+			at, ok = d.findMember(raw, at, p.names[0])
+		} else {
+			if raw[at] != '[' {
+				return 0, false
+			}
+			at, ok = findElem(raw, at, p.indexes[0])
+		}
+		if !ok {
+			return 0, false
+		}
+	}
+	return at, true
+}
+
+func (s *streamer) tailLoc(tail []streamPlan, loc *location) *location {
+	if loc == nil {
+		return nil
+	}
+	for k := range tail {
+		if p := &tail[k]; p.names != nil {
+			loc = loc.child(&s.locs, p.names[0])
+		} else {
+			loc = loc.elem(&s.locs, int(p.indexes[0]))
+		}
+	}
+	return loc
 }
 
 // kind returns the kind of value that the singular plan p selects from.
@@ -896,6 +1112,7 @@ func (s *streamer) objectFilter(i int, p *streamPlan, loc *location) bool {
 	if !s.delim() {
 		return false
 	}
+	simple := s.simpleTail(i, p)
 	for s.dec.PeekKind() != jsontext.KindEndObject {
 		tok, err := s.dec.ReadToken()
 		if err != nil {
@@ -909,6 +1126,22 @@ func (s *streamer) objectFilter(i int, p *streamPlan, loc *location) bool {
 		}
 		if loc != nil {
 			s.name = append(s.name[:0], tok.String()...)
+		}
+		if simple && s.dec.PeekKind() == jsontext.KindBeginObject {
+			v, err := s.filteredTail(i, p)
+			if err != nil {
+				return s.fail(err)
+			}
+			if v != nil {
+				var cl *location
+				if loc != nil {
+					cl = loc.child(&s.locs, string(s.name))
+				}
+				if !s.emit(v, s.tailLoc(s.plans[i+1:], cl), s.prefix) {
+					return false
+				}
+			}
+			continue
 		}
 		v, err := s.candidate(p)
 		if err != nil {
@@ -935,9 +1168,20 @@ func (s *streamer) arrayFilter(i int, p *streamPlan, loc *location) bool {
 		return false
 	}
 	final := s.final(i + 1)
+	simple := s.simpleTail(i, p)
 	for j := 0; s.dec.PeekKind() != jsontext.KindEndArray; j++ {
 		if final {
 			if !s.filterRaw(p) {
+				return false
+			}
+			continue
+		}
+		if simple && s.dec.PeekKind() == jsontext.KindBeginObject {
+			v, err := s.filteredTail(i, p)
+			if err != nil {
+				return s.fail(err)
+			}
+			if v != nil && !s.emit(v, s.tailLoc(s.plans[i+1:], loc.elem(&s.locs, j)), s.prefix) {
 				return false
 			}
 			continue
@@ -953,6 +1197,87 @@ func (s *streamer) arrayFilter(i int, p *streamPlan, loc *location) bool {
 	return s.delim()
 }
 
+func (s *streamer) simpleTail(i int, p *streamPlan) bool {
+	return p.simple != nil && p.proj != nil && i+1 < s.prefix &&
+		s.plans[i+1].direct && s.plans[i+1].names != nil
+}
+
+func (s *streamer) filteredTail(i int, p *streamPlan) (*Value, error) {
+	tested, out, err := s.vd.filterFields(s.dec, p.simple.name, s.plans[i+1].names[0], s.buffered)
+	if err != nil || !p.simple.test(tested) {
+		return nil, err
+	}
+	return evalSegments(out, s.segs[i+2:s.prefix]), nil
+}
+
+// filterFields decodes the observable fields but not their parent object.
+// Repeated observable fields are still decoded for errors; only the first wins.
+func (d *valueDecoder) filterFields(dec *jsontext.Decoder, testName, outName string, buffered bool) (*Value, *Value, error) {
+	if buffered {
+		raw, err := dec.ReadValue()
+		if err != nil {
+			return nil, nil, err
+		}
+		return d.rawFilterFields(raw, testName, outName)
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return nil, nil, err
+	}
+	var tested, out *Value
+	for dec.PeekKind() != jsontext.KindEndObject {
+		raw, err := dec.ReadValue()
+		if err != nil {
+			return nil, nil, err
+		}
+		name := d.unquote(raw, true)
+		test, keep := string(name) == testName, string(name) == outName
+		if !test && !keep {
+			if err := dec.SkipValue(); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		v, err := d.value(dec)
+		if err != nil {
+			return nil, nil, err
+		}
+		if test && tested == nil {
+			tested = v
+		}
+		if keep && out == nil {
+			out = v
+		}
+	}
+	_, err := dec.ReadToken()
+	return tested, out, err
+}
+
+func (d *valueDecoder) rawFilterFields(raw []byte, testName, outName string) (*Value, *Value, error) {
+	var tested, out *Value
+	for i := rawSpace(raw, 1); raw[i] != '}'; i = rawNext(raw, i) {
+		end, esc := rawStringEnd(raw, i)
+		name := d.unquote(raw[i:end], esc)
+		i = rawSpace(raw, rawSpace(raw, end)+1)
+		test, keep := string(name) == testName, string(name) == outName
+		if !test && !keep {
+			i = rawValueEnd(raw, i)
+			continue
+		}
+		v, end, err := d.rawValue(raw, i)
+		if err != nil {
+			return nil, nil, err
+		}
+		if test && tested == nil {
+			tested = v
+		}
+		if keep && out == nil {
+			out = v
+		}
+		i = end
+	}
+	return tested, out, nil
+}
+
 // filterRaw applies the filter of p to the next candidate, a result that is
 // yielded as text if it passes (see final).
 //
@@ -966,6 +1291,13 @@ func (s *streamer) filterRaw(p *streamPlan) bool {
 	raw, err := s.readRaw()
 	if err != nil {
 		return s.fail(err)
+	}
+	if p.simple != nil && raw[0] == '{' {
+		v, _, err := s.vd.rawFilterFields(raw, p.simple.name, p.simple.name)
+		if err != nil {
+			return s.fail(err)
+		}
+		return !p.simple.test(v) || s.yieldText(raw)
 	}
 	var v *Value
 	if p.testProj != nil && raw[0] == '{' {
@@ -1128,7 +1460,12 @@ func (s *streamer) objectNames(i int, p *streamPlan, loc *location) bool {
 			}
 			continue
 		}
-		first, n := matchKey(p.names, b, tok.String())
+		var first, n int
+		if p.nameKeys != nil {
+			first, n = matchChain(p.nameLinks, b, p.nameKeys[tok.String()])
+		} else {
+			first, n = matchKey(p.names, b, tok.String())
+		}
 		switch {
 		case n == 0:
 			if !s.skip() {
@@ -1151,7 +1488,7 @@ func (s *streamer) objectNames(i int, p *streamPlan, loc *location) bool {
 			if err != nil {
 				return s.fail(err)
 			}
-			keepKey(p.names, b, name, first, st)
+			p.keepName(b, name, first, st)
 		}
 		if !s.emitPending(i, b) {
 			return false
@@ -1205,7 +1542,12 @@ func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
 	}
 	var j int64
 	for s.dec.PeekKind() != jsontext.KindEndArray {
-		first, n := matchKey(p.indexes, b, j)
+		var first, n int
+		if p.indexKeys != nil && b.next < len(p.indexes) {
+			first, n = matchChain(p.indexLinks, b, p.indexKeys[j])
+		} else {
+			first, n = matchKey(p.indexes, b, j)
+		}
 		switch {
 		case p.hold > 0:
 			// The element may be one of the last ones that a negative index
@@ -1223,7 +1565,7 @@ func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
 					// The slot may be reused before the turn of the element.
 					st.raw = s.keepRaw(st.raw)
 				}
-				keepKey(p.indexes, b, j, first, st)
+				p.keepIndex(b, j, first, st)
 			}
 		case n == 0:
 			if !s.skip() {
@@ -1240,7 +1582,7 @@ func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
 			if err != nil {
 				return s.fail(err)
 			}
-			keepKey(p.indexes, b, j, first, st)
+			p.keepIndex(b, j, first, st)
 		}
 		j++
 		if !s.emitPending(i, b) {
@@ -1259,7 +1601,11 @@ func (s *streamer) arrayIndexes(i int, p *streamPlan, loc *location) bool {
 				if err != nil {
 					return s.fail(err)
 				}
-				b.sels[k] = st
+				if p.indexKeys != nil {
+					keepChain(p.indexLinks, b, p.indexKeys[idx], st)
+				} else {
+					b.sels[k] = st
+				}
 			}
 		}
 	}
@@ -1299,11 +1645,11 @@ func (s *streamer) arraySlice(i int, p *streamPlan, loc *location) bool {
 				}
 				continue
 			}
-			v, err := s.vd.decodeText(b.rawAt(k))
+			st, err := s.windowed(i+1, b.rawAt(k), loc.elem(&s.locs, int(k)))
 			if err != nil {
 				return s.fail(err)
 			}
-			if !s.emit(v, loc.elem(&s.locs, int(k)), i+1) {
+			if st.v != nil && !s.emit(st.v, st.loc, s.keptIndex(i+1)) {
 				return false
 			}
 		}
@@ -1334,18 +1680,34 @@ func (s *streamer) arraySlice(i int, p *streamPlan, loc *location) bool {
 	// A negative end: an element on the step is selected once enough elements
 	// follow it, so most of the window are results and it is kept decoded.
 	// Elements off the step are skipped and leave an empty slot.
+	next := s.keptIndex(i + 1)
 	for ; s.dec.PeekKind() != jsontext.KindEndArray; j++ {
 		var v *Value
 		if inSliceFrom(p.slice, j) {
 			var err error
-			if v, err = s.vd.decodeShared(s.dec); err != nil {
+			if next != i+1 {
+				raw, readErr := s.readRaw()
+				if readErr != nil {
+					return s.fail(readErr)
+				}
+				if at, ok := s.vd.findTail(raw, s.plans[i+1:]); ok {
+					v, _, err = s.vd.rawValue(raw, at)
+				}
+			} else {
+				v, err = s.vd.decodeShared(s.dec)
+			}
+			if err != nil {
 				return s.fail(err)
 			}
 		} else if !s.skip() {
 			return false
 		}
 		if old, ej := b.ringPush(j, v); old != nil {
-			if !s.emit(old, loc.elem(&s.locs, int(ej)), i+1) {
+			cl := loc.elem(&s.locs, int(ej))
+			if next != i+1 {
+				cl = s.tailLoc(s.plans[i+1:], cl)
+			}
+			if !s.emit(old, cl, next) {
 				return false
 			}
 		}
