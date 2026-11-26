@@ -210,28 +210,23 @@ func (r Results[T]) First() (T, bool, error) {
 	return v, n > 0, nil
 }
 
-// firstOf evaluates the query on root until it finds limit results, and
+// firstOf evaluates Nodes or Raw on root until it finds limit results, and
 // returns the first one, or zero, and the number of results found. One and
-// First evaluate Values themselves; firstOf handles them too for completeness.
+// First handle non-nil Values directly.
 func (r Results[T]) firstOf(root *Value, limit int) (T, int) {
 	var zero T
 	if root == nil {
 		return zero, 0
 	}
-	switch r.kind {
-	case resultValues:
-		v, n := r.path.q.firstValue(root, root, limit)
-		return any(v).(T), n
-	case resultNodes:
+	if r.kind == resultNodes {
 		nd, n := r.path.q.firstNode(root, limit)
 		return any(nd).(T), n
-	default:
-		v, n := r.path.q.firstValue(root, root, limit)
-		if n == 0 {
-			return zero, 0
-		}
-		return any(jsontext.Value(v.AppendJSON(nil))).(T), n
 	}
+	v, n := r.path.q.firstValue(root, root, limit)
+	if n == 0 {
+		return zero, 0
+	}
+	return any(jsontext.Value(v.AppendJSON(nil))).(T), n
 }
 
 func (r Results[T]) collectValue(root *Value) []T {

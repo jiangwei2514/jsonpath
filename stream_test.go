@@ -789,6 +789,93 @@ func TestStreamValuesAllocs(t *testing.T) {
 	}
 }
 
+func TestStreamNameAllocs(t *testing.T) {
+	const count = 2000
+	names := MustParse(`$[*]['id','price']`)
+	wildcard := MustParse(`$[*][*]`)
+	want := []*Value{Int(1), Int(99)}
+	wantRaw := [][]byte{[]byte("1"), []byte("99")}
+	for _, tt := range []struct {
+		name, item    string
+		unquoteAllocs int
+	}{
+		{"Plain", `{"id":1,"price":99}`, 0},
+		{"Escaped", `{"\u0069d":1,"pr\u0069ce":99}`, 1},
+	} {
+		data := []byte("[" + strings.Repeat(tt.item+",", count-1) + tt.item + "]")
+		for _, input := range []struct {
+			name string
+			make func() Source
+		}{
+			{"JSON", func() Source { return FromJSON(data) }},
+			{"Reader", func() Source { return FromReader(bytes.NewReader(data)) }},
+			{"Decoder", func() Source { return FromDecoder(jsontext.NewDecoder(bytes.NewReader(data))) }},
+		} {
+			for _, output := range []string{"Values", "Raw"} {
+				t.Run(tt.name+"/"+input.name+"/"+output, func(t *testing.T) {
+					allocs := func(p *Path) float64 {
+						return testing.AllocsPerRun(5, func() {
+							n := 0
+							if output == "Values" {
+								for v, err := range p.Values(input.make()).All() {
+									if err != nil {
+										t.Fatal(err)
+									}
+									if !v.Equal(want[n%len(want)]) {
+										t.Fatalf("value %d = %v, want %v", n, v, want[n%len(want)])
+									}
+									n++
+								}
+							} else {
+								for raw, err := range p.Raw(input.make()).All() {
+									if err != nil {
+										t.Fatal(err)
+									}
+									if !bytes.Equal(raw, wantRaw[n%len(wantRaw)]) {
+										t.Fatalf("raw value %d = %s, want %s", n, raw, wantRaw[n%len(wantRaw)])
+									}
+									n++
+								}
+							}
+							if n != count*len(want) {
+								t.Fatalf("got %d results, want %d", n, count*len(want))
+							}
+						})
+					}
+					reference, selected := allocs(wildcard), allocs(names)
+					// Escaped tokens allocate once while decoding their names, but
+					// matched names need no additional decoding or copying.
+					limit := reference + 10 + float64(tt.unquoteAllocs*count*len(want))
+					if selected > limit {
+						t.Errorf("name selectors: %v allocs, wildcard: %v; want at most %v without matched-name copies", selected, reference, limit)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestStreamTailMissAllocs(t *testing.T) {
+	const count = 2000
+	const item = `{"a":{"b":{"c":{"d":{}}}}}`
+	data := []byte("[" + strings.Repeat(item+",", count-1) + item + "]")
+	allocs := func(query string) float64 {
+		p := MustParse(query)
+		return testing.AllocsPerRun(5, func() {
+			for _, err := range p.Nodes(FromJSON(data)).All() {
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Fatal("missing tail yielded a node")
+			}
+		})
+	}
+	early, late := allocs(`$[*].missing.a.b.c.d`), allocs(`$[*].a.b.c.d.missing`)
+	if late > early+4 {
+		t.Errorf("late miss: %v allocs, early miss: %v; want no locations for an unmatched tail", late, early)
+	}
+}
+
 // TestStreamSelectors checks the segments that select children by several
 // names or indexes, or by a negative index or bound, against in-memory
 // evaluation. All of these segments are streamed, so streamedSegments covers
@@ -903,6 +990,68 @@ func TestStreamSelectorsIncremental(t *testing.T) {
 		}
 		if r.n > 1<<16 {
 			t.Errorf("Stream(%q) read %d bytes before the first result, want far less", selector, r.n)
+		}
+	}
+}
+
+func TestStreamRawWindow(t *testing.T) {
+	for _, tt := range []struct {
+		name, doc string
+		count     int64
+		want      []string
+	}{
+		{"Empty", `[]`, 0, nil},
+		{"Short", `[["only"]]`, 1, []string{`["only"]`}},
+		{"Wrapped", `[{"v":0},["one"],{"v":2},["three"]]`, 4, []string{`{"v":2}`, `["three"]`}},
+		{"RawNumber", `[0,1e400,null]`, 3, []string{`1e400`, `null`}},
+	} {
+		for _, buffered := range []bool{false, true} {
+			for _, nested := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/buffered=%t/nested=%t", tt.name, buffered, nested), func(t *testing.T) {
+					data := []byte(tt.doc + ` {"next":true}`)
+					if nested {
+						data = []byte("[" + tt.doc + `,{"next":true}]`)
+					}
+					dec := newBufferedDecoder(data, nil)
+					if !buffered {
+						dec = jsontext.NewDecoder(iotest.OneByteReader(bytes.NewReader(data)))
+					}
+					depth := 0
+					if nested {
+						if _, err := dec.ReadToken(); err != nil {
+							t.Fatal(err)
+						}
+						depth = 1
+					}
+					s := streamer{dec: dec, buffered: buffered}
+					if buffered {
+						s.input = data
+					}
+					var b streamBuf
+					b.reset(0, 2)
+					count, ok := s.readWindow(&b)
+					if !ok || s.err != nil || count != tt.count || dec.StackDepth() != depth {
+						t.Fatalf("readWindow: count=%d, depth=%d, ok=%t, error=%v", count, dec.StackDepth(), ok, s.err)
+					}
+					for i, want := range tt.want {
+						at := count - int64(len(tt.want)) + int64(i)
+						if got := b.rawAt(at); string(got) != want {
+							t.Fatalf("element %d = %s, want %s", at, got, want)
+						}
+					}
+					if next, err := dec.ReadValue(); err != nil || string(next) != `{"next":true}` {
+						t.Fatalf("next value = %s, %v", next, err)
+					}
+				})
+			}
+		}
+	}
+	for _, doc := range []string{`[0,]`, `[0,1`} {
+		s := streamer{dec: newBufferedDecoder([]byte(doc), nil)}
+		var b streamBuf
+		b.reset(0, 2)
+		if _, ok := s.readWindow(&b); ok || s.err == nil {
+			t.Errorf("readWindow(%s) did not report invalid input", doc)
 		}
 	}
 }
@@ -1052,8 +1201,8 @@ func TestStreamIndexedSelectors(t *testing.T) {
 				fallback := *p
 				fallback.streamPlans = slices.Clone(p.streamPlans)
 				for i := range fallback.streamPlans {
-					fallback.streamPlans[i].nameKeys = nil
-					fallback.streamPlans[i].indexKeys = nil
+					fallback.streamPlans[i].names.heads = nil
+					fallback.streamPlans[i].indexes.heads = nil
 				}
 				for _, input := range []string{"JSON", "Reader", "Decoder"} {
 					source := func() Source {
@@ -1732,8 +1881,8 @@ func BenchmarkStreamKeys(b *testing.B) {
 		linear := *indexed
 		linear.streamPlans = slices.Clone(indexed.streamPlans)
 		for i := range linear.streamPlans {
-			linear.streamPlans[i].nameKeys = nil
-			linear.streamPlans[i].indexKeys = nil
+			linear.streamPlans[i].names.heads = nil
+			linear.streamPlans[i].indexes.heads = nil
 		}
 		for _, v := range []struct {
 			name string

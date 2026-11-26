@@ -799,8 +799,13 @@ type compareExpr struct {
 
 // test implements RFC 9535 Section 2.3.5.2.2.
 func (e compareExpr) test(root, cur *Value) bool {
-	l, r := e.left.value(root, cur), e.right.value(root, cur)
-	switch e.op {
+	return compare(e.op, e.left.value(root, cur), e.right.value(root, cur))
+}
+
+// compare applies op to l and r as RFC 9535 Section 2.3.5.2.2 does. A nil
+// operand is a missing value, which only compares equal to a nil one.
+func compare(op cmpOp, l, r *Value) bool {
+	switch op {
 	case opEq:
 		return l.Equal(r)
 	case opNe:
