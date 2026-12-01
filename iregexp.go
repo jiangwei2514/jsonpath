@@ -139,7 +139,8 @@ func (t *reTranslator) piece() error {
 		if !ok {
 			return t.errorf("quantifier %s out of range", lo)
 		}
-		t.out.WriteString("{" + strconv.Itoa(l))
+		t.out.WriteByte('{')
+		t.out.WriteString(strconv.Itoa(l))
 		if r, _ := t.peek(); r == ',' {
 			t.pos++
 			hi := t.digits()

@@ -186,19 +186,19 @@ func (a *locArena) new(l location) *location {
 
 // child returns the location of the child of l that has the given name, or nil
 // if the location of l itself is not tracked.
-func (l *location) child(a *locArena, name string) *location {
-	if l == nil {
+func (loc *location) child(a *locArena, name string) *location {
+	if loc == nil {
 		return nil
 	}
-	return a.new(location{parent: l, text: name, index: locNameIndex})
+	return a.new(location{parent: loc, text: name, index: locNameIndex})
 }
 
 // elem is like child for the element of an array at index i.
-func (l *location) elem(a *locArena, i int) *location {
-	if l == nil {
+func (loc *location) elem(a *locArena, i int) *location {
+	if loc == nil {
 		return nil
 	}
-	return a.new(location{parent: l, index: i})
+	return a.new(location{parent: loc, index: i})
 }
 
 // NormalizedPath returns the Normalized Path (RFC 9535 Section 2.7) of the
