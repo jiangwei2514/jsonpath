@@ -192,7 +192,7 @@ Projections such as `$.a.b[*].c` benefit most. Documents larger than memory can 
 
 ## Performance
 
-Benchmarked against popular Go JSONPath libraries on a 1.38 MiB document (two arrays of 20,000 objects). In this snapshot, streaming queries ran **1.3–3.4x faster than ojg** and **3–11x faster** than the other libraries tested, while `Raw` streaming allocated about **10 KiB instead of 18–25 MiB** for projection and single-value queries.
+Benchmarked against popular Go JSONPath libraries on a 1.38 MiB document (two arrays of 20,000 objects). In this snapshot, streaming queries ran **1.4–3.4x faster than ojg** and **3–10x faster** than the other libraries tested, while `Raw` streaming allocated about **10 KiB instead of 18–25 MiB** for projection and single-value queries.
 
 | Scenario | Query | Results |
 | --- | --- | --- |
@@ -208,13 +208,13 @@ From `[]byte` to results, including decoding. Each cell is time / allocated byte
 <!-- BEGIN BENCHMARK END-TO-END -->
 | Implementation | Projection | Filter | Single | Descendant |
 | --- | --- | --- | --- | --- |
-| This library `p.Values(FromReader(r)).All()` | 9.09 ms / 2.15 MiB | 10.95 ms / 2.70 MiB | 5.13 ms / 10.82 KiB | 19.71 ms / 8.83 MiB |
-| This library `p.Raw(FromReader(r)).All()` | 6.94 ms / 10.73 KiB | 10.74 ms / 2.70 MiB | 5.11 ms / 10.73 KiB | 20.29 ms / 8.83 MiB |
-| This library `ParseJSON` + `p.Values(FromValue(v)).Collect()` | 13.50 ms / 9.54 MiB | 13.04 ms / 8.82 MiB | 12.40 ms / 8.82 MiB | 14.93 ms / 10.42 MiB |
-| ojg | 19.26 ms / 21.59 MiB | 19.44 ms / 18.74 MiB | 17.39 ms / 18.32 MiB | 26.47 ms / 26.28 MiB |
-| theory | 57.16 ms / 23.76 MiB | 57.66 ms / 23.45 MiB | 55.43 ms / 22.21 MiB | 67.67 ms / 31.13 MiB |
-| AsaiYusuke | 56.75 ms / 23.96 MiB | 56.26 ms / 22.54 MiB | 54.88 ms / 22.21 MiB | 60.64 ms / 25.26 MiB |
-| PaesslerAG | 60.19 ms / 25.39 MiB | 59.81 ms / 24.32 MiB | 55.82 ms / 22.21 MiB | 152.48 ms / 104.23 MiB |
+| This library `p.Values(FromReader(r)).All()` | 8.71 ms / 635.76 KiB | 9.16 ms / 1.17 MiB | 5.74 ms / 10.79 KiB | 21.35 ms / 8.83 MiB |
+| This library `p.Raw(FromReader(r)).All()` | 7.47 ms / 10.78 KiB | 9.16 ms / 1.17 MiB | 5.75 ms / 10.78 KiB | 21.62 ms / 8.83 MiB |
+| This library `ParseJSON` + `p.Values(FromValue(v)).Collect()` | 13.60 ms / 9.54 MiB | 13.61 ms / 8.82 MiB | 13.16 ms / 8.82 MiB | 15.96 ms / 10.42 MiB |
+| ojg | 21.69 ms / 21.62 MiB | 21.84 ms / 18.74 MiB | 19.60 ms / 18.32 MiB | 30.09 ms / 26.29 MiB |
+| theory | 62.31 ms / 23.76 MiB | 62.39 ms / 23.45 MiB | 60.48 ms / 22.21 MiB | 74.66 ms / 31.13 MiB |
+| AsaiYusuke | 61.69 ms / 23.94 MiB | 61.16 ms / 22.54 MiB | 60.40 ms / 22.21 MiB | 66.14 ms / 25.18 MiB |
+| PaesslerAG | 65.61 ms / 25.39 MiB | 65.36 ms / 24.32 MiB | 60.82 ms / 22.21 MiB | 167.29 ms / 104.23 MiB |
 <!-- END BENCHMARK END-TO-END -->
 
 <details>
@@ -227,21 +227,21 @@ Decoding excluded. Each cell is time / allocation count (`allocs/op`). PaesslerA
 <!-- BEGIN BENCHMARK QUERY-ONLY -->
 | Implementation | Projection | Filter | Single | Descendant |
 | --- | --- | --- | --- | --- |
-| This library `p.Values(FromValue(v)).Collect()` | 463.89 µs / 21 | 338.59 µs / 9 | 22.26 ns / 1 | 2.12 ms / 24 |
-| This library `p.Nodes(FromValue(v)).Collect()` | 1.39 ms / 109 | 349.76 µs / 19 | 25.84 ns / 1 | 5.52 ms / 191 |
-| AsaiYusuke | 423.36 µs / 1 | 607.11 µs / 2 | 47.60 ns / 1 | 4.17 ms / 1 |
-| ojg | 1.32 ms / 36 | 1.24 ms / 20421 | 319.75 ns / 2 | 8.48 ms / 120047 |
-| theory | 1.35 ms / 40009 | 1.60 ms / 60410 | 86.09 ns / 4 | 11.91 ms / 280015 |
-| PaesslerAG | 4.13 ms / 99952 | 4.24 ms / 80766 | 957.05 ns / 18 | 94.30 ms / 2999901 |
+| This library `p.Values(FromValue(v)).Collect()` | 527.91 µs / 21 | 405.55 µs / 9 | 27.20 ns / 1 | 2.56 ms / 24 |
+| This library `p.Nodes(FromValue(v)).Collect()` | 1.28 ms / 109 | 416.63 µs / 19 | 31.15 ns / 1 | 5.82 ms / 191 |
+| AsaiYusuke | 568.84 µs / 1 | 852.47 µs / 2 | 53.70 ns / 1 | 4.80 ms / 1 |
+| ojg | 1.62 ms / 36 | 1.46 ms / 20421 | 358.45 ns / 2 | 9.59 ms / 120047 |
+| theory | 1.62 ms / 40009 | 1.91 ms / 60410 | 100.65 ns / 4 | 13.61 ms / 280015 |
+| PaesslerAG | 4.48 ms / 99952 | 4.57 ms / 80766 | 1.04 µs / 18 | 105.84 ms / 2999902 |
 <!-- END BENCHMARK QUERY-ONLY -->
 
 ### Environment
 
 <!-- BEGIN BENCHMARK METADATA -->
-Measured on **2026-11-20** using revision `7c77dc7`:
+Measured on **2026-12-05** using revision `ab929bf`:
 
-- **Environment**: Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz, go1.27.0, windows/amd64, `GOMAXPROCS=16`.
-- **Method**: 52 cases run serially with `-benchtime=1s -count=8`; each metric is the median of 8 samples. Time spread `(max - min) / median` was 0.9%–32.6%; small differences are not reliable rankings.
+- **Environment**: Intel(R) Core(TM) i5-10400F CPU @ 2.90GHz, go1.27.4, linux/amd64, `GOMAXPROCS=12`.
+- **Method**: 52 cases run serially with `-benchtime=1s -count=8`; each metric is the median of 8 samples. Time spread `(max - min) / median` was 0.7%–25.0%; small differences are not reliable rankings.
 <!-- END BENCHMARK METADATA -->
 
 <!-- BEGIN BENCHMARK VERSIONS -->
