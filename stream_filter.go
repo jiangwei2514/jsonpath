@@ -4,6 +4,10 @@ import "encoding/json/jsontext"
 
 // streamPredicate tests one named member without constructing its parent object.
 // Function calls and expressions that observe the whole candidate stay generic.
+// A conjunction or disjunction of such tests (as in ?@.a == 1 && @.b == 2) is
+// itself a predicate: its terms are tested in order with the short-circuit
+// semantics of andExpr and orExpr, and the candidate fields they observe are
+// collected in observed (see simplePredicate).
 type streamPredicate struct {
 	name    string
 	tail    []*segment
@@ -12,23 +16,65 @@ type streamPredicate struct {
 	exists  bool
 	reverse bool
 	negate  bool
+	// terms is set for a conjunction (and) or disjunction (or) instead of the
+	// leaf fields above; exactly one of name and terms is set.
+	terms []streamPredicate
+	and   bool
+	// observed holds every member name the predicate observes, including the
+	// names of its terms. simplePredicate fills it once at parse time, so that
+	// plans, which are shared by concurrent evaluations, never write it later.
+	observed observedNames
+}
+
+// observedNames is the set of the candidate members a simple predicate tests,
+// with the common case of a single name kept apart: comparing that name beats a
+// map lookup in the per-member loop of filterFields, as a short key set is
+// scanned rather than indexed (see [keySet]). The zero value observes no name.
+type observedNames struct {
+	set  map[string]struct{} // every observed name, also when solo
+	one  string              // the only observed name, when solo
+	solo bool                // the predicate observes a single name
+}
+
+// has reports whether b is an observed name.
+func (n observedNames) has(b []byte) bool {
+	if n.solo {
+		return string(b) == n.one
+	}
+	_, ok := n.set[string(b)]
+	return ok
 }
 
 func simplePredicate(e logicalExpr) *streamPredicate {
+	p := simplePredicateOf(e)
+	if p == nil {
+		return nil
+	}
+	// The observed names are collected once, at parse time: plans are shared by
+	// concurrent evaluations, so nothing may be cached lazily on the predicate
+	// later.
+	names := make(map[string]struct{}, 2)
+	p.collectNames(names)
+	p.observed.set = names
+	if len(names) == 1 {
+		for name := range names {
+			p.observed.one, p.observed.solo = name, true
+		}
+	}
+	return p
+}
+
+func simplePredicateOf(e logicalExpr) *streamPredicate {
 	switch e := e.(type) {
 	case notExpr:
-		if p := simplePredicate(e.x); p != nil {
+		if p := simplePredicateOf(e.x); p != nil {
 			p.negate = !p.negate
 			return p
 		}
 	case andExpr:
-		if len(e) == 1 {
-			return simplePredicate(e[0])
-		}
+		return simpleTerms(e, true)
 	case orExpr:
-		if len(e) == 1 {
-			return simplePredicate(e[0])
-		}
+		return simpleTerms(e, false)
 	case existsExpr:
 		if e.singular {
 			return simpleQuery(e.q, &streamPredicate{exists: true})
@@ -45,6 +91,23 @@ func simplePredicate(e logicalExpr) *streamPredicate {
 		}
 	}
 	return nil
+}
+
+// simpleTerms returns the predicate of a conjunction or disjunction whose every
+// term is a simple predicate, or nil. A single term is the term itself.
+func simpleTerms(e []logicalExpr, and bool) *streamPredicate {
+	if len(e) == 1 {
+		return simplePredicateOf(e[0])
+	}
+	terms := make([]streamPredicate, 0, len(e))
+	for _, x := range e {
+		p := simplePredicateOf(x)
+		if p == nil {
+			return nil
+		}
+		terms = append(terms, *p)
+	}
+	return &streamPredicate{terms: terms, and: and}
 }
 
 // simpleQuery gives p the name and tail of q, which must be relative and start
@@ -65,8 +128,39 @@ func simpleQuery(q *query, p *streamPredicate) *streamPredicate {
 	return p
 }
 
+// test evaluates the predicate on a decoded candidate object.
 func (p *streamPredicate) test(v *Value) bool {
-	v = evalSegments(v, p.tail)
+	return p.testMembers(v.Members())
+}
+
+// testMembers evaluates the predicate on the observed members directly,
+// without building their parent object (see filterFields).
+func (p *streamPredicate) testMembers(ms []Member) bool {
+	if p.terms != nil {
+		var ok bool
+		if p.and {
+			ok = true
+			for i := range p.terms {
+				if !p.terms[i].testMembers(ms) {
+					ok = false
+					break
+				}
+			}
+		} else {
+			for i := range p.terms {
+				if p.terms[i].testMembers(ms) {
+					ok = true
+					break
+				}
+			}
+		}
+		return ok != p.negate
+	}
+	// The members hold the observed fields; select the one this leaf tests,
+	// then apply its tail. A missing member (nil) is Nothing, so comparisons
+	// such as @.missing != 'x' keep the semantics they have on a fully
+	// decoded candidate.
+	v := evalSegments(firstMember(ms, p.name), p.tail)
 	var ok bool
 	if p.exists {
 		ok = v != nil
@@ -78,6 +172,21 @@ func (p *streamPredicate) test(v *Value) bool {
 		ok = compare(p.op, l, r)
 	}
 	return ok != p.negate
+}
+
+// collectNames adds to names every member name the predicate observes. Every
+// observed member must be decoded even when short-circuit evaluation never tests
+// it, since decoding also reports its errors (an out-of-range number, a
+// duplicate name); that is why the names of all terms are collected, including
+// those of a branch a given candidate skips.
+func (p *streamPredicate) collectNames(names map[string]struct{}) {
+	if p.terms != nil {
+		for i := range p.terms {
+			p.terms[i].collectNames(names)
+		}
+		return
+	}
+	names[p.name] = struct{}{}
 }
 
 // filter applies the filter selector of segment i to the object or array being
@@ -125,8 +234,18 @@ func (s *streamer) filterNext(i int, p *streamPlan) (v *Value, next int, err err
 		return v, s.prefix, err
 	}
 	v, err = s.candidate(p)
-	if err != nil || !p.filter.expr.test(s.rest.root, v) {
+	if err != nil {
 		return nil, 0, err
+	}
+	if p.simple != nil {
+		// The projected candidate holds every member the predicate
+		// observes (see projectableNames): test it directly instead of
+		// walking the expression tree of the generic evaluator.
+		if !p.simple.test(v) {
+			return nil, 0, nil
+		}
+	} else if !p.filter.expr.test(s.rest.root, v) {
+		return nil, 0, nil
 	}
 	return v, i + 1, nil
 }
@@ -137,79 +256,124 @@ func (s *streamer) simpleTail(i int, p *streamPlan) bool {
 }
 
 func (s *streamer) filteredTail(i int, p *streamPlan) (*Value, error) {
-	tested, out, err := s.vd.filterFields(s.dec, p.simple.name, s.plans[i+1].names.keys[0], s.buffered)
-	if err != nil || !p.simple.test(tested) {
+	outName := s.plans[i+1].names.keys[0]
+	tested, out, err := s.vd.filterFields(s.dec, p.simple.observed, outName, s.buffered, s.tested)
+	if err != nil {
 		return nil, err
+	}
+	s.tested = tested
+	if !p.simple.testMembers(tested) {
+		return nil, nil
+	}
+	// The out member is decoded even when the predicate never reads it, so a
+	// missing one must reject the candidate exactly as evaluating the tail
+	// segment on a fully decoded candidate would.
+	if out == nil {
+		return nil, nil
 	}
 	return evalSegments(out, s.segs[i+2:s.prefix]), nil
 }
 
 // filterFields decodes the observable fields but not their parent object.
-// Repeated observable fields are still decoded for errors; only the first wins.
-func (d *valueDecoder) filterFields(dec *jsontext.Decoder, testName, outName string, buffered bool) (*Value, *Value, error) {
+// Repeated observable fields are still decoded for errors; only the first one
+// counts, as in a fully decoded candidate. The observed members are appended to
+// ms, the caller's reusable scratch slice (cleared on entry), and returned in
+// document order, so that the predicate evaluates them as on a fully decoded
+// candidate (see streamPredicate.testMembers) and a stream of candidates
+// allocates nothing for them. No object is built.
+func (d *valueDecoder) filterFields(dec *jsontext.Decoder, tests observedNames, outName string, buffered bool, ms []Member) ([]Member, *Value, error) {
 	if buffered {
 		raw, err := dec.ReadValue()
 		if err != nil {
 			return nil, nil, err
 		}
-		return d.rawFilterFields(raw, testName, outName)
+		return d.rawFilterFields(raw, tests, outName, ms)
 	}
 	if _, err := dec.ReadToken(); err != nil {
 		return nil, nil, err
 	}
-	var tested, out *Value
+	ms = ms[:0]
+	var out *Value
 	for dec.PeekKind() != jsontext.KindEndObject {
 		raw, err := dec.ReadValue()
 		if err != nil {
 			return nil, nil, err
 		}
 		name := d.unquote(raw, true)
-		test, keep := string(name) == testName, string(name) == outName
+		test := tests.has(name)
+		keep := string(name) == outName
 		if !test && !keep {
 			if err := dec.SkipValue(); err != nil {
 				return nil, nil, err
 			}
 			continue
 		}
+		// The name to record is taken before the value is decoded: decoding may
+		// unquote a string into d.unquoted, which name would alias when the
+		// reader delivers tokens in small pieces (see unquote).
+		var key string
+		if test {
+			key = d.filterName(name, tests)
+		}
 		v, err := d.value(dec)
 		if err != nil {
 			return nil, nil, err
 		}
-		if test && tested == nil {
-			tested = v
+		if test {
+			ms = append(ms, Member{Name: key, Value: v})
 		}
 		if keep && out == nil {
 			out = v
 		}
 	}
-	_, err := dec.ReadToken()
-	return tested, out, err
+	if _, err := dec.ReadToken(); err != nil {
+		return nil, nil, err
+	}
+	return ms, out, nil
 }
 
-func (d *valueDecoder) rawFilterFields(raw []byte, testName, outName string) (*Value, *Value, error) {
-	var tested, out *Value
+func (d *valueDecoder) rawFilterFields(raw []byte, tests observedNames, outName string, ms []Member) ([]Member, *Value, error) {
+	ms = ms[:0]
+	var out *Value
 	for i := rawSpace(raw, 1); raw[i] != '}'; i = rawNext(raw, i) {
 		end, esc := rawStringEnd(raw, i)
 		name := d.unquote(raw[i:end], esc)
 		i = rawSpace(raw, rawSpace(raw, end)+1)
-		test, keep := string(name) == testName, string(name) == outName
+		test := tests.has(name)
+		keep := string(name) == outName
 		if !test && !keep {
 			i = rawValueEnd(raw, i)
 			continue
+		}
+		// As in filterFields, the name to record is taken before the value is
+		// decoded, since rawValue may unquote into d.unquoted.
+		var key string
+		if test {
+			key = d.filterName(name, tests)
 		}
 		v, end, err := d.rawValue(raw, i)
 		if err != nil {
 			return nil, nil, err
 		}
-		if test && tested == nil {
-			tested = v
+		if test {
+			ms = append(ms, Member{Name: key, Value: v})
 		}
 		if keep && out == nil {
 			out = v
 		}
 		i = end
 	}
-	return tested, out, nil
+	return ms, out, nil
+}
+
+// filterName returns the name to record for the observed member that name
+// denotes. A predicate that observes one name owns it as a string already, so
+// it is reused instead of interning a copy of the name (see nameOf).
+func (d *valueDecoder) filterName(name []byte, tests observedNames) string {
+	if tests.solo {
+		return tests.one
+	}
+	return d.nameOf(name)
 }
 
 // filterRaw applies the filter of p to the next candidate, a result that is
@@ -227,11 +391,15 @@ func (s *streamer) filterRaw(p *streamPlan) bool {
 		return s.fail(err)
 	}
 	if p.simple != nil && raw[0] == '{' {
-		v, _, err := s.vd.rawFilterFields(raw, p.simple.name, p.simple.name)
+		// The candidate itself is the result, so no member of it is kept: the
+		// out name only repeats the tested name of a single-name predicate, and
+		// a conjunction leaves it empty.
+		ms, _, err := s.vd.rawFilterFields(raw, p.simple.observed, p.simple.name, s.tested)
 		if err != nil {
 			return s.fail(err)
 		}
-		return !p.simple.test(v) || s.yieldText(raw)
+		s.tested = ms
+		return !p.simple.testMembers(ms) || s.yieldText(raw)
 	}
 	var v *Value
 	if p.testProj != nil && raw[0] == '{' {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -273,31 +274,139 @@ type regexpKey struct {
 	full    bool
 }
 
-const regexpCacheSize = 512
+// regexpCacheShards is the number of independent cache shards, so that
+// evicting from a full shard never drops more than a fraction of the working
+// set, and writers of unrelated patterns do not contend on one lock.
+const regexpCacheShards = 8
 
-var regexpCache struct {
-	sync.Mutex
-	m map[regexpKey]*regexp.Regexp
+// regexpCache holds compiled I-Regexps in a fixed-size open-addressed table
+// per shard, evicted by the clock algorithm: each entry has a reference bit
+// that a hit sets, and a full table evicts by advancing a hand past
+// referenced entries (clearing their bits) to the first unreferenced one.
+// A cyclic working set larger than the cache therefore keeps most of its
+// compiled patterns, where wholesale eviction would recompile everything.
+//
+// The table is an immutable snapshot published atomically; readers probe it
+// without locking. Writers copy the table under the shard lock, insert or
+// evict, and publish the copy (copy-on-write). Inserts are rare once the
+// working set is cached; reference bits are set in place and folded into the
+// next published snapshot.
+var regexpCache [regexpCacheShards]struct {
+	mu sync.Mutex // serializes writers of this shard only
+	t  atomic.Pointer[regexpTable]
+}
+
+// regexpTableSize is the number of slots of a shard table, a power of two well
+// above the number of patterns a shard usually holds so that linear probing
+// stays short. A shard holds at most this many entries, so the cache holds at
+// most regexpCacheShards*regexpTableSize compiled patterns.
+const regexpTableSize = 128
+
+type regexpEntry struct {
+	key regexpKey
+	re  *regexp.Regexp // nil caches an invalid pattern
+	ref atomic.Bool    // clock reference bit, set on a hit
+	use bool           // the slot holds an entry
+}
+
+type regexpTable struct {
+	entries [regexpTableSize]regexpEntry
+	clock   int // next slot the eviction hand examines; writers only
+}
+
+// regexpHash mixes the pattern bytes so that patterns sharing a prefix or
+// suffix still spread over the table and the shards.
+func regexpHash(key regexpKey) uint64 {
+	h := uint64(14695981039346656037) // FNV-1a offset basis
+	for i := 0; i < len(key.pattern); i++ {
+		h = (h ^ uint64(key.pattern[i])) * 1099511628211
+	}
+	if key.full {
+		h ^= 0x9e3779b97f4a7c15
+	}
+	return h
+}
+
+// slot returns the slot of key in t: the entry that holds it, or the first
+// free slot of its probe sequence. It returns nil when the table is full and
+// does not hold key. Probing may stop at a free slot because entries are
+// never removed in place, only overwritten by the clock hand.
+func (t *regexpTable) slot(h uint64, key regexpKey) *regexpEntry {
+	i := int(h & (regexpTableSize - 1))
+	for range regexpTableSize {
+		e := &t.entries[i]
+		if !e.use || e.key == key {
+			return e
+		}
+		i = (i + 1) & (regexpTableSize - 1)
+	}
+	return nil
 }
 
 // cachedIRegexp compiles an I-Regexp, returning nil if it is invalid.
 func cachedIRegexp(pattern string, full bool) *regexp.Regexp {
 	key := regexpKey{pattern, full}
-	regexpCache.Lock()
-	re, ok := regexpCache.m[key]
-	regexpCache.Unlock()
-	if ok {
-		return re
+	h := regexpHash(key)
+	// The shard is taken from the high bits of the hash because slot starts
+	// probing at the low ones: sharing bits would confine the entries of a
+	// shard to the slots whose low bits match its index, and cluster them.
+	c := &regexpCache[(h>>32)&(regexpCacheShards-1)]
+	if t := c.t.Load(); t != nil {
+		if e := t.slot(h, key); e != nil && e.use {
+			e.ref.Store(true)
+			return e.re
+		}
 	}
 	re, err := compileIRegexp(pattern, full)
 	if err != nil {
 		re = nil
 	}
-	regexpCache.Lock()
-	if regexpCache.m == nil || len(regexpCache.m) >= regexpCacheSize {
-		regexpCache.m = make(map[regexpKey]*regexp.Regexp)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	old := c.t.Load()
+	if old != nil {
+		if e := old.slot(h, key); e != nil && e.use {
+			// Another writer inserted the pattern while it was compiled.
+			e.ref.Store(true)
+			return e.re
+		}
 	}
-	regexpCache.m[key] = re
-	regexpCache.Unlock()
+	t := new(regexpTable)
+	if old != nil {
+		// Copy the snapshot field by field: the entries hold atomic reference
+		// bits, which must not be copied as plain words (go vet copylocks).
+		t.clock = old.clock
+		for i := range t.entries {
+			o := &old.entries[i]
+			t.entries[i] = regexpEntry{key: o.key, re: o.re, use: o.use}
+			t.entries[i].ref.Store(o.ref.Load())
+		}
+	}
+	e := t.slot(h, key)
+	if e != nil && !e.use {
+		t.put(e, key, re)
+		c.t.Store(t)
+		return re
+	}
+	// The table is full: advance the clock hand past referenced entries,
+	// clearing their bits, and evict the first unreferenced one.
+	for {
+		e = &t.entries[t.clock]
+		t.clock = (t.clock + 1) & (regexpTableSize - 1)
+		if e.ref.Swap(false) {
+			continue
+		}
+		t.put(e, key, re)
+		break
+	}
+	c.t.Store(t)
 	return re
+}
+
+// put fills slot e with the compiled pattern. The entry is written before it
+// is marked used: readers that see use load key and re after it.
+func (t *regexpTable) put(e *regexpEntry, key regexpKey, re *regexp.Regexp) {
+	e.key, e.re = key, re
+	e.ref.Store(true)
+	e.use = true
 }

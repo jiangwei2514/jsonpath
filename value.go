@@ -167,13 +167,7 @@ func (v *Value) lookupIndex() map[string]int {
 		index.CompareAndSwap(nil, scannedOnce)
 		return nil
 	case scannedOnce:
-		members := v.members()
-		m := make(map[string]int, len(members))
-		for i, mem := range members {
-			if _, ok := m[mem.Name]; !ok {
-				m[mem.Name] = i
-			}
-		}
+		m := firstNamePos(v.members())
 		index.Store(&m)
 		return m
 	default:
@@ -596,22 +590,152 @@ func (v *Value) Equal(o *Value) bool {
 		}
 		return true
 	case jsontext.KindBeginObject:
-		for _, m := range v.members() {
-			if v.Get(m.Name) != m.Value {
-				continue // shadowed duplicate
-			}
-			if !m.Value.Equal(o.Get(m.Name)) {
-				return false
-			}
+		return v.equalObject(o)
+	}
+	return false
+}
+
+// equalObject implements the object case of Equal: equal sets of member names,
+// where only the first member with a name counts, as [Value.Get] returns it.
+//
+// Objects of at most indexThreshold members are compared by scanning, like Get.
+// Two wider objects are compared through their name indexes. When only one side
+// is wide, the narrow side is walked and its names are looked up in the index of
+// the wide one, so neither side is scanned once per member of the other.
+//
+// The indexes are the ones Get shares (see lookupIndex), so repeated
+// comparisons on a shared document reuse them like repeated lookups do. A
+// comparison of an object not seen before builds a temporary index that is
+// discarded when it ends, so a one-shot or streaming comparison (fresh
+// candidates each time) leaves no persistent index behind; a second comparison
+// of the same object promotes it to the object's slot.
+func (v *Value) equalObject(o *Value) bool {
+	a, b := v.members(), o.members()
+	am, bm := v.equalIndex(a), o.equalIndex(b)
+	if am != nil && bm != nil {
+		if len(am) != len(bm) {
+			return false // different sets of names
 		}
-		for _, m := range o.members() {
-			if v.Get(m.Name) == nil {
+		for name, ai := range am {
+			bi, ok := bm[name]
+			if !ok || !a[ai].Value.Equal(b[bi].Value) {
 				return false
 			}
 		}
 		return true
 	}
-	return false
+	// At least one side is narrow: walk the narrower one, look each of its names
+	// up in the other (through its index, if it has one), and require both sides
+	// to hold as many distinct names.
+	narrow, wide, wideIdx := a, b, bm
+	if len(b) < len(a) {
+		narrow, wide, wideIdx = b, a, am
+	}
+	distinct := 0
+	for i, m := range narrow {
+		if firstMemberPos(narrow, m.Name) != i {
+			continue // shadowed duplicate
+		}
+		distinct++
+		if ov, ok := findMember(wide, wideIdx, m.Name); !ok || !m.Value.Equal(ov) {
+			return false
+		}
+	}
+	if wideIdx != nil {
+		return len(wideIdx) == distinct
+	}
+	return distinctMembers(wide) == distinct
+}
+
+// equalIndex returns the first-member name index of v, whose members are ms, or
+// nil if ms is too narrow for one (see indexThreshold).
+//
+// The index is the one Get builds (see lookupIndex), so the two warm the same
+// slot. Marking the slot as scanned on the first comparison makes the second one
+// build the index Get would build then too. Concurrent callers may build it more
+// than once, but every build has the same content and atomic publication makes
+// a built map safe to read.
+func (v *Value) equalIndex(ms []Member) map[string]int {
+	if len(ms) <= indexThreshold {
+		return nil
+	}
+	index := v.index()
+	switch p := index.Load(); p {
+	case nil:
+		index.CompareAndSwap(nil, scannedOnce)
+		return firstNamePos(ms)
+	case scannedOnce:
+		m := firstNamePos(ms)
+		index.Store(&m)
+		return m
+	default:
+		return *p
+	}
+}
+
+// firstNamePos maps each member name of ms to the position of its first member.
+// It builds both the index of Get (see lookupIndex) and the temporary one of
+// Equal (see equalIndex).
+func firstNamePos(ms []Member) map[string]int {
+	m := make(map[string]int, len(ms))
+	for i, mem := range ms {
+		if _, ok := m[mem.Name]; !ok {
+			m[mem.Name] = i
+		}
+	}
+	return m
+}
+
+// firstMember returns the value of the first member of ms named name, or nil.
+func firstMember(ms []Member, name string) *Value {
+	for _, m := range ms {
+		if m.Name == name {
+			return m.Value
+		}
+	}
+	return nil
+}
+
+// firstMemberPos returns the position of the first member of ms named name, or
+// -1 if there is none. Duplicates are told apart by position, not by value,
+// since distinct members may share a value.
+func firstMemberPos(ms []Member, name string) int {
+	for i, m := range ms {
+		if m.Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+// findMember returns the value of the first member of ms named name, and whether
+// ms has such a member. idx is the first-member name index of ms (see
+// equalIndex), or nil to scan the members.
+func findMember(ms []Member, idx map[string]int, name string) (*Value, bool) {
+	if idx != nil {
+		if i, ok := idx[name]; ok {
+			return ms[i].Value, true
+		}
+		return nil, false
+	}
+	for _, m := range ms {
+		if m.Name == name {
+			return m.Value, true
+		}
+	}
+	return nil, false
+}
+
+// distinctMembers returns the number of distinct member names of ms, counting
+// only the first member with each name.
+func distinctMembers(ms []Member) int {
+	n := 0
+	for i, m := range ms {
+		if firstMemberPos(ms, m.Name) == i {
+			n++
+		}
+	}
+	return n
 }
 
 // Convertible is the set of scalar types supported by [Value.As].

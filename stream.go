@@ -137,6 +137,9 @@ type streamer struct {
 	bufs    []streamBuf // per streamed segment, allocated on demand
 	// name holds the name of the member a filter tests, see filter.
 	name []byte
+	// tested is the scratch slice of observed members a simple filter tests,
+	// reused across candidates so that testing allocates nothing per one.
+	tested []Member
 }
 
 func (p *Path) newStreamer(dec *jsontext.Decoder, yield func(Node, error) bool, yieldValue func(*Value, error) bool) *streamer {
