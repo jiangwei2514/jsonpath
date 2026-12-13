@@ -314,6 +314,9 @@ func (r Results[T]) walk(root *Value, yield func(T, error) bool) {
 // handle a decoded value themselves.
 func (r Results[T]) run(yield func(T) bool, retain, complete bool) error {
 	in := r.src.in
+	if in.kind == sourceJSON && len(in.opts) == 0 && r.path.byteSimple {
+		return r.runBytes(yield, complete)
+	}
 	var dec *jsontext.Decoder
 	switch in.kind {
 	case sourceJSON:
@@ -375,6 +378,66 @@ func (r Results[T]) run(yield func(T) bool, retain, complete bool) error {
 		return nil
 	}
 	return documentError(expectEOF(dec))
+}
+
+// runBytes evaluates a byteSimple query directly on its immutable JSON input.
+// FromJSON Raw results already have retention ownership, so retain is not
+// needed here; Values and Nodes are materialized by the byte evaluator.
+func (r Results[T]) runBytes(yield func(T) bool, complete bool) error {
+	e := &byteEvaluator{
+		data:   r.src.in.data,
+		segs:   r.path.q.segments,
+		static: r.path.q.staticLoc,
+		tail:   staticTail(r.path.q.segments),
+	}
+	switch r.kind {
+	case resultNodes:
+		e.yield = func(n Node, err error) bool {
+			return err == nil && yield(any(n).(T))
+		}
+	case resultValues:
+		e.yieldValue = func(v *Value, err error) bool {
+			return err == nil && yield(any(v).(T))
+		}
+	default:
+		e.yieldRaw = func(v jsontext.Value, err error) bool {
+			return err == nil && yield(any(v).(T))
+		}
+	}
+	if err := e.run(complete); err != nil {
+		if err != errByteSyntax {
+			return documentError(err)
+		}
+		return r.byteValidationError(e, complete)
+	}
+	return nil
+}
+
+// byteValidationError replays a syntax error through the general streamer,
+// discarding every result. This preserves its exact error and location even
+// where tokenization and whole-value validation report different diagnostics.
+// Replaying the early-stop position also preserves completion-error behavior.
+func (r Results[T]) byteValidationError(e *byteEvaluator, complete bool) error {
+	fallback := *r.path
+	fallback.byteSimple = false
+	results := Results[T]{path: &fallback, src: r.src, kind: r.kind}
+	stopAt := 0
+	if e.stopped {
+		stopAt = e.produced
+	}
+	seen := 0
+	err := results.run(func(T) bool {
+		if stopAt == 0 {
+			return true
+		}
+		seen++
+		return seen < stopAt
+	}, false, complete)
+	if err == nil {
+		// A scanner bug must not turn invalid fast-path behavior into success.
+		return documentError(errors.New("jsonpath: byte scanner rejected a valid JSON document"))
+	}
+	return err
 }
 
 func documentError(err error) error {

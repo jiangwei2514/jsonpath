@@ -166,7 +166,9 @@ Node slices passed to callbacks are read-only; `slices.Clone` them to retain. Se
 
 ## Streaming and memory
 
-The longest streamable prefix of a query is evaluated while reading; the rest runs in memory on the selected subtree. Streaming is an optimization, not a constant-memory guarantee — memory depends on what must be kept:
+The longest streamable prefix of a query is evaluated while reading; the rest runs in memory on the selected subtree. For `FromJSON`, paths made of names, non-negative indexes and wildcards can instead use a fused byte evaluator: it validates and navigates the input in one pass, without constructing a token stream. The default `ParseJSON` similarly validates and builds its tree in one pass; explicit decoder options retain the general decoder.
+
+Streaming is an optimization, not a constant-memory guarantee — memory depends on what must be kept:
 
 | Segment | Handling |
 | --- | --- |
@@ -293,6 +295,17 @@ go test -run '^$' -fuzz '^FuzzStreamQuery$' -fuzztime=30s
 ## Contributing
 
 Issues and pull requests are welcome. Please include a minimal reproduction (query, input, expected and actual result), add tests for behavior changes, and attach before/after `-benchmem` results for performance changes.
+
+For byte-slice execution changes, the regression runner covers `BenchmarkRaw/{Wildcard,Large}/QueryJSON*`, `BenchmarkStreamDirect` and the early-stop `BenchmarkJSONTerminals`:
+
+```bash
+scripts/benchstat.sh run /tmp/jsonpath-old.txt
+# Make and test the changes, then run the same benchmarks again.
+scripts/benchstat.sh run /tmp/jsonpath-new.txt
+scripts/benchstat.sh compare /tmp/jsonpath-old.txt /tmp/jsonpath-new.txt
+```
+
+The comparison uses benchstat significance testing and fails on time regressions over 20%, allocation-size regressions over 10%, or any allocation-count regression. Set `BENCHTIME`, `COUNT` and the `BENCH_MAX_*_REGRESSION` variables to adjust the run. Pull requests run the same comparison against the base revision, with a 25% time threshold for CI noise.
 
 ## References
 

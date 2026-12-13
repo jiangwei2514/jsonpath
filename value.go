@@ -1083,9 +1083,57 @@ func ValueOf(x any) (*Value, error) {
 // [ErrNumberOutOfRange]. A number that underflows to zero is accepted, as
 // IEEE 754 arithmetic rounds it.
 func ParseJSON(data []byte, opts ...jsontext.Options) (*Value, error) {
+	if len(opts) == 0 {
+		return parseJSONBytes(data)
+	}
 	// A *bytes.Buffer lets jsontext decode straight out of data instead of
 	// copying it into a growing internal buffer.
 	return readJSON(bytes.NewBuffer(data), true, opts)
+}
+
+// parseJSONBytes validates and decodes the default JSON representation in one
+// pass. Explicit options retain the general decoder; invalid input also falls
+// back to it, on the cold path, for its precise syntax error and location.
+func parseJSONBytes(data []byte) (*Value, error) {
+	e := &byteEvaluator{data: data}
+	e.at = rawSpace(data, 0)
+	var v *Value
+	var ok bool
+	if e.at < len(data) && data[e.at] == '"' {
+		// Keep a standalone leaf and its text in one allocation, without slab
+		// siblings that a retained scalar would otherwise keep alive.
+		end, esc, valid := scanJSONString(data, e.at)
+		if !valid {
+			e.err = errByteSyntax
+		} else {
+			v, e.err = standaloneText(jsontext.KindString, e.vd.unquote(data[e.at:end], esc))
+			e.at, ok = end, e.err == nil
+		}
+	} else if e.at < len(data) && (data[e.at] == '-' || data[e.at] >= '0' && data[e.at] <= '9') {
+		end, valid := scanJSONNumber(data, e.at)
+		if !valid {
+			e.err = errByteSyntax
+		} else {
+			v, e.err = standaloneText(jsontext.KindNumber, data[e.at:end])
+			e.at, ok = end, e.err == nil
+		}
+	} else {
+		v, ok = e.decodeValue(0)
+	}
+	if ok {
+		e.at = rawSpace(data, e.at)
+		if e.at == len(data) {
+			return v, nil
+		}
+		e.err = errByteSyntax
+	}
+	if e.err != nil {
+		// Syntax validation used to finish before number conversion and length
+		// checks. Replaying every error through the old path preserves that
+		// error precedence as well as the precise syntax diagnostics.
+		return readJSON(bytes.NewBuffer(data), true, nil)
+	}
+	panic("jsonpath: byte decoder stopped without a value or error")
 }
 
 // ReadJSON reads a single JSON text from r, which must contain nothing else
@@ -1742,19 +1790,40 @@ const dupNameThreshold = 64
 // *names, which holds the names of the object once it grows past
 // dupNameThreshold.
 func duplicateName(members []Member, key string, names *map[string]struct{}) bool {
+	return duplicateKeys(members, nil, key, names)
+}
+
+// duplicateStrings is duplicateName for an object whose names are held without
+// their values, as in the byte scanner's per-object name stages.
+func duplicateStrings(keys []string, key string, names *map[string]struct{}) bool {
+	return duplicateKeys(nil, keys, key, names)
+}
+
+// duplicateKeys is the common implementation of duplicateName and
+// duplicateStrings. Exactly one of members and keys is non-nil.
+func duplicateKeys(members []Member, keys []string, key string, names *map[string]struct{}) bool {
+	n := len(members)
+	if members == nil {
+		n = len(keys)
+	}
+	nameAt := func(i int) string {
+		if members != nil {
+			return members[i].Name
+		}
+		return keys[i]
+	}
 	if *names == nil {
-		n := len(members)
 		if n < dupNameThreshold {
-			for _, m := range members {
-				if m.Name == key {
+			for i := range n {
+				if nameAt(i) == key {
 					return true
 				}
 			}
 			return false
 		}
 		m := make(map[string]struct{}, 2*n)
-		for _, mem := range members {
-			m[mem.Name] = struct{}{}
+		for i := range n {
+			m[nameAt(i)] = struct{}{}
 		}
 		*names = m
 	}

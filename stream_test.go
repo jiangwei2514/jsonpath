@@ -842,7 +842,9 @@ func TestStreamNameAllocs(t *testing.T) {
 							}
 						})
 					}
-					reference, selected := allocs(wildcard), allocs(names)
+					legacy := *wildcard
+					legacy.byteSimple = false
+					reference, selected := allocs(&legacy), allocs(names)
 					// Escaped tokens allocate once while decoding their names, but
 					// matched names need no additional decoding or copying.
 					limit := reference + 10 + float64(tt.unquoteAllocs*count*len(want))
@@ -1632,6 +1634,79 @@ func fuzzResultPrefix[T Node | *Value | jsontext.Value](t *testing.T, r Results[
 	return got
 }
 
+func fuzzErrorClass(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, ErrTrailingData):
+		return "trailing-data"
+	case errors.Is(err, ErrNumberOutOfRange):
+		return "number-out-of-range"
+	case errors.Is(err, jsontext.ErrDuplicateName):
+		return "duplicate-name"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "unexpected-eof"
+	}
+	var syntax *jsontext.SyntacticError
+	if errors.As(err, &syntax) {
+		return "syntax"
+	}
+	return fmt.Sprintf("%T: %v", err, err)
+}
+
+// fuzzByteSimpleDiff compares byteSimple on and off when no in-memory root is
+// available. In particular, malformed input must not be skipped merely because
+// ParseJSON failed. requireReject distinguishes malformed JSON from valid JSON
+// containing an out-of-range number, which Raw and unselected Values may accept.
+func fuzzByteSimpleDiff(t *testing.T, p *Path, data []byte, requireReject bool) {
+	t.Helper()
+	fallback := *p
+	fallback.byteSimple = false
+	for _, output := range []string{"Nodes", "Values", "Raw"} {
+		var gotErr, wantErr error
+		switch output {
+		case "Nodes":
+			got, err := p.Nodes(FromJSON(data)).Collect()
+			gotErr = err
+			want, err := fallback.Nodes(FromJSON(data)).Collect()
+			wantErr = err
+			if gotErr == nil && wantErr == nil {
+				if len(got) != len(want) {
+					t.Fatalf("%s/Nodes returned %d nodes, byteSimple=false returned %d", p.src, len(got), len(want))
+				}
+				for i := range got {
+					if !got[i].Value.Equal(want[i].Value) || got[i].NormalizedPath() != want[i].NormalizedPath() || got[i].Pointer() != want[i].Pointer() {
+						t.Fatalf("%s/Nodes node %d differs from byteSimple=false", p.src, i)
+					}
+				}
+			}
+		case "Values":
+			got, err := p.Values(FromJSON(data)).Collect()
+			gotErr = err
+			want, err := fallback.Values(FromJSON(data)).Collect()
+			wantErr = err
+			if gotErr == nil && wantErr == nil && !Array(got...).Equal(Array(want...)) {
+				t.Fatalf("%s/Values differ from byteSimple=false", p.src)
+			}
+		default:
+			got, err := p.Raw(FromJSON(data)).Collect()
+			gotErr = err
+			want, err := fallback.Raw(FromJSON(data)).Collect()
+			wantErr = err
+			if gotErr == nil && wantErr == nil && !slices.EqualFunc(got, want, func(a, b jsontext.Value) bool { return bytes.Equal(a, b) }) {
+				t.Fatalf("%s/Raw differs from byteSimple=false", p.src)
+			}
+		}
+		if gotClass, wantClass := fuzzErrorClass(gotErr), fuzzErrorClass(wantErr); gotClass != wantClass {
+			t.Fatalf("%s/%s error class = %q (%v), byteSimple=false = %q (%v)", p.src, output, gotClass, gotErr, wantClass, wantErr)
+		}
+		if requireReject && (gotErr == nil || wantErr == nil) {
+			t.Fatalf("%s/%s on malformed JSON: byteSimple error = %v, byteSimple=false error = %v", p.src, output, gotErr, wantErr)
+		}
+	}
+}
+
 func FuzzStreamQuery(f *testing.F) {
 	for _, tc := range []struct{ query, doc string }{
 		{`$`, `{"a":[1,2,3],"b":true}`},
@@ -1641,6 +1716,12 @@ func FuzzStreamQuery(f *testing.F) {
 		{`$..*`, `{"a":[{"x":1},{"x":2}],"b":{"x":3}}`},
 		{`$.a[?@.x == $.target].x`, `{"a":[{"x":1},{"x":2}],"target":2}`},
 		{`$.items[?match(@.s, @.p)].s`, `{"items":[{"s":"a","p":"a{01}"},{"s":"\u0378","p":"[\\p{Cn}]"}]}`},
+		{`$.a[*]`, `{"a":[1,2],"tail":}`},
+		{`$.a`, `{"a":1e400}`},
+		{`$.missing`, `{"a":1e400}`},
+		{`$.a`, `{"a":1,"a":2}`},
+		{`$.A`, `{f`},
+		{`$`, `"\ud800"`},
 	} {
 		f.Add(tc.query, []byte(tc.doc), uint8(1))
 	}
@@ -1659,19 +1740,32 @@ func FuzzStreamQuery(f *testing.F) {
 		}
 		root, err := ParseJSON(data)
 		if err != nil {
+			// ParseJSON also rejects out-of-range numbers in otherwise valid
+			// JSON. Validate syntax independently so only malformed input is
+			// required to fail on both execution paths.
+			dec := newBufferedDecoder(data, nil)
+			_, syntaxErr := dec.ReadValue()
+			if syntaxErr == nil {
+				syntaxErr = expectEOF(dec)
+			}
+			fuzzByteSimpleDiff(t, p, data, syntaxErr != nil)
 			return
 		}
+		byteOff := *p
+		byteOff.byteSimple = false
 		reader := func() io.Reader { return &fuzzChunkReader{r: bytes.NewReader(data), chunk: 1 + int(chunk)%64} }
 		want := fuzzResultPrefix(t, p.Nodes(FromValue(root)))
 		for _, source := range []struct {
 			name string
+			path *Path
 			make func() Source
 		}{
-			{"JSON", func() Source { return FromJSON(data) }},
-			{"Reader", func() Source { return FromReader(reader()) }},
-			{"Decoder", func() Source { return FromDecoder(jsontext.NewDecoder(reader())) }},
+			{"JSON", p, func() Source { return FromJSON(data) }},
+			{"JSON/byte=false", &byteOff, func() Source { return FromJSON(data) }},
+			{"Reader", p, func() Source { return FromReader(reader()) }},
+			{"Decoder", p, func() Source { return FromDecoder(jsontext.NewDecoder(reader())) }},
 		} {
-			got := fuzzResultPrefix(t, p.Nodes(source.make()))
+			got := fuzzResultPrefix(t, source.path.Nodes(source.make()))
 			if len(got) != len(want) {
 				t.Fatalf("%s/%s returned %d nodes, want %d", query, source.name, len(got), len(want))
 			}
@@ -1680,11 +1774,11 @@ func FuzzStreamQuery(f *testing.F) {
 					t.Fatalf("%s/%s node %d differs from in-memory evaluation", query, source.name, i)
 				}
 			}
-			values := fuzzResultPrefix(t, p.Values(source.make()))
+			values := fuzzResultPrefix(t, source.path.Values(source.make()))
 			if !Array(values...).Equal(Array(nodeValues(want)...)) {
 				t.Fatalf("%s/%s values differ from in-memory evaluation", query, source.name)
 			}
-			raw := fuzzResultPrefix(t, p.Raw(source.make()))
+			raw := fuzzResultPrefix(t, source.path.Raw(source.make()))
 			if len(raw) != len(want) {
 				t.Fatalf("%s/%s returned %d raw values, want %d", query, source.name, len(raw), len(want))
 			}
@@ -2394,9 +2488,8 @@ func BenchmarkStreamKeptTail(b *testing.B) {
 	}
 }
 
-// BenchmarkStreamDirect compares, on a buffered stream, a wildcard followed by
-// singular segments evaluated on the text of each child (direct) with the same
-// plan evaluated on the token stream (token).
+// BenchmarkStreamDirect compares fused byte evaluation (byte), singular tails
+// evaluated on buffered values (direct), and the general token stream (token).
 func BenchmarkStreamDirect(b *testing.B) {
 	data := largeDocument(20000)
 	for _, tt := range []struct {
@@ -2419,15 +2512,21 @@ func BenchmarkStreamDirect(b *testing.B) {
 		{"Root", `$.target`},
 	} {
 		direct := MustParse(tt.query)
-		token := *direct
+		stream := *direct
+		stream.byteSimple = false
+		token := stream
 		token.streamPlans = slices.Clone(direct.streamPlans)
 		for i := range token.streamPlans {
 			token.streamPlans[i].direct = false
 		}
-		for _, v := range []struct {
+		variants := []struct {
 			name string
 			p    *Path
-		}{{"direct", direct}, {"token", &token}} {
+		}{{"byte", direct}, {"direct", &stream}, {"token", &token}}
+		if !direct.byteSimple {
+			variants = variants[1:]
+		}
+		for _, v := range variants {
 			b.Run(tt.name+"/Nodes/"+v.name, func(b *testing.B) {
 				b.SetBytes(int64(len(data)))
 				b.ReportAllocs()

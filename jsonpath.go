@@ -71,7 +71,7 @@ func (p *Parser) Parse(query string) (*Path, error) {
 		return nil, err
 	}
 	prefix, plans := streamPrefix(q, ps.absRef)
-	return &Path{src: query, q: q, streamPrefix: prefix, streamPlans: plans}, nil
+	return &Path{src: query, q: q, streamPrefix: prefix, streamPlans: plans, byteSimple: byteSimpleQuery(q)}, nil
 }
 
 // MustParse is like [Parser.Parse] but panics if the query is invalid.
@@ -109,6 +109,9 @@ type Path struct {
 	// selects children (see stream.go).
 	streamPrefix int
 	streamPlans  []streamPlan
+	// byteSimple selects direct evaluation on FromJSON bytes for queries whose
+	// selectors need neither backtracking nor the general evaluator.
+	byteSimple bool
 }
 
 // String returns the source text of the query, or "" for a nil or zero Path.

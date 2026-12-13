@@ -158,3 +158,46 @@ jobs:
           path: testdata/fuzz/
           if-no-files-found: ignore
           retention-days: 14
+
+  benchstat:
+    name: Benchmark regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    if: github.event_name == 'pull_request'
+    env:
+      BENCH_MAX_TIME_REGRESSION: "25"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: benchmarks/go.sum
+
+      - name: Benchmark current revision
+        run: scripts/benchstat.sh run /tmp/bench-new.txt
+
+      - name: Benchmark base revision
+        run: |
+          git fetch origin "${{ github.base_ref }}" --depth=1
+          git worktree add /tmp/jsonpath-base FETCH_HEAD
+          BENCH_DIR=/tmp/jsonpath-base scripts/benchstat.sh run /tmp/bench-old.txt
+
+      - name: Compare with benchstat
+        run: |
+          set -o pipefail
+          scripts/benchstat.sh compare /tmp/bench-old.txt /tmp/bench-new.txt | tee benchstat.txt
+
+      - name: Upload benchmark comparison
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchstat
+          path: benchstat.txt
+          if-no-files-found: ignore
+          retention-days: 14
