@@ -1420,6 +1420,7 @@ func (d *valueDecoder) tokenArray(dec *jsontext.Decoder) (*Value, error) {
 func (d *valueDecoder) tokenObject(dec *jsontext.Decoder) (*Value, error) {
 	var s stage[Member]
 	var names map[string]struct{} // built past dupNameThreshold, see duplicateName
+	var bloom uint64
 	for dec.PeekKind() != jsontext.KindEndObject {
 		if !fitsLen(s.n + 1) {
 			return nil, errValueTooLong
@@ -1430,7 +1431,7 @@ func (d *valueDecoder) tokenObject(dec *jsontext.Decoder) (*Value, error) {
 			return nil, err
 		}
 		key := d.nameOf(d.unquote(q, true))
-		if d.checkNames && duplicateName(s.entries(d.members), key, &names) {
+		if d.checkNames && duplicateName(s.entries(d.members), key, &names, &bloom) {
 			return nil, &jsontext.SyntacticError{
 				ByteOffset:  dec.InputOffset() - int64(len(q)),
 				JSONPointer: dec.StackPointer(),
@@ -1499,6 +1500,7 @@ func (d *valueDecoder) rawArray(b []byte, i int) (*Value, int, error) {
 func (d *valueDecoder) rawObject(b []byte, i int, names map[string]struct{}) (*Value, int, error) {
 	var s stage[Member]
 	var seen map[string]struct{} // built past dupNameThreshold, see duplicateName
+	var bloom uint64
 	for i = rawSpace(b, i+1); b[i] != '}'; i = rawNext(b, i) {
 		nameEnd, esc := rawStringEnd(b, i)
 		name := d.unquote(b[i:nameEnd], esc)
@@ -1514,7 +1516,7 @@ func (d *valueDecoder) rawObject(b []byte, i int, names map[string]struct{}) (*V
 			return nil, 0, errValueTooLong
 		}
 		key := d.nameOf(name)
-		if d.checkNames && duplicateName(s.entries(d.members), key, &seen) {
+		if d.checkNames && duplicateName(s.entries(d.members), key, &seen, &bloom) {
 			return nil, 0, jsontext.ErrDuplicateName
 		}
 		v, end, err := d.rawValue(b, i)
@@ -1788,42 +1790,80 @@ const dupNameThreshold = 64
 // duplicateName reports whether key is already the name of one of members, the
 // members of the object being decoded so far, and otherwise records it in
 // *names, which holds the names of the object once it grows past
-// dupNameThreshold.
-func duplicateName(members []Member, key string, names *map[string]struct{}) bool {
+// dupNameThreshold. bloom is the duplicate-name filter of the object, see
+// bloomAdd.
+func duplicateName(members []Member, key string, names *map[string]struct{}, bloom *uint64) bool {
+	if *names == nil && len(members) < dupNameThreshold {
+		if !bloomAdd(bloom, key) {
+			return false
+		}
+		for i := range members {
+			if members[i].Name == key {
+				return true
+			}
+		}
+		return false
+	}
 	return duplicateKeys(members, nil, key, names)
 }
 
 // duplicateStrings is duplicateName for an object whose names are held without
 // their values, as in the byte scanner's per-object name stages.
-func duplicateStrings(keys []string, key string, names *map[string]struct{}) bool {
+func duplicateStrings(keys []string, key string, names *map[string]struct{}, bloom *uint64) bool {
+	if *names == nil && len(keys) < dupNameThreshold {
+		if !bloomAdd(bloom, key) {
+			return false
+		}
+		for i := range keys {
+			if keys[i] == key {
+				return true
+			}
+		}
+		return false
+	}
 	return duplicateKeys(nil, keys, key, names)
+}
+
+// bloomAdd records key in the duplicate-name filter of an object and reports
+// whether a name with the same bit has already been recorded. The filter is
+// one word of bits keyed by the length and first and last bytes of the name: a
+// name whose bit is clear cannot have been recorded, so it is known to be new
+// without scanning the names decoded so far. False positives (two names
+// sharing a bit) only cost one scan, so no false negative is possible.
+func bloomAdd(bloom *uint64, key string) bool {
+	n := len(key)
+	h := uint64(n)
+	if n > 0 {
+		h = h*31 + uint64(key[0])
+		if n > 1 {
+			h = h*31 + uint64(key[n-1])
+		}
+	}
+	bit := uint64(1) << (h & 63)
+	if *bloom&bit != 0 {
+		return true
+	}
+	*bloom |= bit
+	return false
 }
 
 // duplicateKeys is the common implementation of duplicateName and
 // duplicateStrings. Exactly one of members and keys is non-nil.
 func duplicateKeys(members []Member, keys []string, key string, names *map[string]struct{}) bool {
-	n := len(members)
-	if members == nil {
-		n = len(keys)
-	}
-	nameAt := func(i int) string {
-		if members != nil {
-			return members[i].Name
-		}
-		return keys[i]
-	}
 	if *names == nil {
-		if n < dupNameThreshold {
-			for i := range n {
-				if nameAt(i) == key {
-					return true
-				}
-			}
-			return false
+		n := len(members)
+		if members == nil {
+			n = len(keys)
 		}
 		m := make(map[string]struct{}, 2*n)
-		for i := range n {
-			m[nameAt(i)] = struct{}{}
+		if members != nil {
+			for i := range members {
+				m[members[i].Name] = struct{}{}
+			}
+		} else {
+			for _, k := range keys {
+				m[k] = struct{}{}
+			}
 		}
 		*names = m
 	}

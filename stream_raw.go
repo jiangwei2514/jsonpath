@@ -138,7 +138,10 @@ func findElem(raw []byte, at int, idx int64) (int, bool) {
 // rawSpace returns the index of the first byte of b from i on that is not
 // JSON whitespace.
 func rawSpace(b []byte, i int) int {
-	for ; i < len(b); i++ {
+	// Testing for a byte above ' ' in the loop condition keeps the function
+	// small enough for rawNext to inline it: the delimiter or value that
+	// follows a value is above ' ', so most calls leave the loop at once.
+	for ; i < len(b) && b[i] <= ' '; i++ {
 		switch b[i] {
 		case ' ', '\t', '\r', '\n':
 		default:

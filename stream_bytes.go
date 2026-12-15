@@ -1,8 +1,10 @@
 package jsonpath
 
 import (
+	"encoding/binary"
 	"encoding/json/jsontext"
 	"errors"
+	"math/bits"
 	"reflect"
 	"strings"
 	"unicode/utf8"
@@ -254,6 +256,7 @@ func (e *byteEvaluator) object(i int, loc *location, depth int) bool {
 	first := true
 	var stage stage[string]
 	var seen map[string]struct{}
+	var bloom uint64
 	for {
 		e.at = rawSpace(e.data, e.at)
 		if e.at < len(e.data) && e.data[e.at] == '}' {
@@ -269,7 +272,7 @@ func (e *byteEvaluator) object(i int, loc *location, depth int) bool {
 		if !ok {
 			return false
 		}
-		if duplicateStrings(stage.entries(e.names), key, &seen) {
+		if duplicateStrings(stage.entries(e.names), key, &seen, &bloom) {
 			return e.fail(errByteSyntax)
 		}
 		stage.add(&e.names, key)
@@ -405,6 +408,7 @@ func (e *byteEvaluator) skipObject(depth int) bool {
 	first := true
 	var stage stage[string]
 	var seen map[string]struct{}
+	var bloom uint64
 	for {
 		e.at = rawSpace(e.data, e.at)
 		if e.at < len(e.data) && e.data[e.at] == '}' {
@@ -420,7 +424,7 @@ func (e *byteEvaluator) skipObject(depth int) bool {
 		if !ok {
 			return false
 		}
-		if duplicateStrings(stage.entries(e.names), key, &seen) {
+		if duplicateStrings(stage.entries(e.names), key, &seen, &bloom) {
 			return e.fail(errByteSyntax)
 		}
 		stage.add(&e.names, key)
@@ -584,6 +588,7 @@ func (e *byteEvaluator) decodeObject(depth int) (*Value, bool) {
 	first := true
 	var stage stage[Member]
 	var seen map[string]struct{}
+	var bloom uint64
 	for {
 		e.at = rawSpace(e.data, e.at)
 		if e.at < len(e.data) && e.data[e.at] == '}' {
@@ -602,7 +607,7 @@ func (e *byteEvaluator) decodeObject(depth int) (*Value, bool) {
 		}
 		key := e.vd.nameOf(e.vd.unquote(e.data[e.at:end], esc))
 		e.at = end
-		if duplicateName(stage.entries(e.vd.members), key, &seen) {
+		if duplicateName(stage.entries(e.vd.members), key, &seen, &bloom) {
 			e.fail(errByteSyntax)
 			return nil, false
 		}
@@ -676,6 +681,35 @@ func (e *byteEvaluator) popNames(stage *stage[string]) {
 	}
 }
 
+// SWAR (SIMD within a register) helpers. They examine eight input bytes at a
+// time, which is what makes validating a document with long strings and names
+// cheap: the per-byte work of scanJSONString then only happens for the bytes
+// that need it.
+const (
+	swarOne    = 0x0101010101010101
+	swarHigh   = 0x8080808080808080
+	swarQuote  = 0x2222222222222222 // '"'
+	swarEscape = 0x5c5c5c5c5c5c5c5c // '\\'
+	swarSpace  = 0x2020202020202020 // 0x20
+)
+
+// stringSpecial returns a word whose byte i has its high bit set when byte i of
+// w is one of the bytes scanJSONString handles one by one: a quote, a
+// backslash, a control byte, or a non-ASCII byte. The lowest set bit, divided
+// by eight, is the offset in w of the first such byte.
+//
+// Each test is exact for the bytes it targets, and a borrow only propagates to
+// higher bytes, so no bit is ever set below the first special byte.
+func stringSpecial(w uint64) uint64 {
+	quote := w ^ swarQuote
+	escape := w ^ swarEscape
+	// Bytes below 0x20 borrow when 0x20 is subtracted from them. Non-ASCII
+	// bytes already have their high bit set in w, so the two can be combined.
+	return (quote-swarOne)&^quote&swarHigh |
+		(escape-swarOne)&^escape&swarHigh |
+		(w|(w-swarSpace))&swarHigh
+}
+
 // scanJSONString returns the end of the string at start and whether it has an
 // escape. It validates JSON escapes, control characters and UTF-8, unlike
 // rawStringEnd, whose input was already validated by jsontext.
@@ -683,19 +717,28 @@ func scanJSONString(data []byte, start int) (end int, escaped, ok bool) {
 	if start >= len(data) || data[start] != '"' {
 		return start, false, false
 	}
-	nonASCII := false
-	for i := start + 1; i < len(data); i++ {
+	n := len(data)
+	i := start + 1
+	for i < n {
+		// Skip the ordinary ASCII bytes eight at a time. When the word holds a
+		// special byte, jump straight to the first one instead of walking to
+		// it.
+		if i+8 <= n {
+			m := stringSpecial(binary.LittleEndian.Uint64(data[i:]))
+			if m == 0 {
+				i += 8
+				continue
+			}
+			i += bits.TrailingZeros64(m) >> 3
+		}
 		c := data[i]
 		switch {
 		case c == '"':
-			if nonASCII && !utf8.Valid(data[start+1:i]) {
-				return start, false, false
-			}
 			return i + 1, escaped, true
 		case c == '\\':
 			escaped = true
 			i++
-			if i >= len(data) {
+			if i >= n {
 				return start, false, false
 			}
 			switch data[i] {
@@ -709,7 +752,7 @@ func scanJSONString(data []byte, start int) (end int, escaped, ok bool) {
 				case value >= 0xd800 && value <= 0xdbff:
 					// A high surrogate must be immediately followed by an
 					// escaped low surrogate, as required by jsontext.
-					if i+10 >= len(data) || data[i+5] != '\\' || data[i+6] != 'u' {
+					if i+10 >= n || data[i+5] != '\\' || data[i+6] != 'u' {
 						return start, false, false
 					}
 					low, valid := scanHex4(data, i+7)
@@ -728,8 +771,18 @@ func scanJSONString(data []byte, start int) (end int, escaped, ok bool) {
 		case c < 0x20:
 			return start, false, false
 		case c >= utf8.RuneSelf:
-			nonASCII = true
+			// Validate the run of non-ASCII bytes on its own: ASCII bytes
+			// cannot be part of a multi-byte rune, so this avoids validating
+			// the whole string again at the closing quote.
+			runStart := i
+			for i+1 < n && data[i+1] >= utf8.RuneSelf {
+				i++
+			}
+			if !utf8.Valid(data[runStart : i+1]) {
+				return start, false, false
+			}
 		}
+		i++
 	}
 	return start, false, false
 }
