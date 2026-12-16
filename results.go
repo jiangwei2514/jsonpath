@@ -84,7 +84,7 @@ func (r Results[T]) All() iter.Seq2[T, error] {
 			r.walk(r.src.value, yield)
 			return
 		}
-		err := r.run(func(v T) bool { return yield(v, nil) }, false, false)
+		err := r.run(func(v T) bool { return yield(v, nil) }, false, false, false)
 		if err != nil {
 			var zero T
 			yield(zero, err)
@@ -119,22 +119,47 @@ func (r Results[T]) Collect() ([]T, error) {
 		}
 		return nil, nil
 	}
-	if r.src.in.kind == sourceJSON && r.path.streamPrefix == 0 && r.kind != resultRaw {
+	if r.src.in.kind == sourceJSON && r.path.streamPrefix == 0 && !r.path.byteSimple && r.kind != resultRaw {
 		root, err := ParseJSON(r.src.in.data, r.src.in.opts...)
 		if err != nil {
 			return nil, documentError(err)
 		}
 		return r.collectValue(root), nil
 	}
-	var out []T
+	var st struct {
+		out    []T
+		chunks *sliceBuilder[T]
+	}
 	err := r.run(func(v T) bool {
-		out = append(out, v)
+		// Keep a small result in an ordinary slice so that collecting a
+		// single value does not allocate a builder. Larger results switch
+		// to chunked collection to avoid repeated growth and copying.
+		if st.chunks == nil && len(st.out) == builderSwitchLimit {
+			st.chunks = &sliceBuilder[T]{contig: st.out, n: len(st.out)}
+			st.out = nil
+		}
+		if st.chunks != nil {
+			st.chunks.add(v)
+		} else {
+			st.out = append(st.out, v)
+		}
 		return true
-	}, true, true)
+	}, true, true, true)
 	if err != nil {
+		if r.src.in.kind == sourceJSON && len(r.src.in.opts) == 0 && r.path.streamPrefix == 0 && r.path.byteSimple && r.kind != resultRaw {
+			// Without the byte path this branch parses the whole document
+			// first, and ParseJSON has its own error precedence and
+			// diagnostics for malformed input.
+			if _, parseErr := ParseJSON(r.src.in.data); parseErr != nil {
+				return nil, documentError(parseErr)
+			}
+		}
 		return nil, err
 	}
-	return out, nil
+	if st.chunks != nil {
+		return st.chunks.finish(), nil
+	}
+	return st.out, nil
 }
 
 // One returns the only result, ErrNoMatch if there are none, or
@@ -258,7 +283,7 @@ func (r Results[T]) takeFirst(limit int) (first T, count int, err error) {
 		}
 		count++
 		return count < limit
-	}, true, true)
+	}, true, true, false)
 	return
 }
 
@@ -312,7 +337,7 @@ func (r Results[T]) walk(root *Value, yield func(T, error) bool) {
 // run keeps transport, output conversion and completion policy independent.
 // It evaluates JSON, Reader and Decoder sources only: the terminal operations
 // handle a decoded value themselves.
-func (r Results[T]) run(yield func(T) bool, retain, complete bool) error {
+func (r Results[T]) run(yield func(T) bool, retain, complete, share bool) error {
 	in := r.src.in
 	if in.kind == sourceJSON && len(in.opts) == 0 && r.path.byteSimple {
 		return r.runBytes(yield, complete)
@@ -350,6 +375,7 @@ func (r Results[T]) run(yield func(T) bool, retain, complete bool) error {
 	if in.kind == sourceJSON {
 		s.buffered, s.vd.buffered, s.input = true, true, in.data
 	}
+	s.shareValues = share
 	depth := dec.StackDepth()
 	s.run()
 	if s.err != nil {
@@ -387,6 +413,8 @@ func (r Results[T]) runBytes(yield func(T) bool, complete bool) error {
 	e := &byteEvaluator{
 		data:   r.src.in.data,
 		segs:   r.path.q.segments,
+		plans:  r.path.bytePlans,
+		prefix: r.path.streamPrefix,
 		static: r.path.q.staticLoc,
 		tail:   staticTail(r.path.q.segments),
 	}
@@ -432,7 +460,7 @@ func (r Results[T]) byteValidationError(e *byteEvaluator, complete bool) error {
 		}
 		seen++
 		return seen < stopAt
-	}, false, complete)
+	}, false, complete, false)
 	if err == nil {
 		// A scanner bug must not turn invalid fast-path behavior into success.
 		return documentError(errors.New("jsonpath: byte scanner rejected a valid JSON document"))

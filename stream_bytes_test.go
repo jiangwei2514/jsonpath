@@ -23,11 +23,20 @@ func TestByteSimpleQuery(t *testing.T) {
 		{`$.*`, true},
 		{`$[ 0 ]`, true},
 		{`$`, false},
-		{`$..a`, false},
-		{`$.a[-1]`, false},
-		{`$.a[0,1]`, false},
-		{`$.a[0:1]`, false},
-		{`$.a[?@.b]`, false},
+		{`$..a`, true},
+		{`$..a.b`, true},
+		{`$..[0,1]`, true},
+		{`$..[0,*]`, false},
+		{`$..[0:1]`, false},
+		{`$..*`, false},
+		{`$..[?@.a]`, false},
+		{`$..['a',1]`, true},
+		{`$.a[-1]`, true},
+		{`$.a[0,1]`, true},
+		{`$.a[0:1]`, true},
+		{`$.a[?@.b]`, true},
+		{`$.a[?@.b].c`, true},
+		{`$.a[::0]`, false},
 	} {
 		if got := MustParse(tt.query).byteSimple; got != tt.want {
 			t.Errorf("%s: byteSimple = %t, want %t", tt.query, got, tt.want)
@@ -59,8 +68,10 @@ func TestByteSelectorCapabilityCoverage(t *testing.T) {
 			want = byteSelectorWildcard
 		case *indexSelector:
 			want = byteSelectorIndex
-		case *sliceSelector, *filterSelector:
-			want = byteSelectorUnsupported
+		case *sliceSelector:
+			want = byteSelectorSlice
+		case *filterSelector:
+			want = byteSelectorFilter
 		default:
 			t.Fatalf("type switch does not cover %T", sel)
 		}
@@ -304,5 +315,245 @@ func TestByteSimpleRawBorrowsInput(t *testing.T) {
 	at := bytes.Index(data, raw)
 	if at < 0 || &data[at] != &raw[0] || cap(raw) != len(raw) || string(raw) != `{"b":2}` {
 		t.Fatalf("Raw = %q, offset %d, cap %d; want borrowed object text", raw, at, cap(raw))
+	}
+}
+
+// TestByteSimpleExtendedAgainstStream checks the byte evaluator's extended
+// selectors against the general token-stream path: filters, positive and
+// negative slices, multiple and negative indexes, and name/index descendants.
+func TestByteSimpleExtendedAgainstStream(t *testing.T) {
+	docs := []string{
+		`{"a":[{"id":1,"price":10,"tags":["x","y"]},{"id":2,"price":20,"tags":[]},null,3],"b":{"id":4,"price":5},"target":2,"":{"":0}}`,
+		`[[{"id":"a"},{"id":"b"}],{"id":"c","nested":{"id":"d"}},"x"]`,
+		`{"a":{"k1":{"v":1},"k2":{"v":2}},"a2":[0,1,2,3,4]}`,
+		`{"\u0061":[{"\u0062":"first"},{"b":"second"}]}`,
+	}
+	queries := []string{
+		`$.a[?@.price < 15].id`,
+		`$.a[?@.price < 15 && @.id >= 1].id`,
+		`$.a[?@.price >= 100 || @.id == 2].id`,
+		`$.a[?!(@.id == 1)].id`,
+		`$.a[?@.tags[*]].id`,
+		`$.a[?length(@.tags) == 2].id`,
+		`$.a[?@ == null]`,
+		`$.b[?@.price == 5].id`,
+		`$..id`,
+		`$..[0]`,
+		`$['a','b'].id`,
+		`$['b','a'].id`,
+		`$.a[*].tags[0]`,
+		`$.a[*].tags[-1]`,
+		`$.a[0:3].id`,
+		`$.a[-2:].id`,
+		`$.a[:-1].id`,
+		`$.a[::2].id`,
+		`$.a[-2].id`,
+		`$.a[-1,0].id`,
+		`$.a[0,-1]`,
+		`$.a[2,1,0]`,
+		`$.a[-5:-1:2].id`,
+		`$.a[?@.tags[-1] == 'y'].id`,
+		`$.a[?@.tags[0:1]].id`,
+		`$..['id','nested']`,
+		`$..[0,1]`,
+		`$.a..id`,
+	}
+	tested := 0
+	for _, doc := range docs {
+		for _, query := range queries {
+			p := MustParse(query)
+			if !p.byteSimple {
+				continue
+			}
+			tested++
+			fallback := *p
+			fallback.byteSimple = false
+			source := func() Source { return FromJSON([]byte(doc)) }
+			wantNodes := mustResult(fallback.Nodes(source()).Collect())
+			wantValues := mustResult(fallback.Values(source()).Collect())
+			wantRaw := mustResult(fallback.Raw(source()).Collect())
+			checkResults(t, func() Results[Node] { return p.Nodes(source()) }, wantNodes)
+			checkResults(t, func() Results[*Value] { return p.Values(source()) }, wantValues)
+			checkResults(t, func() Results[jsontext.Value] { return p.Raw(source()) }, wantRaw)
+		}
+	}
+	if tested == 0 {
+		t.Fatal("no query exercised the byte evaluator")
+	}
+}
+
+// TestByteSimpleTerminals checks early stopping on the extended byte path.
+func TestByteSimpleTerminals(t *testing.T) {
+	const doc = `{"a":[{"id":1},{"id":2},{"id":3}],"b":{"id":4}}`
+	queries := []string{`$.a[?@.id > 0].id`, `$.a[-3:].id`, `$.a[1,0].id`, `$..id`, `$.a[0:2].id`}
+	for _, query := range queries {
+		p := MustParse(query)
+		if !p.byteSimple {
+			t.Fatalf("%s did not use the byte path", query)
+		}
+		fallback := *p
+		fallback.byteSimple = false
+		source := func() Source { return FromJSON([]byte(doc)) }
+		for _, tt := range []struct {
+			name string
+			run  func(*Path) (any, error)
+		}{
+			{"FirstValues", func(p *Path) (any, error) {
+				v, ok, err := p.Values(source()).First()
+				return []any{v, ok}, err
+			}},
+			{"FirstRaw", func(p *Path) (any, error) {
+				v, ok, err := p.Raw(source()).First()
+				return []any{v, ok}, err
+			}},
+			{"OneValues", func(p *Path) (any, error) {
+				v, err := p.Values(source()).One()
+				return []any{v}, err
+			}},
+		} {
+			got, gotErr := tt.run(p)
+			want, wantErr := tt.run(&fallback)
+			if (gotErr == nil) != (wantErr == nil) || gotErr != nil && gotErr.Error() != wantErr.Error() {
+				t.Errorf("%s/%s error = %v, want %v", query, tt.name, gotErr, wantErr)
+				continue
+			}
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Errorf("%s/%s = %v, want %v", query, tt.name, got, want)
+			}
+		}
+	}
+}
+
+// TestByteSimpleKeptDecodingParity checks that the byte evaluator keeps,
+// decodes and validates filter candidates and kept values exactly as the
+// general streamer does: the same results, Raw text, and errors are expected
+// for Nodes, Values and Raw, including errors in malformed or out-of-range
+// numbers that only one path might decode.
+func TestByteSimpleKeptDecodingParity(t *testing.T) {
+	cases := []struct{ doc, query string }{
+		// Raw text and borrowing of kept values followed by a direct tail.
+		{`{"a":[{"id":"\u0061"},{"id":"\u0062"},{"id":"\u0063"}]}`, `$.a[0,1].id`},
+		{`{"a":[{"id":"\u0061"},{"id":"\u0062"},{"id":"\u0063"}]}`, `$.a[1,0].id`},
+		{`{"a":{"id":"\u0061"},"b":{"id":"\u0062"}}`, `$['b','a'].id`},
+		{`{"a":[{"b":{"id":"\u0061"}},{"b":{"id":"\u0062"}}]}`, `$.a[0,1].b.id`},
+		{`{"a":[{"id":1},{"id":2}]}`, `$.a[0,1]`},
+		// Filter candidates are decoded like the streamer's projected or full
+		// candidate, and a predicate error is reported as the streamer reports it.
+		{`[1e400]`, `$[?@.v]`},
+		{`[{"v":1},1e400]`, `$[?@.v]`},
+		{`{"a":[{"ok":1,"bad":1e400}]}`, `$.a[?@.ok == 2]`},
+		{`{"a":[{"ok":1,"bad":1e400}]}`, `$.a[?@.ok == 2].bad`},
+		{`{"a":[{"ok":1,"bad":1e400}]}`, `$.a[?@.ok == 1].bad`},
+		{`{"a":[{"ok":1,"":1e400}]}`, `$.a[?@.ok && @.ok].bad`},
+		{`{"a":[{"ok":1,"v":1e400}]}`, `$.a[?@.ok == 2].v`},
+		{`{"a":[{"ok":1,"v":"\u0061"}]}`, `$.a[?@.ok == 1].v`},
+		{`{"a":[{"ok":1,"v":{"x":1e400,"y":2}}]}`, `$.a[?@.ok == 1].v.y`},
+		{`{"a":[{"ok":1,"v":{"x":"\u0061","y":"\u0062"}}]}`, `$.a[?@.ok && @.ok].v.y`},
+		// Negative-end slices and windows decode the same elements.
+		{`{"a":[{"id":1},{"id":2},null,1e4003]}`, `$.a[:-1]`},
+		{`{"a":[{"id":1,"x":1e400},{"id":2}]}`, `$.a[:-1].id`},
+		{`{"a":[{"x":1e400,"v":2}]}`, `$.a[-1:]['v','w']`},
+		{`{"a":[{"x":1e400,"v":2}]}`, `$.a[-1]['v','w']`},
+		{`{"a":[{"bad":1e400},{"ok":1}]}`, `$.a[2,1,0]`},
+		// Descendant subtrees are decoded and encoded compactly.
+		{`{"a":{"id":"\u0061"},"b":{"id":"\u0062"}}`, `$..id`},
+		{`{"a":{"id":"\u0061"},"b":{"id":"\u0062"}}`, `$['b','a']..id`},
+		// Completion diagnostics match the general streamer.
+		{`{"b":{"id":1},"t":}`, `$['b','a'].id`},
+		{`{"a":{"x":1e400,"y":2}}`, `$.a.b`},
+		{`{"a":[{"id":1,"v":"x"},{"id":2,"v":1e400[1,2]}]}`, `$.a[*].v`},
+		{`{"a":[{"id":1,"v":"x"},{"id":2,"v":1e400[1,2]}]}`, `$.a[1].v`},
+		{`{"a":[{"id":1,"v":"x"},{"id":2,"v":1e400+1}]}`, `$.a[1].v`},
+	}
+	for _, tc := range cases {
+		p := MustParse(tc.query)
+		if !p.byteSimple {
+			t.Fatalf("%s: query is not on the byte path", tc.query)
+		}
+		fallback := *p
+		fallback.byteSimple = false
+		for _, kind := range []string{"nodes", "values", "raw", "first", "one", "all"} {
+			run := func(pp *Path) (string, error) {
+				source := func() Source { return FromJSON([]byte(tc.doc)) }
+				var b strings.Builder
+				switch kind {
+				case "nodes":
+					ns, err := pp.Nodes(source()).Collect()
+					for _, n := range ns {
+						fmt.Fprintf(&b, "%s@%s|", n.Value.AppendJSON(nil), nodePaths([]Node{n})[0])
+					}
+					return b.String(), err
+				case "values":
+					vs, err := pp.Values(source()).Collect()
+					for _, v := range vs {
+						fmt.Fprintf(&b, "%s|", v.AppendJSON(nil))
+					}
+					return b.String(), err
+				case "raw":
+					vs, err := pp.Raw(source()).Collect()
+					for _, v := range vs {
+						fmt.Fprintf(&b, "%s|", bytes.Clone(v))
+					}
+					return b.String(), err
+				case "first":
+					n, ok, err := pp.Nodes(source()).First()
+					return fmt.Sprintf("%t:%s@%s", ok, n.Value.AppendJSON(nil), nodePaths([]Node{n})[0]), err
+				case "one":
+					v, err := pp.Values(source()).One()
+					if err != nil {
+						return "", err
+					}
+					return string(v.AppendJSON(nil)), nil
+				default:
+					var err error
+					for v, e := range pp.Raw(source()).All() {
+						if e != nil {
+							err = e
+							break
+						}
+						fmt.Fprintf(&b, "%s|", bytes.Clone(v))
+					}
+					return b.String(), err
+				}
+			}
+			got, gotErr := run(p)
+			want, wantErr := run(&fallback)
+			if fuzzErrorClass(gotErr) != fuzzErrorClass(wantErr) ||
+				gotErr != nil && wantErr != nil && gotErr.Error() != wantErr.Error() {
+				t.Errorf("%s on %s %s: error = %v, stream error = %v", tc.query, tc.doc, kind, gotErr, wantErr)
+				continue
+			}
+			if gotErr == nil && got != want {
+				t.Errorf("%s on %s %s:\n got %s\nwant %s", tc.query, tc.doc, kind, got, want)
+			}
+		}
+	}
+}
+
+// TestByteSimpleAllEarlyStopKept checks that a kept selector does not scan
+// past the first result when All stops early: a malformed member after that
+// result must not be observed, as with the general streamer.
+func TestByteSimpleAllEarlyStopKept(t *testing.T) {
+	for _, tc := range []struct{ doc, query string }{
+		{`{"b":{"id":1},"t":}`, `$['b','a'].id`},
+		{`{"a":[{"id":1}],"t":}`, `$.a[0,1].id`},
+		{`{"a":[{"id":1}],"t":}`, `$.a[0].id`},
+	} {
+		first := func(byteSimple bool) (string, error) {
+			p := MustParse(tc.query)
+			p.byteSimple = byteSimple
+			for v, err := range p.Nodes(FromJSON([]byte(tc.doc))).All() {
+				if err != nil {
+					return "", err
+				}
+				return v.Value.String(), nil
+			}
+			return "", nil
+		}
+		got, gotErr := first(true)
+		want, wantErr := first(false)
+		if got != want || gotErr != wantErr || (gotErr != nil && gotErr.Error() != wantErr.Error()) {
+			t.Errorf("%s on %s: All early stop = %q, %v; want %q, %v", tc.query, tc.doc, got, gotErr, want, wantErr)
+		}
 	}
 }

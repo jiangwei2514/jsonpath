@@ -85,6 +85,20 @@ func planFor(s *segment, segs []*segment, i int) (streamPlan, bool) {
 	if s.descendant {
 		return streamPlan{}, false
 	}
+	return selectorPlan(s, segs, i)
+}
+
+// bytePlanFor returns the plan that evaluates s in byteEvaluator, including
+// descendant segments. Its selector capabilities are the same as planFor's;
+// only the descendant flag is handled by the evaluator itself.
+func bytePlanFor(s *segment, segs []*segment, i int) (streamPlan, bool) {
+	return selectorPlan(s, segs, i)
+}
+
+// selectorPlan returns how the selectors of s select children. s.descendant is
+// handled by the caller: the streamer refuses it, while byteEvaluator applies
+// the same selector plan at every node of the descendant subtree.
+func selectorPlan(s *segment, segs []*segment, i int) (streamPlan, bool) {
 	if len(s.selectors) > 1 {
 		return keyedPlan(s.selectors)
 	}

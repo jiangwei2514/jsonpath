@@ -71,7 +71,28 @@ func (p *Parser) Parse(query string) (*Path, error) {
 		return nil, err
 	}
 	prefix, plans := streamPrefix(q, ps.absRef)
-	return &Path{src: query, q: q, streamPrefix: prefix, streamPlans: plans, byteSimple: byteSimpleQuery(q)}, nil
+	byteSimple := !ps.absRef && byteSimpleQuery(q)
+	var bytePlans []streamPlan
+	if byteSimple {
+		if prefix == len(q.segments) {
+			bytePlans = plans
+		} else {
+			// Keep the plans of the streamed prefix, including their direct
+			// flags, and compile the segments the streamer leaves to the walker.
+			bytePlans = make([]streamPlan, len(q.segments))
+			copy(bytePlans, plans)
+			for i := prefix; i < len(q.segments); i++ {
+				p, ok := bytePlanFor(q.segments[i], q.segments, i)
+				if !ok {
+					byteSimple = false
+					bytePlans = nil
+					break
+				}
+				bytePlans[i] = p
+			}
+		}
+	}
+	return &Path{src: query, q: q, streamPrefix: prefix, streamPlans: plans, byteSimple: byteSimple, bytePlans: bytePlans}, nil
 }
 
 // MustParse is like [Parser.Parse] but panics if the query is invalid.
@@ -112,6 +133,10 @@ type Path struct {
 	// byteSimple selects direct evaluation on FromJSON bytes for queries whose
 	// selectors need neither backtracking nor the general evaluator.
 	byteSimple bool
+	// bytePlans holds the selector plans used by the byte evaluator. For a
+	// wholly streamable query it is streamPlans; a query with a descendant
+	// segment needs plans for the segments the streamer leaves to the walker.
+	bytePlans []streamPlan
 }
 
 // String returns the source text of the query, or "" for a nil or zero Path.

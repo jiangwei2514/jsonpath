@@ -78,6 +78,7 @@ func (q *query) collect(root, cur *Value, loc *location) []Node {
 		return nil
 	}
 	w := walker{root: root, segs: q.segments, lazy: q.lazy}
+	w.out.initial = minNodesCap
 	start := q.start(root, cur)
 	if q.prefixLen > 0 && loc != nil {
 		// As above, a non-nil loc means an absolute query at the root: the
@@ -91,7 +92,7 @@ func (q *query) collect(root, cur *Value, loc *location) []Node {
 	}
 	w.start(loc)
 	w.walk(0, start)
-	return w.out
+	return w.out.finish()
 }
 
 // collectValues is like collect but returns only the values of the resulting
@@ -108,7 +109,7 @@ func (q *query) collectValues(root, cur *Value, limit int) []*Value {
 	}
 	w := walker{root: root, segs: q.segments, limit: limit, mode: collectValueNodes}
 	w.walk(0, q.start(root, cur))
-	return w.vals
+	return w.vals.finish()
 }
 
 // firstValue evaluates q until it finds limit nodes, which must be at least 1,
@@ -221,8 +222,8 @@ type walker struct {
 	// yield receives the result nodes and returns false to stop. If yield is
 	// nil, the result nodes are collected according to mode.
 	yield func(Node) bool
-	out   []Node
-	vals  []*Value
+	out   sliceBuilder[Node]
+	vals  sliceBuilder[*Value]
 	limit int // stop after this many results (0 means no limit)
 	mode  walkMode
 	found bool   // a result node was reached (stopAtFirst)
@@ -363,8 +364,8 @@ func (w *walker) walk(i int, v *Value) bool {
 	}
 	switch w.mode {
 	case collectValueNodes:
-		w.vals = append(w.vals, v)
-		return w.limit == 0 || len(w.vals) < w.limit
+		w.vals.add(v)
+		return w.limit == 0 || w.vals.len() < w.limit
 	case stopAtFirst:
 		w.found = true
 		return false
@@ -384,13 +385,8 @@ func (w *walker) walk(i int, v *Value) bool {
 		w.count++
 		return w.count < w.limit
 	}
-	if w.out == nil {
-		// A nodelist grown from nil reallocates at 1, 2 and 4 nodes, which
-		// costs a query that selects a few nodes more than locating them.
-		w.out = make([]Node, 0, minNodesCap)
-	}
-	w.out = append(w.out, Node{Value: v, loc: w.loc()})
-	return w.limit == 0 || len(w.out) < w.limit
+	w.out.add(Node{Value: v, loc: w.loc()})
+	return w.limit == 0 || w.out.len() < w.limit
 }
 
 // minNodesCap is the capacity of the nodelist a walker allocates for its

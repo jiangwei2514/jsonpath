@@ -131,10 +131,16 @@ type streamer struct {
 	buffered bool
 	// input is the FromJSON byte slice a buffered dec reads, or nil for other
 	// sources. Raw text is taken from it (see readRaw) and outlives the stream.
-	input   []byte
-	stopped bool // the consumer stopped the iteration
-	err     error
-	bufs    []streamBuf // per streamed segment, allocated on demand
+	input []byte
+	// shareValues lets successive decoded values share leaf and text slabs
+	// when the terminal operation retains the results (Collect). Retaining a
+	// result can then retain the bounded slab of its siblings, as it already
+	// does for a buffered FromJSON stream. All keeps each value standalone so
+	// that a value the consumer retains keeps no siblings alive.
+	shareValues bool
+	stopped     bool // the consumer stopped the iteration
+	err         error
+	bufs        []streamBuf // per streamed segment, allocated on demand
 	// name holds the name of the member a filter tests, see filter.
 	name []byte
 	// tested is the scratch slice of observed members a simple filter tests,
@@ -340,7 +346,7 @@ func (s *streamer) emit(v *Value, loc *location, i int) bool {
 
 // decode reads the next value of the decoder, which goes on to be evaluated.
 func (s *streamer) decode() (*Value, error) {
-	if s.buffered {
+	if s.buffered || s.shareValues {
 		return s.vd.decodeShared(s.dec)
 	}
 	return s.vd.decode(s.dec)

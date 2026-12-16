@@ -166,7 +166,7 @@ Node slices passed to callbacks are read-only; `slices.Clone` them to retain. Se
 
 ## Streaming and memory
 
-The longest streamable prefix of a query is evaluated while reading; the rest runs in memory on the selected subtree. For `FromJSON`, paths made of names, non-negative indexes and wildcards can instead use a fused byte evaluator: it validates and navigates the input in one pass, without constructing a token stream. The default `ParseJSON` similarly validates and builds its tree in one pass; explicit decoder options retain the general decoder.
+The longest streamable prefix of a query is evaluated while reading; the rest runs in memory on the selected subtree. For `FromJSON`, queries made of names and indexes (including negatives and multiple selectors), wildcards, positive-step slices, filters, and descendant segments with name/index selectors can instead use a fused byte evaluator: it validates and navigates the input directly, without constructing a token stream or tree. The default `ParseJSON` similarly validates and builds its tree in one pass; explicit decoder options retain the general decoder.
 
 Streaming is an optimization, not a constant-memory guarantee — memory depends on what must be kept:
 
@@ -176,7 +176,7 @@ Streaming is an optimization, not a constant-memory guarantee — memory depends
 | Multi-selectors such as `[0,1]`, `['b','a']` | Streamed; early matches buffered to keep selector order |
 | Negative indexes / slice bounds such as `[-1]`, `[:-1]` | Bounded tail window of raw values |
 | Filters using only `@` | One candidate at a time, decoding only needed members |
-| Descendants `..`, negative-step slices | Current subtree decoded |
+| Descendants `..`, negative-step slices | Current subtree decoded; `FromJSON` name/index descendants scan validated bytes directly |
 | Filters referring to `$` | Whole document decoded |
 
 Projections such as `$.a.b[*].c` benefit most. Documents larger than memory can be queried as long as the selected values and buffers fit.
