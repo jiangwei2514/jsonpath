@@ -306,10 +306,10 @@ func (r Results[T]) walk(root *Value, yield func(T, error) bool) {
 			return yield(any(jsontext.Value(n.Value.AppendJSON(nil))).(T), nil)
 		}
 	}
-	q := r.path.q
-	if q.singular && (!nodes || q.staticLoc != nil || len(q.segments) == 0) {
+	q := &r.path.q
+	if q.singular && (!nodes || q.staticLoc() != nil || len(q.segments) == 0) {
 		if v := q.evalSingular(root, root); v != nil {
-			loc := q.staticLoc
+			loc := q.staticLoc()
 			if nodes && loc == nil {
 				loc = rootLocation
 			}
@@ -327,7 +327,7 @@ func (r Results[T]) walk(root *Value, yield func(T, error) bool) {
 				return
 			}
 			w.segs = q.segments[q.prefixLen:]
-			loc = q.prefixLoc
+			loc = q.prefixLoc()
 		}
 		w.start(loc)
 	}
@@ -413,10 +413,10 @@ func (r Results[T]) runBytes(yield func(T) bool, complete bool) error {
 	e := &byteEvaluator{
 		data:   r.src.in.data,
 		segs:   r.path.q.segments,
-		plans:  r.path.bytePlans,
-		prefix: r.path.streamPrefix,
-		static: r.path.q.staticLoc,
-		tail:   staticTail(r.path.q.segments),
+		plans:  r.path.plans,
+		prefix: int(r.path.streamPrefix),
+		static: r.path.q.staticLoc(),
+		tail:   int(r.path.q.tail),
 	}
 	switch r.kind {
 	case resultNodes:

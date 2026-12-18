@@ -152,8 +152,8 @@ func (p *Path) newStreamer(dec *jsontext.Decoder, yield func(Node, error) bool, 
 	s := &streamer{
 		dec:        dec,
 		segs:       p.q.segments,
-		plans:      p.streamPlans,
-		prefix:     p.streamPrefix,
+		plans:      p.plans,
+		prefix:     int(p.streamPrefix),
 		yield:      yield,
 		yieldValue: yieldValue,
 	}
@@ -394,7 +394,7 @@ func (s *streamer) value(i int, loc *location) bool {
 	}
 	p := &s.plans[i]
 	if p.direct && s.buffered {
-		return s.direct(s.plans[i:], loc)
+		return s.direct(s.plans[i:s.prefix], loc)
 	}
 	kind := s.dec.PeekKind()
 	obj := kind == jsontext.KindBeginObject

@@ -20,6 +20,36 @@ func benchParsed(b *testing.B, query string) (*Path, *Value) {
 	return MustParse(query), doc
 }
 
+// BenchmarkParse measures compiling queries with different shapes into a Path.
+func BenchmarkParse(b *testing.B) {
+	long := strings.Builder{}
+	for i := range 24 {
+		if i > 0 {
+			long.WriteByte(',')
+		}
+		fmt.Fprintf(&long, "'k%d'", i)
+	}
+	for _, tt := range []struct {
+		name, query string
+	}{
+		{"Root", `$`},
+		{"Singular", `$.store.book[0].title`},
+		{"Streamed", `$.items[*].id`},
+		{"Descendant", `$..id`},
+		{"Filter", `$.store.book[?@.price < 10].title`},
+		{"WideKeys", `$[` + long.String() + `].v`},
+	} {
+		b.Run(tt.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := Parse(tt.query); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkDecode measures decoding largeDocument into a Value, from a byte
 // slice (ParseJSON) and from a reader (ReadJSON).
 func BenchmarkDecode(b *testing.B) {

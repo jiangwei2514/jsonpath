@@ -18,6 +18,15 @@ const (
 // token stream.
 type streamPlan struct {
 	mode streamMode
+	// resolveAtEnd is set for a slice whose start is negative: its first
+	// selected index depends on the length of the array, so the window is
+	// resolved when the array ends.
+	resolveAtEnd bool
+	// direct is set for the first plan of the singular segments that end the
+	// streamed ones, when a segment before them can visit many values; see
+	// markDirect. On a buffered stream the value is then read as text and the
+	// descendant the chain selects is found in it by bytes, see direct.
+	direct bool
 	// names and indexes hold the key selectors of a streamNames segment, in
 	// selector order. Names select object members and indexes select array
 	// elements: a segment with both selects by name on an object and by index
@@ -27,36 +36,33 @@ type streamPlan struct {
 	// hold is the number of trailing array elements that must be kept before
 	// the length of the array is known: the largest -index over the index
 	// selectors, or the window a negative slice bound needs.
-	hold int64
-	// resolveAtEnd is set for a slice whose start is negative: its first
-	// selected index depends on the length of the array, so the window is
-	// resolved when the array ends.
-	resolveAtEnd bool
-	slice        *sliceSelector
-	filter       *filterSelector
-	proj         map[string]struct{} // streamFilter: see projectableNames
+	hold   int64
+	slice  *sliceSelector
+	filter *filterSelector
+	simple *streamPredicate
+	proj   map[string]struct{} // streamFilter: see projectableNames
 	// testProj is set for a filter of the last segment to the members of a
 	// candidate that the filter observes, or nil if it observes the candidate
 	// as a whole. When the results are yielded as text, the decoded candidate
 	// only serves the filter, so the other members are skipped; see filterRaw.
 	testProj map[string]struct{}
-	// direct is set for the first plan of the singular segments that end the
-	// streamed ones, when a segment before them can visit many values; see
-	// markDirect. On a buffered stream the value is then read as text and the
-	// descendant the chain selects is found in it by bytes, see direct.
-	direct bool
-	simple *streamPredicate
 }
 
 // keySet holds the keys of a segment that selects children by key: object
 // member names or array indexes. The keys are in selector order.
 //
-// A long key list is indexed: heads maps a key to the selector index plus one,
-// links chains the selectors that select the same key, and zero marks the end
-// of a chain. Short lists are scanned instead, which is faster than building a
-// map for them.
+// A long key list is indexed: index (when non-nil) maps a key to the selector
+// index plus one and chains the selectors that select the same key. Short lists
+// are scanned instead, which is faster than building a map for them.
 type keySet[K comparable] struct {
 	keys  []K
+	index *keyIndex[K]
+}
+
+// keyIndex chains the selectors of a long keySet that select the same key:
+// heads maps a key to the selector index plus one, links chains them, and zero
+// marks the end of a chain.
+type keyIndex[K comparable] struct {
 	heads map[K]int
 	links []int
 }
@@ -70,12 +76,15 @@ func newKeySet[K comparable](keys []K) keySet[K] {
 	if len(keys) <= streamKeyThreshold {
 		return k
 	}
-	k.heads = make(map[K]int, len(keys))
-	k.links = make([]int, len(keys))
-	for i := len(keys) - 1; i >= 0; i-- {
-		k.links[i] = k.heads[keys[i]]
-		k.heads[keys[i]] = i + 1
+	idx := &keyIndex[K]{
+		heads: make(map[K]int, len(keys)),
+		links: make([]int, len(keys)),
 	}
+	for i := len(keys) - 1; i >= 0; i-- {
+		idx.links[i] = idx.heads[keys[i]]
+		idx.heads[keys[i]] = i + 1
+	}
+	k.index = idx
 	return k
 }
 
@@ -159,23 +168,48 @@ func keyedPlan(selectors []selector) (streamPlan, bool) {
 	return p, true
 }
 
-// streamPrefix returns the number of leading segments of q that can be
-// evaluated on a token stream, together with their plans.
-func streamPrefix(q *query, absRef bool) (int, []streamPlan) {
+// compilePlans builds the segment plans of q. It returns how many leading
+// segments can be evaluated directly on a token stream, the plans for the
+// segments, and whether q can be evaluated on JSON bytes.
+//
+// When byteSimple is true, plans has one entry per segment of q, and a query
+// uses the plans[:prefix] of them for streaming or all of them for the byte
+// evaluator. Otherwise plans holds only the streamed prefix. Keeping a single
+// slice avoids storing and copying the plan of every streamed segment twice.
+func compilePlans(q *query, absRef bool) (plans []streamPlan, prefix int, byteSimple bool) {
 	if absRef {
-		return 0, nil
+		return nil, 0, false
 	}
-	var plans []streamPlan
-	for i, s := range q.segments {
-		p, ok := planFor(s, q.segments, i)
+	segs := q.segments
+	byteSimple = byteSimpleQuery(q)
+	if byteSimple {
+		plans = make([]streamPlan, len(segs))
+	}
+	for i, s := range segs {
+		p, ok := planFor(s, segs, i)
 		if !ok {
-			markDirect(q.segments[:i], plans)
-			return i, plans
+			break
 		}
-		plans = append(plans, p)
+		if byteSimple {
+			plans[i] = p
+		} else {
+			plans = append(plans, p)
+		}
+		prefix = i + 1
 	}
-	markDirect(q.segments, plans)
-	return len(q.segments), plans
+	markDirect(segs[:prefix], plans)
+	if byteSimple {
+		for i := prefix; i < len(segs); i++ {
+			p, ok := bytePlanFor(segs[i], segs, i)
+			if !ok {
+				// byteSimpleQuery matched these selectors, so this is only a
+				// safety net: fall back to the general streamer.
+				return plans[:prefix], prefix, false
+			}
+			plans[i] = p
+		}
+	}
+	return plans, prefix, byteSimple
 }
 
 // markDirect sets streamPlan.direct on the first plan of the static segments
@@ -203,5 +237,5 @@ func markDirect(segs []*segment, plans []streamPlan) {
 // select. It is internal: the split is an implementation detail that may
 // change between versions.
 func (p *Path) streamedSegments() (streamed, total int) {
-	return p.streamPrefix, len(p.q.segments)
+	return int(p.streamPrefix), len(p.q.segments)
 }

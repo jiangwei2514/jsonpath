@@ -1201,10 +1201,10 @@ func TestStreamIndexedSelectors(t *testing.T) {
 			for _, keys := range [][]string{names, indexes, mixed} {
 				p := MustParse("$[" + strings.Join(keys, ",") + "].v")
 				fallback := *p
-				fallback.streamPlans = slices.Clone(p.streamPlans)
-				for i := range fallback.streamPlans {
-					fallback.streamPlans[i].names.heads = nil
-					fallback.streamPlans[i].indexes.heads = nil
+				fallback.plans = slices.Clone(p.plans)
+				for i := range fallback.plans {
+					fallback.plans[i].names.index = nil
+					fallback.plans[i].indexes.index = nil
 				}
 				for _, input := range []string{"JSON", "Reader", "Decoder"} {
 					source := func() Source {
@@ -1258,9 +1258,9 @@ func TestStreamSimpleFilter(t *testing.T) {
 				query := `$[?` + filter + `]` + tail
 				p := MustParse(query)
 				fallback := *p
-				fallback.streamPlans = slices.Clone(p.streamPlans)
-				for i := range fallback.streamPlans {
-					fallback.streamPlans[i].simple = nil
+				fallback.plans = slices.Clone(p.plans)
+				for i := range fallback.plans {
+					fallback.plans[i].simple = nil
 				}
 				for _, reader := range []bool{false, true} {
 					source := func() Source {
@@ -1352,9 +1352,9 @@ func TestStreamKeptTail(t *testing.T) {
 				query := head + tail
 				p := MustParse(query)
 				fallback := *p
-				fallback.streamPlans = slices.Clone(p.streamPlans)
-				for i := range fallback.streamPlans {
-					fallback.streamPlans[i].direct = false
+				fallback.plans = slices.Clone(p.plans)
+				for i := range fallback.plans {
+					fallback.plans[i].direct = false
 				}
 				src := FromJSON([]byte(doc), opts...)
 				want, err := fallback.Nodes(src).Collect()
@@ -1973,10 +1973,10 @@ func BenchmarkStreamKeys(b *testing.B) {
 	} {
 		indexed := MustParse(tt.query)
 		linear := *indexed
-		linear.streamPlans = slices.Clone(indexed.streamPlans)
-		for i := range linear.streamPlans {
-			linear.streamPlans[i].names.heads = nil
-			linear.streamPlans[i].indexes.heads = nil
+		linear.plans = slices.Clone(indexed.plans)
+		for i := range linear.plans {
+			linear.plans[i].names.index = nil
+			linear.plans[i].indexes.index = nil
 		}
 		for _, v := range []struct {
 			name string
@@ -2075,9 +2075,9 @@ func BenchmarkStreamFilter(b *testing.B) {
 	} {
 		compiled := MustParse(tt.query)
 		generic := *compiled
-		generic.streamPlans = slices.Clone(compiled.streamPlans)
-		for i := range generic.streamPlans {
-			generic.streamPlans[i].simple = nil
+		generic.plans = slices.Clone(compiled.plans)
+		for i := range generic.plans {
+			generic.plans[i].simple = nil
 		}
 		for _, buffered := range []bool{false, true} {
 			input := "Reader"
@@ -2439,13 +2439,13 @@ func BenchmarkStreamKeptTail(b *testing.B) {
 		{"Suffix", `$[-16:].meta..id`},
 	} {
 		tail := MustParse(tt.query)
-		if tail.streamPrefix <= 1 || !tail.streamPlans[1].direct {
+		if tail.streamPrefix <= 1 || !tail.plans[1].direct {
 			b.Fatalf("%s has no kept tail", tt.query)
 		}
 		full := *tail
-		full.streamPlans = slices.Clone(tail.streamPlans)
-		for i := range full.streamPlans {
-			full.streamPlans[i].direct = false
+		full.plans = slices.Clone(tail.plans)
+		for i := range full.plans {
+			full.plans[i].direct = false
 		}
 		want, err := tail.Nodes(FromValue(root)).Collect()
 		if err != nil || len(want) == 0 {
@@ -2455,8 +2455,8 @@ func BenchmarkStreamKeptTail(b *testing.B) {
 			name   string
 			p      *Path
 			resume int
-		}{{"tail", tail, tail.streamPrefix}, {"full", &full, 1}} {
-			s := streamer{buffered: true, segs: v.p.q.segments, plans: v.p.streamPlans, prefix: v.p.streamPrefix}
+		}{{"tail", tail, int(tail.streamPrefix)}, {"full", &full, 1}} {
+			s := streamer{buffered: true, segs: v.p.q.segments, plans: v.p.plans, prefix: int(v.p.streamPrefix)}
 			if next := s.keptIndex(1); next != v.resume {
 				b.Fatalf("%s/%s resumes at %d, want %d", tt.name, v.name, next, v.resume)
 			}
@@ -2515,9 +2515,9 @@ func BenchmarkStreamDirect(b *testing.B) {
 		stream := *direct
 		stream.byteSimple = false
 		token := stream
-		token.streamPlans = slices.Clone(direct.streamPlans)
-		for i := range token.streamPlans {
-			token.streamPlans[i].direct = false
+		token.plans = slices.Clone(direct.plans)
+		for i := range token.plans {
+			token.plans[i].direct = false
 		}
 		variants := []struct {
 			name string

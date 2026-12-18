@@ -6,8 +6,8 @@ import "encoding/json/jsontext"
 // and selects key, and the number of such selectors.
 func (k *keySet[K]) match(b *streamBuf, key K) (first, n int) {
 	first = -1
-	if k.heads != nil {
-		for i := k.heads[key]; i != 0; i = k.links[i-1] {
+	if idx := k.index; idx != nil {
+		for i := idx.heads[key]; i != 0; i = idx.links[i-1] {
 			if at := i - 1; at >= b.next && !b.sels[at].done {
 				if first < 0 {
 					first = at
@@ -32,8 +32,8 @@ func (k *keySet[K]) match(b *streamBuf, key K) (first, n int) {
 // from first on that has not matched yet and selects key. The value is shared
 // when several selectors select the same child.
 func (k *keySet[K]) keep(b *streamBuf, key K, first int, st selState) {
-	if k.heads != nil {
-		for i := k.heads[key]; i != 0; i = k.links[i-1] {
+	if idx := k.index; idx != nil {
+		for i := idx.heads[key]; i != 0; i = idx.links[i-1] {
 			if at := i - 1; !b.sels[at].done {
 				b.sels[at] = st
 			}
@@ -308,7 +308,7 @@ func (s *streamer) sliceElem(i, next int) (*Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	v, _, err := s.tailValue(raw, s.plans[i+1:], nil)
+	v, _, err := s.tailValue(raw, s.plans[i+1:s.prefix], nil)
 	return v, err
 }
 

@@ -26,7 +26,7 @@ func (s *streamer) direct(tail []streamPlan, loc *location) bool {
 	if !ok {
 		return true
 	}
-	if s.final(len(s.plans)) {
+	if s.final(s.prefix) {
 		// raw is valid only until the next read, so the text of the result is
 		// taken from the input, see readRaw.
 		end := rawValueEnd(raw, at)
@@ -37,7 +37,7 @@ func (s *streamer) direct(tail []streamPlan, loc *location) bool {
 	if err != nil {
 		return s.fail(err)
 	}
-	return s.emit(v, cl, len(s.plans))
+	return s.emit(v, cl, s.prefix)
 }
 
 // tailAt locates the descendant that a singular tail selects in validated raw:

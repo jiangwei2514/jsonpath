@@ -10,21 +10,25 @@ import (
 
 // query is a jsonpath-query ($...) or a rel-query (@...).
 type query struct {
-	relative bool
 	segments []*segment
-	// staticLoc is the location of the node q selects when every segment of q
-	// has a path known at parse time (see staticStep), built once by the
-	// parser (see staticLocations). It is nil otherwise, and always nil for a
-	// rel-query, whose path depends on the node it is evaluated at.
-	staticLoc *location
+	// loc holds the parse-time location built once by the parser (see
+	// staticLocations). When prefixLen is zero it is the location of the node q
+	// selects if every segment of q has a path known at parse time (see
+	// staticStep), and nil otherwise. When prefixLen is positive it is the
+	// location of the leading static segments, and nil is impossible. It is
+	// always nil for a rel-query, whose path depends on the node it is evaluated
+	// at.
+	loc *location
 	// prefixLen is the number of leading segments of an absolute query whose
-	// path is known at parse time, when q is not entirely made of them (then
-	// staticLoc is nil), and prefixLoc is the location of the node they
-	// select, built once by the parser (see staticLocations). collect
-	// evaluates them directly when paths are tracked, so that they cost
-	// neither a location nor a walker step.
+	// path is known at parse time when q is not entirely made of them. collect
+	// evaluates them directly when paths are tracked, so that they cost neither
+	// a location nor a walker step.
 	prefixLen int
-	prefixLoc *location
+	// tail is the index of the first of the trailing segments of q for which
+	// staticStep holds, computed once by the parser for the byte evaluator.
+	tail uint32
+	// relative reports that q starts at the current node instead of the root.
+	relative bool
 	// lazy reports that the locations of the nodes are created when a node is
 	// emitted instead of when it is visited; see walker.lazy. It is set when a
 	// segment of q is a descendant segment.
@@ -32,6 +36,24 @@ type query struct {
 	// singular reports whether q is a singular query, as computed once by
 	// the parser (see isSingularQuery).
 	singular bool
+}
+
+// staticLoc returns the parse-time location of the node q selects when every
+// segment of q has a path known at parse time, or nil otherwise.
+func (q *query) staticLoc() *location {
+	if q.prefixLen == 0 {
+		return q.loc
+	}
+	return nil
+}
+
+// prefixLoc returns the parse-time location of the leading static segments when
+// q is not wholly static, or nil otherwise.
+func (q *query) prefixLoc() *location {
+	if q.prefixLen > 0 {
+		return q.loc
+	}
+	return nil
 }
 
 // isSingularQuery reports whether a query made of segs is a singular query
@@ -66,14 +88,14 @@ func (q *query) collect(root, cur *Value, loc *location) []Node {
 	if len(q.segments) == 0 {
 		return []Node{{Value: q.start(root, cur), loc: loc}}
 	}
-	if q.staticLoc != nil && loc != nil {
+	if static := q.staticLoc(); static != nil && loc != nil {
 		// The path of the node is known at parse time, and q is singular, so
 		// evaluating it directly finds the node without a walker and without
 		// allocating a location per segment. loc is non-nil only when paths
 		// are tracked, and then an absolute query starts at the root, which is
-		// the node q.staticLoc is relative to.
+		// the node q.loc is relative to.
 		if v := q.evalSingular(root, cur); v != nil {
-			return []Node{{Value: v, loc: q.staticLoc}}
+			return []Node{{Value: v, loc: static}}
 		}
 		return nil
 	}
@@ -88,7 +110,7 @@ func (q *query) collect(root, cur *Value, loc *location) []Node {
 			return nil
 		}
 		w.segs = q.segments[q.prefixLen:]
-		loc = q.prefixLoc
+		loc = q.prefixLoc()
 	}
 	w.start(loc)
 	w.walk(0, start)
@@ -141,9 +163,9 @@ func (q *query) firstNode(root *Value, limit int) (Node, int) {
 	if len(q.segments) == 0 {
 		return Node{Value: root, loc: rootLocation}, 1
 	}
-	if q.staticLoc != nil {
+	if static := q.staticLoc(); static != nil {
 		if v := q.evalSingular(root, root); v != nil {
-			return Node{Value: v, loc: q.staticLoc}, 1
+			return Node{Value: v, loc: static}, 1
 		}
 		return Node{}, 0
 	}
@@ -154,7 +176,7 @@ func (q *query) firstNode(root *Value, limit int) (Node, int) {
 			return Node{}, 0
 		}
 		w.segs = q.segments[q.prefixLen:]
-		loc = q.prefixLoc
+		loc = q.prefixLoc()
 	}
 	w.start(loc)
 	w.walk(0, start)

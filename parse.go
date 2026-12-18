@@ -96,27 +96,33 @@ func (p *parser) skipS() {
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 // jsonpath-query = root-identifier segments
-func (p *parser) parseQuery() (*query, error) {
+func (p *parser) parseQuery() (query, error) {
 	if !utf8.ValidString(p.src) {
-		return nil, p.errorf(0, "query is not valid UTF-8")
+		return query{}, p.errorf(0, "query is not valid UTF-8")
 	}
 	if p.peek() != '$' {
-		return nil, p.errorf(0, "query must start with '$'")
+		return query{}, p.errorf(0, "query must start with '$'")
 	}
 	p.pos++
 	segs, err := p.parseSegments()
 	if err != nil {
-		return nil, err
+		return query{}, err
 	}
 	if !p.eof() {
-		return nil, p.errorf(p.pos, "unexpected character %q", p.src[p.pos])
+		return query{}, p.errorf(p.pos, "unexpected character %q", p.src[p.pos])
 	}
-	q := &query{
+	q := query{
 		segments: segs,
 		lazy:     hasDescendant(segs),
 		singular: isSingularQuery(segs),
+		tail:     uint32(staticTail(segs)),
 	}
-	q.staticLoc, q.prefixLen, q.prefixLoc = staticLocations(segs)
+	wholeLoc, prefixLen, prefixLoc := staticLocations(segs)
+	q.prefixLen = prefixLen
+	q.loc = wholeLoc
+	if prefixLen > 0 {
+		q.loc = prefixLoc
+	}
 	return q, nil
 }
 

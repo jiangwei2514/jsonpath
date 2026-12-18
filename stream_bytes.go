@@ -5,7 +5,6 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"math/bits"
-	"reflect"
 	"strings"
 	"unicode/utf8"
 	"unsafe"
@@ -22,8 +21,9 @@ import (
 // token stream or the in-memory walker.
 
 // byteSelectorCapability describes how one selector can be evaluated on JSON
-// bytes. Every selector implementation is registered, including unsupported
-// ones, so adding a selector is an explicit execution-plan decision.
+// bytes. Every selector implementation has a case in
+// byteSelectorCapabilityOf, so adding a selector is an explicit execution-plan
+// decision.
 type byteSelectorCapability uint8
 
 const (
@@ -35,12 +35,23 @@ const (
 	byteSelectorFilter
 )
 
-var byteSelectorCapabilities = map[reflect.Type]byteSelectorCapability{
-	reflect.TypeFor[*nameSelector]():    byteSelectorName,
-	reflect.TypeFor[wildcardSelector](): byteSelectorWildcard,
-	reflect.TypeFor[*indexSelector]():   byteSelectorIndex,
-	reflect.TypeFor[*sliceSelector]():   byteSelectorSlice,
-	reflect.TypeFor[*filterSelector]():  byteSelectorFilter,
+// byteSelectorCapabilityOf returns how sel can be evaluated on JSON bytes, or
+// byteSelectorUnsupported if it cannot.
+func byteSelectorCapabilityOf(sel selector) byteSelectorCapability {
+	switch sel.(type) {
+	case *nameSelector:
+		return byteSelectorName
+	case wildcardSelector:
+		return byteSelectorWildcard
+	case *indexSelector:
+		return byteSelectorIndex
+	case *sliceSelector:
+		return byteSelectorSlice
+	case *filterSelector:
+		return byteSelectorFilter
+	default:
+		return byteSelectorUnsupported
+	}
 }
 
 // byteSimpleQuery reports whether q can be evaluated by byteEvaluator. A
@@ -56,11 +67,7 @@ func byteSimpleQuery(q *query) bool {
 	}
 	for _, seg := range q.segments {
 		for _, sel := range seg.selectors {
-			capability, registered := byteSelectorCapabilities[reflect.TypeOf(sel)]
-			if !registered {
-				return false
-			}
-			switch capability {
+			switch capability := byteSelectorCapabilityOf(sel); capability {
 			case byteSelectorName, byteSelectorWildcard, byteSelectorFilter:
 				if seg.descendant && capability != byteSelectorName {
 					return false
@@ -818,8 +825,8 @@ func (e *byteEvaluator) objectNames(i int, p *streamPlan, loc *location, depth i
 			}
 		} else {
 			firstSel, count := -1, 0
-			if p.names.heads != nil {
-				for h := p.names.heads[key]; h != 0; h = p.names.links[h-1] {
+			if idx := p.names.index; idx != nil {
+				for h := idx.heads[key]; h != 0; h = idx.links[h-1] {
 					k := h - 1
 					if k >= pending && !states[k].matched {
 						if firstSel < 0 {
@@ -869,8 +876,8 @@ func (e *byteEvaluator) objectNames(i int, p *streamPlan, loc *location, depth i
 				if !ok {
 					return false
 				}
-				if p.names.heads != nil {
-					for h := p.names.heads[key]; h != 0; h = p.names.links[h-1] {
+				if idx := p.names.index; idx != nil {
+					for h := idx.heads[key]; h != 0; h = idx.links[h-1] {
 						k := h - 1
 						if k >= pending && !states[k].matched {
 							states[k] = keyedState{span: evalSpan, matched: true, tail: tail}
@@ -1111,8 +1118,8 @@ func (e *byteEvaluator) arrayIndexes(i int, p *streamPlan, loc *location, depth 
 		} else {
 			firstSel, count := -1, 0
 			if hold == 0 {
-				if p.indexes.heads != nil {
-					for h := p.indexes.heads[length]; h != 0; h = p.indexes.links[h-1] {
+				if idx := p.indexes.index; idx != nil {
+					for h := idx.heads[length]; h != 0; h = idx.links[h-1] {
 						k := h - 1
 						if k >= pending && !states[k].matched && p.indexes.keys[k] == length {
 							if firstSel < 0 {
@@ -1161,8 +1168,8 @@ func (e *byteEvaluator) arrayIndexes(i int, p *streamPlan, loc *location, depth 
 					} else {
 						ring[length%hold] = span
 					}
-					if p.indexes.heads != nil {
-						for h := p.indexes.heads[length]; h != 0; h = p.indexes.links[h-1] {
+					if idx := p.indexes.index; idx != nil {
+						for h := idx.heads[length]; h != 0; h = idx.links[h-1] {
 							k := h - 1
 							if k >= pending && !states[k].matched && p.indexes.keys[k] == length {
 								if firstSel < 0 {
@@ -1189,8 +1196,8 @@ func (e *byteEvaluator) arrayIndexes(i int, p *streamPlan, loc *location, depth 
 				if !ok {
 					return false
 				}
-				if p.indexes.heads != nil {
-					for h := p.indexes.heads[length]; h != 0; h = p.indexes.links[h-1] {
+				if idx := p.indexes.index; idx != nil {
+					for h := idx.heads[length]; h != 0; h = idx.links[h-1] {
 						k := h - 1
 						if k >= pending && !states[k].matched && p.indexes.keys[k] == length {
 							states[k] = keyedState{span: evalSpan, matched: true, tail: tail, index: int(length)}
@@ -1251,8 +1258,8 @@ arrayIndexesDone:
 			if !ok {
 				return false
 			}
-			if p.indexes.heads != nil {
-				for h := p.indexes.heads[idx]; h != 0; h = p.indexes.links[h-1] {
+			if ki := p.indexes.index; ki != nil {
+				for h := ki.heads[idx]; h != 0; h = ki.links[h-1] {
 					t := h - 1
 					if t >= pending && !states[t].matched && p.indexes.keys[t] == idx {
 						states[t] = keyedState{span: evalSpan, matched: true, tail: tail, index: int(at)}
@@ -1894,8 +1901,8 @@ func (e *byteEvaluator) descendSelectObjectNames(start, i int, p *streamPlan, ct
 		key := e.vd.unquote(b[pos:nameEnd], esc)
 		childStart := rawSpace(b, rawSpace(b, nameEnd)+1)
 		childEnd := rawValueEnd(b, childStart)
-		if p.names.heads != nil {
-			for h := p.names.heads[string(key)]; h != 0; h = p.names.links[h-1] {
+		if idx := p.names.index; idx != nil {
+			for h := idx.heads[string(key)]; h != 0; h = idx.links[h-1] {
 				k := h - 1
 				if !states[k].matched {
 					states[k] = selectorSpan{span: valueSpan{childStart, childEnd}, matched: true}

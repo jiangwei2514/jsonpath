@@ -302,12 +302,12 @@ func TestLocationTokens(t *testing.T) {
 
 func TestPathBufferFallback(t *testing.T) {
 	var arena locArena
-	locs := []*location{nil, rootLocation, MustParse(`$.a[0]`).q.staticLoc}
+	locs := []*location{nil, rootLocation, MustParse(`$.a[0]`).q.staticLoc()}
 	names := []string{"", "a", "it's~/\n𝄞", "a\xffb", strings.Repeat("member", 64), strings.Repeat("\\'\x00", 200)}
 	for _, name := range names {
 		locs = append(locs, rootLocation.child(&arena, name).elem(&arena, 123456789))
 	}
-	deep := MustParse("$" + strings.Repeat(".a", 100) + ".*").q.prefixLoc
+	deep := MustParse("$" + strings.Repeat(".a", 100) + ".*").q.prefixLoc()
 	for i := range 300 {
 		deep = deep.child(&arena, names[i%len(names)]).elem(&arena, i)
 		if i%20 == 0 {
@@ -351,10 +351,10 @@ func TestStaticLocations(t *testing.T) {
 			{"$[" + lit + "][0].*", "$[" + lit + ",'no such'][0,9].*", false},
 		} {
 			p, ref := MustParse(tt.query), MustParse(tt.ref)
-			if whole := p.q.staticLoc != nil; whole != tt.whole || !whole && p.q.prefixLen != 2 {
-				t.Fatalf("%s: staticLoc = %v, prefixLen = %d", tt.query, p.q.staticLoc, p.q.prefixLen)
+			if whole := p.q.staticLoc() != nil; whole != tt.whole || !whole && p.q.prefixLen != 2 {
+				t.Fatalf("%s: staticLoc = %v, prefixLen = %d", tt.query, p.q.staticLoc(), p.q.prefixLen)
 			}
-			if ref.q.staticLoc != nil || ref.q.prefixLen != 0 {
+			if ref.q.staticLoc() != nil || ref.q.prefixLen != 0 {
 				t.Fatalf("%s: reference query has static locations", tt.ref)
 			}
 			got, want := mustNodes(p.Nodes(FromValue(doc)).Collect()), mustNodes(ref.Nodes(FromValue(doc)).Collect())

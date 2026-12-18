@@ -70,29 +70,14 @@ func (p *Parser) Parse(query string) (*Path, error) {
 	if err != nil {
 		return nil, err
 	}
-	prefix, plans := streamPrefix(q, ps.absRef)
-	byteSimple := !ps.absRef && byteSimpleQuery(q)
-	var bytePlans []streamPlan
-	if byteSimple {
-		if prefix == len(q.segments) {
-			bytePlans = plans
-		} else {
-			// Keep the plans of the streamed prefix, including their direct
-			// flags, and compile the segments the streamer leaves to the walker.
-			bytePlans = make([]streamPlan, len(q.segments))
-			copy(bytePlans, plans)
-			for i := prefix; i < len(q.segments); i++ {
-				p, ok := bytePlanFor(q.segments[i], q.segments, i)
-				if !ok {
-					byteSimple = false
-					bytePlans = nil
-					break
-				}
-				bytePlans[i] = p
-			}
-		}
-	}
-	return &Path{src: query, q: q, streamPrefix: prefix, streamPlans: plans, byteSimple: byteSimple, bytePlans: bytePlans}, nil
+	plans, prefix, byteSimple := compilePlans(&q, ps.absRef)
+	return &Path{
+		src:          query,
+		q:            q,
+		plans:        plans,
+		streamPrefix: uint32(prefix),
+		byteSimple:   byteSimple,
+	}, nil
 }
 
 // MustParse is like [Parser.Parse] but panics if the query is invalid.
@@ -124,19 +109,19 @@ func MustParse(query string) *Path {
 // immutable input Values and must not share a Reader or Decoder.
 type Path struct {
 	src string
-	q   *query
+	q   query
+	// plans holds the compiled segment plans (see stream_plan.go). When
+	// byteSimple is set it has one entry per segment of q so that the byte
+	// evaluator can use it directly; otherwise it holds only the leading
+	// streamPrefix segments that can be evaluated on a token stream. The
+	// streamer uses plans[:streamPrefix] in both cases.
+	plans []streamPlan
 	// streamPrefix is the number of leading segments that can be evaluated
-	// directly on a token stream, and streamPlans holds how each of them
-	// selects children (see stream.go).
-	streamPrefix int
-	streamPlans  []streamPlan
+	// directly on a token stream, see stream.go.
+	streamPrefix uint32
 	// byteSimple selects direct evaluation on FromJSON bytes for queries whose
 	// selectors need neither backtracking nor the general evaluator.
 	byteSimple bool
-	// bytePlans holds the selector plans used by the byte evaluator. For a
-	// wholly streamable query it is streamPlans; a query with a descendant
-	// segment needs plans for the segments the streamer leaves to the walker.
-	bytePlans []streamPlan
 }
 
 // String returns the source text of the query, or "" for a nil or zero Path.
@@ -147,8 +132,9 @@ func (p *Path) String() string {
 	return p.src
 }
 
-// valid reports whether p was obtained from Parse.
-func (p *Path) valid() bool { return p != nil && p.q != nil }
+// valid reports whether p was obtained from Parse. Every parsed query starts
+// with '$', so its source text is non-empty.
+func (p *Path) valid() bool { return p != nil && p.src != "" }
 
 // IsSingular reports whether the query follows the singular-query grammar of
 // RFC 9535 Section 2.3.5.1, which guarantees at most one node. It is not a

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -44,39 +43,26 @@ func TestByteSimpleQuery(t *testing.T) {
 	}
 }
 
+type unknownSelector struct{}
+
+func (unknownSelector) apply(*walker, int, *Value) bool { return true }
+
 func TestByteSelectorCapabilityCoverage(t *testing.T) {
-	// Keep this inventory and the type switch exhaustive when adding a selector.
-	// Registering a type without updating either check fails this test.
-	selectors := []selector{
-		&nameSelector{}, wildcardSelector{}, &indexSelector{}, &sliceSelector{}, &filterSelector{},
-	}
-	if len(selectors) != len(byteSelectorCapabilities) {
-		t.Fatalf("selector inventory has %d types, capability table has %d", len(selectors), len(byteSelectorCapabilities))
-	}
-	for _, sel := range selectors {
-		typ := reflect.TypeOf(sel)
-		got, registered := byteSelectorCapabilities[typ]
-		if !registered {
-			t.Errorf("%v is not registered", typ)
-			continue
-		}
-		var want byteSelectorCapability
-		switch sel.(type) {
-		case *nameSelector:
-			want = byteSelectorName
-		case wildcardSelector:
-			want = byteSelectorWildcard
-		case *indexSelector:
-			want = byteSelectorIndex
-		case *sliceSelector:
-			want = byteSelectorSlice
-		case *filterSelector:
-			want = byteSelectorFilter
-		default:
-			t.Fatalf("type switch does not cover %T", sel)
-		}
-		if got != want {
-			t.Errorf("%v capability = %v, want %v", typ, got, want)
+	// Keep this inventory and byteSelectorCapabilityOf exhaustive when adding a
+	// selector.
+	for _, tt := range []struct {
+		sel  selector
+		want byteSelectorCapability
+	}{
+		{&nameSelector{}, byteSelectorName},
+		{wildcardSelector{}, byteSelectorWildcard},
+		{&indexSelector{}, byteSelectorIndex},
+		{&sliceSelector{}, byteSelectorSlice},
+		{&filterSelector{}, byteSelectorFilter},
+		{unknownSelector{}, byteSelectorUnsupported},
+	} {
+		if got := byteSelectorCapabilityOf(tt.sel); got != tt.want {
+			t.Errorf("%T capability = %v, want %v", tt.sel, got, tt.want)
 		}
 	}
 }

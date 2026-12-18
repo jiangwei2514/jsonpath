@@ -121,7 +121,7 @@ func (b *streamBuf) resolveRest() {
 // buf returns the scratch buffers of segment i, allocating them on first use.
 func (s *streamer) buf(i int) *streamBuf {
 	if s.bufs == nil {
-		s.bufs = make([]streamBuf, len(s.plans))
+		s.bufs = make([]streamBuf, s.prefix)
 	}
 	return &s.bufs[i]
 }
@@ -212,7 +212,7 @@ func (s *streamer) windowed(i int, raw []byte, loc *location) (selState, error) 
 	var v *Value
 	var err error
 	if s.keptIndex(i) != i {
-		v, loc, err = s.tailValue(raw, s.plans[i:], loc)
+		v, loc, err = s.tailValue(raw, s.plans[i:s.prefix], loc)
 	} else {
 		v, err = s.vd.decodeText(raw)
 	}
@@ -253,7 +253,7 @@ func (s *streamer) readWindow(b *streamBuf) (count int64, ok bool) {
 // location is advanced through that tail.
 func (s *streamer) emitKept(i int, v *Value, cl *location, next int) bool {
 	if next != i+1 {
-		cl = s.tailLoc(s.plans[i+1:], cl)
+		cl = s.tailLoc(s.plans[i+1:s.prefix], cl)
 	}
 	return s.emit(v, cl, next)
 }
