@@ -1095,39 +1095,40 @@ func ParseJSON(data []byte, opts ...jsontext.Options) (*Value, error) {
 // pass. Explicit options retain the general decoder; invalid input also falls
 // back to it, on the cold path, for its precise syntax error and location.
 func parseJSONBytes(data []byte) (*Value, error) {
-	e := &byteEvaluator{data: data}
-	e.at = rawSpace(data, 0)
+	var d jsonDecoder
+	d.data = data
+	d.at = rawSpace(data, 0)
 	var v *Value
 	var ok bool
-	if e.at < len(data) && data[e.at] == '"' {
+	if d.at < len(data) && data[d.at] == '"' {
 		// Keep a standalone leaf and its text in one allocation, without slab
 		// siblings that a retained scalar would otherwise keep alive.
-		end, esc, valid := scanJSONString(data, e.at)
+		end, esc, valid := scanJSONString(data, d.at)
 		if !valid {
-			e.err = errByteSyntax
+			d.err = errByteSyntax
 		} else {
-			v, e.err = standaloneText(jsontext.KindString, e.vd.unquote(data[e.at:end], esc))
-			e.at, ok = end, e.err == nil
+			v, d.err = standaloneText(jsontext.KindString, d.vd.unquote(data[d.at:end], esc))
+			d.at, ok = end, d.err == nil
 		}
-	} else if e.at < len(data) && (data[e.at] == '-' || data[e.at] >= '0' && data[e.at] <= '9') {
-		end, valid := scanJSONNumber(data, e.at)
+	} else if d.at < len(data) && (data[d.at] == '-' || data[d.at] >= '0' && data[d.at] <= '9') {
+		end, valid := scanJSONNumber(data, d.at)
 		if !valid {
-			e.err = errByteSyntax
+			d.err = errByteSyntax
 		} else {
-			v, e.err = standaloneText(jsontext.KindNumber, data[e.at:end])
-			e.at, ok = end, e.err == nil
+			v, d.err = standaloneText(jsontext.KindNumber, data[d.at:end])
+			d.at, ok = end, d.err == nil
 		}
 	} else {
-		v, ok = e.decodeValue(0)
+		v, ok = d.decodeValue(0)
 	}
 	if ok {
-		e.at = rawSpace(data, e.at)
-		if e.at == len(data) {
+		d.at = rawSpace(data, d.at)
+		if d.at == len(data) {
 			return v, nil
 		}
-		e.err = errByteSyntax
+		d.err = errByteSyntax
 	}
-	if e.err != nil {
+	if d.err != nil {
 		// Syntax validation used to finish before number conversion and length
 		// checks. Replaying every error through the old path preserves that
 		// error precedence as well as the precise syntax diagnostics.
