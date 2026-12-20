@@ -1,0 +1,406 @@
+package jsonpath
+
+import (
+	"bytes"
+	"encoding/json/jsontext"
+	"errors"
+	"strconv"
+	"testing"
+	"unsafe"
+)
+
+// contractBackend forces a Path through one internal execution backend. It is
+// test-only: backend selection is intentionally not part of the public API.
+type contractBackend uint8
+
+const (
+	contractAuto contractBackend = iota
+	// contractWholeDocument disables token streaming and byte evaluation.
+	// Collect takes the ParseJSON + memory-walker branch; lazy terminals
+	// decode the whole document through the prefix-0 streamer and then run the
+	// in-memory walker. The Value source is the true decoded-memory case.
+	contractWholeDocument
+	contractToken
+	contractByte
+)
+
+func forceContractBackend(p *Path, backend contractBackend) *Path {
+	forced := *p
+	switch backend {
+	case contractWholeDocument:
+		forced.plan.prefix = 0
+		forced.plan.tailStartPlusOne = 0
+		forced.plan.segments = nil
+	case contractToken:
+		forced.plan.disableByte()
+	case contractByte:
+		// Keep the compiled byte capability; callers skip this variant when the
+		// query is not byte-simple.
+	}
+	return &forced
+}
+
+type contractOps struct {
+	collect func() ([]*Value, []string, error)
+	all     func() ([]*Value, []string, error)
+	one     func() (*Value, string, error)
+	first   func() (*Value, string, bool, error)
+}
+
+func makeContractOps[T Node | *Value | jsontext.Value](
+	newResults func() Results[T],
+	conv func(T) (*Value, string, error),
+) contractOps {
+	return contractOps{
+		collect: func() ([]*Value, []string, error) {
+			results, err := newResults().Collect()
+			if err != nil {
+				return nil, nil, err
+			}
+			return convertContractSlice(results, conv)
+		},
+		all: func() ([]*Value, []string, error) {
+			var values []*Value
+			var paths []string
+			for item, err := range newResults().All() {
+				if err != nil {
+					return values, paths, err
+				}
+				v, path, err := conv(item)
+				if err != nil {
+					return values, paths, err
+				}
+				values = append(values, v)
+				if path != "" {
+					paths = append(paths, path)
+				}
+			}
+			return values, paths, nil
+		},
+		one: func() (*Value, string, error) {
+			item, err := newResults().One()
+			if err != nil {
+				return nil, "", err
+			}
+			return conv(item)
+		},
+		first: func() (*Value, string, bool, error) {
+			item, ok, err := newResults().First()
+			if err != nil || !ok {
+				return nil, "", ok, err
+			}
+			v, path, err := conv(item)
+			return v, path, err == nil, err
+		},
+	}
+}
+
+func convertContractSlice[T any](items []T, conv func(T) (*Value, string, error)) ([]*Value, []string, error) {
+	values := make([]*Value, 0, len(items))
+	paths := make([]string, 0, len(items))
+	for _, item := range items {
+		v, path, err := conv(item)
+		if err != nil {
+			return nil, nil, err
+		}
+		values = append(values, v)
+		if path != "" {
+			paths = append(paths, path)
+		}
+	}
+	return values, paths, nil
+}
+
+func contractOpsFor(p *Path, makeSource func() Source, output string) contractOps {
+	nodeConv := func(n Node) (*Value, string, error) { return n.Value, n.NormalizedPath(), nil }
+	valueConv := func(v *Value) (*Value, string, error) { return v, "", nil }
+	rawConv := func(raw jsontext.Value) (*Value, string, error) {
+		v, err := ParseJSON(raw)
+		return v, "", err
+	}
+	switch output {
+	case "Nodes":
+		return makeContractOps(func() Results[Node] { return p.Nodes(makeSource()) }, nodeConv)
+	case "Values":
+		return makeContractOps(func() Results[*Value] { return p.Values(makeSource()) }, valueConv)
+	default:
+		return makeContractOps(func() Results[jsontext.Value] { return p.Raw(makeSource()) }, rawConv)
+	}
+}
+
+// TestPathPlanContract guards the compact Path layout, the shared direct-tail
+// boundary, and the capability/plan invariant used by byte evaluation.
+func TestPathPlanContract(t *testing.T) {
+	if strconv.IntSize == 64 {
+		if got := unsafe.Sizeof(Path{}); got != 96 {
+			t.Errorf("unsafe.Sizeof(Path{}) = %d, want 96", got)
+		}
+	}
+
+	for _, tt := range []struct {
+		query             string
+		startPlusOne, end uint32
+		byteEnabled       bool
+	}{
+		{`$..b.c`, 0, 0, true},
+		{`$.a..b.c`, 0, 0, true},
+		{`$.a[2:5].b`, 2 + 1, 3, true},
+		{`$.a[2:5].b.c`, 2 + 1, 4, true},
+		{`$.a[?@.price < 10].b.c`, 2 + 1, 4, true},
+		{`$..[?@.a]`, 0, 0, false},
+	} {
+		p := MustParse(tt.query)
+		tail := p.plan.keptTail()
+		if tail.startPlusOne != tt.startPlusOne || tail.end != tt.end {
+			t.Errorf("%s keptTail = %+v, want startPlusOne=%d end=%d", tt.query, tail, tt.startPlusOne, tt.end)
+		}
+		if got := p.plan.byteEnabled(); got != tt.byteEnabled {
+			t.Errorf("%s byteEnabled = %t, want %t", tt.query, got, tt.byteEnabled)
+		}
+	}
+
+	queries := []string{
+		`$.a`, `$..a`, `$..[0,1]`, `$..['a',0]`, `$.a[0,1]`, `$.a[-1]`,
+		`$.a[::2]`, `$.a[0:1]`, `$.*`, `$[?@.a]`, `$.a[?@.b].c`,
+	}
+	byteQueries := 0
+	for _, query := range queries {
+		p := MustParse(query)
+		if !p.plan.byteEnabled() {
+			continue
+		}
+		byteQueries++
+		if len(p.plan.segments) != len(p.q.segments) {
+			t.Errorf("%s has %d byte plans for %d segments", query, len(p.plan.segments), len(p.q.segments))
+			continue
+		}
+		for i, seg := range p.q.segments {
+			if _, ok := compileSegmentPlan(seg, p.q.segments, i); !ok {
+				t.Errorf("%s byte-enabled segment %d has no plan", query, i)
+			}
+		}
+	}
+	if byteQueries == 0 {
+		t.Fatal("no query exercised the byte-plan invariant")
+	}
+}
+
+// TestExecutionContractMatrix exercises Source × Backend × Output × Terminal.
+// Each public terminal must agree on values, order and paths regardless of which
+// internal backend evaluates the query.
+func TestExecutionContractMatrix(t *testing.T) {
+	const doc = `{"items":[{"id":1,"price":5,"name":"a","x":true},{"id":2,"price":15,"name":"b","x":false},{"id":3,"price":8,"name":"c","x":true}],"other":{"id":4},"target":2}`
+	queries := []string{
+		`$.items[?@.price < 10].name`,
+		`$..id`,
+		`$.items[-2:].id`,
+		`$.items[1,0].id`,
+		`$.items[?@.x].*`,
+		`$.items[?@.id == $.target].name`, // root reference forces the memory path
+	}
+	outputs := []string{"Nodes", "Values", "Raw"}
+	root := mustParseJSON(t, []byte(doc))
+	data := []byte(doc)
+
+	for _, query := range queries {
+		path := MustParse(query)
+		wantNodes, err := path.Nodes(FromValue(root)).Collect()
+		if err != nil {
+			t.Fatalf("%s reference: %v", query, err)
+		}
+		wantValues := nodeValues(wantNodes)
+		wantPaths := nodePaths(wantNodes)
+
+		for _, output := range outputs {
+			for _, source := range []struct {
+				name     string
+				backends []contractBackend
+				make     func() Source
+			}{
+				{"Value", []contractBackend{contractAuto}, func() Source { return FromValue(root) }},
+				{"JSON", []contractBackend{contractAuto, contractWholeDocument, contractToken, contractByte}, func() Source { return FromJSON(data) }},
+				{"Reader", []contractBackend{contractAuto}, func() Source { return FromReader(bytes.NewReader(data)) }},
+				{"Decoder", []contractBackend{contractAuto}, func() Source { return FromDecoder(jsontext.NewDecoder(bytes.NewReader(data))) }},
+			} {
+				for _, backend := range source.backends {
+					if backend == contractByte && !path.plan.byteEnabled() {
+						continue
+					}
+					name := query + "/" + output + "/" + source.name + "/" + contractBackendName(backend)
+					t.Run(name, func(t *testing.T) {
+						p := forceContractBackend(path, backend)
+
+						ops := contractOpsFor(p, source.make, output)
+						got, paths, err := ops.collect()
+						if err != nil {
+							t.Fatalf("Collect: %v", err)
+						}
+						checkContractValues(t, "Collect", got, wantValues, paths, wantPaths, output == "Nodes")
+
+						got, paths, err = ops.all()
+						if err != nil {
+							t.Fatalf("All: %v", err)
+						}
+						checkContractValues(t, "All", got, wantValues, paths, wantPaths, output == "Nodes")
+
+						// The ops construct a fresh one-shot Source for each terminal.
+						gotOne, pathOne, err := ops.one()
+						switch len(wantValues) {
+						case 0:
+							if !errors.Is(err, ErrNoMatch) {
+								t.Fatalf("One error = %v, want ErrNoMatch", err)
+							}
+						case 1:
+							if err != nil {
+								t.Fatalf("One: %v", err)
+							}
+							checkContractValues(t, "One", []*Value{gotOne}, wantValues, []string{pathOne}, wantPaths, output == "Nodes")
+						default:
+							if !errors.Is(err, ErrMultipleMatches) {
+								t.Fatalf("One error = %v, want ErrMultipleMatches", err)
+							}
+						}
+
+						gotFirst, pathFirst, found, err := ops.first()
+						if err != nil {
+							t.Fatalf("First: %v", err)
+						}
+						if found != (len(wantValues) > 0) {
+							t.Fatalf("First found = %t, want %t", found, len(wantValues) > 0)
+						}
+						if found {
+							checkContractValues(t, "First", []*Value{gotFirst}, wantValues[:1], []string{pathFirst}, wantPaths[:1], output == "Nodes")
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func contractBackendName(backend contractBackend) string {
+	switch backend {
+	case contractWholeDocument:
+		return "whole-document"
+	case contractToken:
+		return "token"
+	case contractByte:
+		return "byte"
+	default:
+		return "auto"
+	}
+}
+
+func checkContractValues(t *testing.T, op string, got, want []*Value, gotPaths, wantPaths []string, checkPaths bool) {
+	t.Helper()
+	if len(got) != len(want) || !Array(got...).Equal(Array(want...)) {
+		t.Fatalf("%s values = %v, want %v", op, Array(got...), Array(want...))
+	}
+	if checkPaths && len(gotPaths) != len(wantPaths) {
+		t.Fatalf("%s paths = %q, want %q", op, gotPaths, wantPaths)
+	}
+	if checkPaths {
+		for i := range wantPaths {
+			if gotPaths[i] != wantPaths[i] {
+				t.Fatalf("%s path %d = %q, want %q", op, i, gotPaths[i], wantPaths[i])
+			}
+		}
+	}
+}
+
+// TestExecutionCompletionPolicy locks the Source-specific completion rules in
+// one place. The invalid tail is after two valid results, so early-stop
+// behavior and complete-validation behavior can be distinguished.
+func TestExecutionCompletionPolicy(t *testing.T) {
+	const bad = `{"items":[{"id":1},{"id":2}],"tail":}`
+	path := MustParse(`$.items[*].id`)
+
+	collectValues := func(p *Path, src Source) ([]*Value, error) {
+		return p.Values(src).Collect()
+	}
+	allValues := func(p *Path, src Source) ([]*Value, bool) {
+		var values []*Value
+		sawErr := false
+		for v, err := range p.Values(src).All() {
+			if err != nil {
+				sawErr = true
+				break
+			}
+			values = append(values, v)
+		}
+		return values, sawErr
+	}
+	allStopEarly := func(p *Path, src Source) (sawErr bool) {
+		for _, err := range p.Values(src).All() {
+			if err != nil {
+				return true
+			}
+			break
+		}
+		return false
+	}
+
+	for _, backend := range []contractBackend{contractToken, contractByte} {
+		if backend == contractByte && !path.plan.byteEnabled() {
+			t.Fatalf("test query is not byte-simple")
+		}
+		p := forceContractBackend(path, backend)
+		t.Run("JSON/"+contractBackendName(backend), func(t *testing.T) {
+			if vals, err := collectValues(p, FromJSON([]byte(bad))); err == nil || vals != nil {
+				t.Fatalf("Collect values/error = %v, %v; want error", Array(vals...), err)
+			}
+			if vals, sawErr := allValues(p, FromJSON([]byte(bad))); !sawErr || len(vals) != 2 {
+				t.Fatalf("All = %d values, sawErr=%t; want 2 values and an error", len(vals), sawErr)
+			}
+			if sawErr := allStopEarly(p, FromJSON([]byte(bad))); sawErr {
+				t.Fatal("All reported unread malformed input after the consumer stopped")
+			}
+			if _, _, err := p.Values(FromJSON([]byte(bad))).First(); err == nil {
+				t.Fatal("First succeeded; FromJSON must validate the whole text")
+			}
+			if _, err := p.Values(FromJSON([]byte(bad))).One(); err == nil {
+				t.Fatal("One succeeded; FromJSON must validate the whole text")
+			}
+		})
+	}
+
+	t.Run("Reader", func(t *testing.T) {
+		if _, err := collectValues(path, FromReader(bytes.NewReader([]byte(bad)))); err == nil {
+			t.Fatal("Collect succeeded on malformed input")
+		}
+		if vals, sawErr := allValues(path, FromReader(bytes.NewReader([]byte(bad)))); !sawErr || len(vals) != 2 {
+			t.Fatalf("All = %d values, sawErr=%t; want 2 values and an error", len(vals), sawErr)
+		}
+		if sawErr := allStopEarly(path, FromReader(bytes.NewReader([]byte(bad)))); sawErr {
+			t.Fatal("All reported unread malformed input after the consumer stopped")
+		}
+		v, ok, err := path.Values(FromReader(bytes.NewReader([]byte(bad)))).First()
+		if err != nil || !ok || v.String() != "1" {
+			t.Fatalf("First = %v, %t, %v; want 1, true, nil", v, ok, err)
+		}
+		if _, err := path.Values(FromReader(bytes.NewReader([]byte(bad)))).One(); !errors.Is(err, ErrMultipleMatches) {
+			t.Fatalf("One error = %v, want ErrMultipleMatches", err)
+		}
+	})
+
+	t.Run("Decoder", func(t *testing.T) {
+		makeDecoder := func() Source {
+			return FromDecoder(jsontext.NewDecoder(bytes.NewReader([]byte(bad))))
+		}
+		if _, err := collectValues(path, makeDecoder()); err == nil {
+			t.Fatal("Collect succeeded on malformed input")
+		}
+		if vals, sawErr := allValues(path, makeDecoder()); !sawErr || len(vals) != 2 {
+			t.Fatalf("All = %d values, sawErr=%t; want 2 values and an error", len(vals), sawErr)
+		}
+		if sawErr := allStopEarly(path, makeDecoder()); sawErr {
+			t.Fatal("All reported a skip error after the consumer stopped")
+		}
+		if _, _, err := path.Values(makeDecoder()).First(); err == nil {
+			t.Fatal("First succeeded; FromDecoder must report skip errors")
+		}
+		if _, err := path.Values(makeDecoder()).One(); err == nil || errors.Is(err, ErrMultipleMatches) {
+			t.Fatalf("One error = %v; skip error must take precedence over cardinality", err)
+		}
+	})
+}

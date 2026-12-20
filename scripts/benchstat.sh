@@ -39,6 +39,10 @@ run)
         -benchmem -benchtime="$benchtime" -count="$count" >"$out"
     go test -run '^$' -bench '^(BenchmarkStreamDirect|BenchmarkJSONTerminals)$' \
         -benchmem -benchtime="$benchtime" -count="$count" >>"$out"
+    go test -run '^$' -bench '^(BenchmarkParse|BenchmarkParseJSON)$' \
+        -benchmem -benchtime="$benchtime" -count="$count" >>"$out"
+    go test -run '^$' -bench '^BenchmarkDecode/(ParseJSON|ReadJSON)$' \
+        -benchmem -benchtime="$benchtime" -count="$count" >>"$out"
     ;;
 compare)
     [[ $# -eq 3 ]] || usage
