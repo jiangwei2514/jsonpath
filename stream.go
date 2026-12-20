@@ -94,12 +94,13 @@ func skipToDepth(dec *jsontext.Decoder, depth int, buffered bool) error {
 }
 
 type streamer struct {
-	dec    *jsontext.Decoder
-	vd     valueDecoder // reused for every value materialized from dec
-	segs   []*segment
-	plans  []streamPlan
-	prefix int
-	rest   walker // evaluates the segments after the prefix in memory
+	dec      *jsontext.Decoder
+	vd       valueDecoder // reused for every value materialized from dec
+	segs     []*segment
+	plans    []segmentPlan
+	prefix   int
+	keptTail tailPlan // direct-tail optimization within the streamed prefix
+	rest     walker   // evaluates the segments after the prefix in memory
 	// locs allocates the locations of the nodes of the streamed prefix; rest
 	// has its own arena for the locations of the segments after it.
 	locs  locArena
@@ -133,10 +134,9 @@ type streamer struct {
 	// sources. Raw text is taken from it (see readRaw) and outlives the stream.
 	input []byte
 	// shareValues lets successive decoded values share leaf and text slabs
-	// when the terminal operation retains the results (Collect). Retaining a
-	// result can then retain the bounded slab of its siblings, as it already
-	// does for a buffered FromJSON stream. All keeps each value standalone so
-	// that a value the consumer retains keeps no siblings alive.
+	// when the terminal operation retains the results (Collect). All and
+	// single-result terminals keep each value standalone so retaining one does
+	// not retain unrelated siblings.
 	shareValues bool
 	stopped     bool // the consumer stopped the iteration
 	err         error
@@ -152,8 +152,9 @@ func (p *Path) newStreamer(dec *jsontext.Decoder, yield func(Node, error) bool, 
 	s := &streamer{
 		dec:        dec,
 		segs:       p.q.segments,
-		plans:      p.plans,
-		prefix:     int(p.streamPrefix),
+		plans:      p.plan.segments,
+		prefix:     p.plan.streamPrefix(),
+		keptTail:   p.plan.keptTail(),
 		yield:      yield,
 		yieldValue: yieldValue,
 	}
@@ -393,7 +394,7 @@ func (s *streamer) value(i int, loc *location) bool {
 		return s.emit(v, loc, i)
 	}
 	p := &s.plans[i]
-	if p.direct && s.buffered {
+	if s.buffered && s.keptTail.activeAt(i) {
 		return s.direct(s.plans[i:s.prefix], loc)
 	}
 	kind := s.dec.PeekKind()
@@ -403,7 +404,7 @@ func (s *streamer) value(i int, loc *location) bool {
 		return s.skip()
 	}
 	switch p.mode {
-	case streamWildcard:
+	case selectWildcard:
 		// Members are visited in document order, which is one of the orders
 		// RFC 9535 Sections 2.3.2.2 and 2.3.5.2 allow for objects, since the
 		// order of their children is not stipulated; elements are visited in
@@ -412,14 +413,14 @@ func (s *streamer) value(i int, loc *location) bool {
 			return s.value(i+1, s.locOf(loc, tok, j))
 		})
 		return ok
-	case streamNames:
+	case selectNames:
 		if obj && len(p.names.keys) == 0 || !obj && len(p.indexes.keys) == 0 {
 			return s.skip()
 		}
 		return s.keyed(i, p, loc, obj)
-	case streamFilter:
+	case selectFilter:
 		return s.filter(i, p, loc)
-	case streamSlice:
+	case selectSlice:
 		if !obj {
 			return s.arraySlice(i, p, loc)
 		}

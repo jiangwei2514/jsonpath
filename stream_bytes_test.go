@@ -37,8 +37,8 @@ func TestByteSimpleQuery(t *testing.T) {
 		{`$.a[?@.b].c`, true},
 		{`$.a[::0]`, false},
 	} {
-		if got := MustParse(tt.query).byteSimple; got != tt.want {
-			t.Errorf("%s: byteSimple = %t, want %t", tt.query, got, tt.want)
+		if got := MustParse(tt.query).plan.byteEnabled(); got != tt.want {
+			t.Errorf("%s: byte evaluator = %t, want %t", tt.query, got, tt.want)
 		}
 	}
 }
@@ -80,11 +80,11 @@ func TestByteSimpleAgainstStream(t *testing.T) {
 	for _, doc := range docs {
 		for _, query := range queries {
 			p := MustParse(query)
-			if !p.byteSimple {
+			if !p.plan.byteEnabled() {
 				continue
 			}
 			fallback := *p
-			fallback.byteSimple = false
+			fallback.plan.disableByte()
 			source := func() Source { return FromJSON([]byte(doc)) }
 			wantNodes := mustResult(fallback.Nodes(source()).Collect())
 			wantValues := mustResult(fallback.Values(source()).Collect())
@@ -129,7 +129,7 @@ func TestByteSimpleInvalidMatchesStream(t *testing.T) {
 	}
 	p := MustParse(`$.a[*]`)
 	fallback := *p
-	fallback.byteSimple = false
+	fallback.plan.disableByte()
 	for _, data := range docs {
 		t.Run(fmt.Sprintf("%q", data), func(t *testing.T) {
 			for _, output := range []string{"Nodes", "Values", "Raw"} {
@@ -241,7 +241,7 @@ func TestByteSimpleSyntaxErrorReplay(t *testing.T) {
 	} {
 		p := MustParse(tt.query)
 		fallback := *p
-		fallback.byteSimple = false
+		fallback.plan.disableByte()
 		data := []byte(tt.doc)
 		_, gotFirst, gotErr := p.Values(FromJSON(data)).First()
 		_, wantFirst, wantErr := fallback.Values(FromJSON(data)).First()
@@ -277,7 +277,7 @@ func TestByteSimpleSyntaxErrorReplay(t *testing.T) {
 func TestByteSimpleErrorPrecedence(t *testing.T) {
 	p := MustParse(`$.a`)
 	fallback := *p
-	fallback.byteSimple = false
+	fallback.plan.disableByte()
 	for _, data := range [][]byte{
 		[]byte(`{"a":{"n":1e400,"tail":}}`),
 		[]byte(`{"a":{"n":1e400},"tail":}`),
@@ -348,12 +348,12 @@ func TestByteSimpleExtendedAgainstStream(t *testing.T) {
 	for _, doc := range docs {
 		for _, query := range queries {
 			p := MustParse(query)
-			if !p.byteSimple {
+			if !p.plan.byteEnabled() {
 				continue
 			}
 			tested++
 			fallback := *p
-			fallback.byteSimple = false
+			fallback.plan.disableByte()
 			source := func() Source { return FromJSON([]byte(doc)) }
 			wantNodes := mustResult(fallback.Nodes(source()).Collect())
 			wantValues := mustResult(fallback.Values(source()).Collect())
@@ -374,11 +374,11 @@ func TestByteSimpleTerminals(t *testing.T) {
 	queries := []string{`$.a[?@.id > 0].id`, `$.a[-3:].id`, `$.a[1,0].id`, `$..id`, `$.a[0:2].id`}
 	for _, query := range queries {
 		p := MustParse(query)
-		if !p.byteSimple {
+		if !p.plan.byteEnabled() {
 			t.Fatalf("%s did not use the byte path", query)
 		}
 		fallback := *p
-		fallback.byteSimple = false
+		fallback.plan.disableByte()
 		source := func() Source { return FromJSON([]byte(doc)) }
 		for _, tt := range []struct {
 			name string
@@ -453,11 +453,11 @@ func TestByteSimpleKeptDecodingParity(t *testing.T) {
 	}
 	for _, tc := range cases {
 		p := MustParse(tc.query)
-		if !p.byteSimple {
+		if !p.plan.byteEnabled() {
 			t.Fatalf("%s: query is not on the byte path", tc.query)
 		}
 		fallback := *p
-		fallback.byteSimple = false
+		fallback.plan.disableByte()
 		for _, kind := range []string{"nodes", "values", "raw", "first", "one", "all"} {
 			run := func(pp *Path) (string, error) {
 				source := func() Source { return FromJSON([]byte(tc.doc)) }
@@ -525,9 +525,13 @@ func TestByteSimpleAllEarlyStopKept(t *testing.T) {
 		{`{"a":[{"id":1}],"t":}`, `$.a[0,1].id`},
 		{`{"a":[{"id":1}],"t":}`, `$.a[0].id`},
 	} {
-		first := func(byteSimple bool) (string, error) {
+		first := func(byteEnabled bool) (string, error) {
 			p := MustParse(tc.query)
-			p.byteSimple = byteSimple
+			if byteEnabled {
+				p.plan.prefix |= planByteEnabled
+			} else {
+				p.plan.disableByte()
+			}
 			for v, err := range p.Nodes(FromJSON([]byte(tc.doc))).All() {
 				if err != nil {
 					return "", err

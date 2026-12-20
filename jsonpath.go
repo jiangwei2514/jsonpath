@@ -70,13 +70,10 @@ func (p *Parser) Parse(query string) (*Path, error) {
 	if err != nil {
 		return nil, err
 	}
-	plans, prefix, byteSimple := compilePlans(&q, ps.absRef)
 	return &Path{
-		src:          query,
-		q:            q,
-		plans:        plans,
-		streamPrefix: uint32(prefix),
-		byteSimple:   byteSimple,
+		src:  query,
+		q:    q,
+		plan: compilePathPlan(&q, ps.absRef),
 	}, nil
 }
 
@@ -110,18 +107,9 @@ func MustParse(query string) *Path {
 type Path struct {
 	src string
 	q   query
-	// plans holds the compiled segment plans (see stream_plan.go). When
-	// byteSimple is set it has one entry per segment of q so that the byte
-	// evaluator can use it directly; otherwise it holds only the leading
-	// streamPrefix segments that can be evaluated on a token stream. The
-	// streamer uses plans[:streamPrefix] in both cases.
-	plans []streamPlan
-	// streamPrefix is the number of leading segments that can be evaluated
-	// directly on a token stream, see stream.go.
-	streamPrefix uint32
-	// byteSimple selects direct evaluation on FromJSON bytes for queries whose
-	// selectors need neither backtracking nor the general evaluator.
-	byteSimple bool
+	// plan holds the backend-neutral segment plans and the independent token
+	// stream and byte evaluator capability records. See stream_plan.go.
+	plan pathPlan
 }
 
 // String returns the source text of the query, or "" for a nil or zero Path.

@@ -843,7 +843,7 @@ func TestStreamNameAllocs(t *testing.T) {
 						})
 					}
 					legacy := *wildcard
-					legacy.byteSimple = false
+					legacy.plan.disableByte()
 					reference, selected := allocs(&legacy), allocs(names)
 					// Escaped tokens allocate once while decoding their names, but
 					// matched names need no additional decoding or copying.
@@ -1086,7 +1086,7 @@ func TestStreamWindowAllocs(t *testing.T) {
 }
 
 // TestStreamDirect checks the evaluation of a wildcard followed by singular
-// segments on the text of each child (see streamPlan.direct) against
+// segments on the text of each child (see pathPlan.keptTail) against
 // evaluation in memory, for nodes, values and raw text.
 func TestStreamDirect(t *testing.T) {
 	docs := []string{
@@ -1201,10 +1201,10 @@ func TestStreamIndexedSelectors(t *testing.T) {
 			for _, keys := range [][]string{names, indexes, mixed} {
 				p := MustParse("$[" + strings.Join(keys, ",") + "].v")
 				fallback := *p
-				fallback.plans = slices.Clone(p.plans)
-				for i := range fallback.plans {
-					fallback.plans[i].names.index = nil
-					fallback.plans[i].indexes.index = nil
+				fallback.plan.segments = slices.Clone(p.plan.segments)
+				for i := range fallback.plan.segments {
+					fallback.plan.segments[i].names.index = nil
+					fallback.plan.segments[i].indexes.index = nil
 				}
 				for _, input := range []string{"JSON", "Reader", "Decoder"} {
 					source := func() Source {
@@ -1258,9 +1258,9 @@ func TestStreamSimpleFilter(t *testing.T) {
 				query := `$[?` + filter + `]` + tail
 				p := MustParse(query)
 				fallback := *p
-				fallback.plans = slices.Clone(p.plans)
-				for i := range fallback.plans {
-					fallback.plans[i].simple = nil
+				fallback.plan.segments = slices.Clone(p.plan.segments)
+				for i := range fallback.plan.segments {
+					fallback.plan.segments[i].simple = nil
 				}
 				for _, reader := range []bool{false, true} {
 					source := func() Source {
@@ -1352,10 +1352,7 @@ func TestStreamKeptTail(t *testing.T) {
 				query := head + tail
 				p := MustParse(query)
 				fallback := *p
-				fallback.plans = slices.Clone(p.plans)
-				for i := range fallback.plans {
-					fallback.plans[i].direct = false
-				}
+				fallback.plan.tailStartPlusOne = 0
 				src := FromJSON([]byte(doc), opts...)
 				want, err := fallback.Nodes(src).Collect()
 				if err != nil {
@@ -1655,14 +1652,15 @@ func fuzzErrorClass(err error) string {
 	return fmt.Sprintf("%T: %v", err, err)
 }
 
-// fuzzByteSimpleDiff compares byteSimple on and off when no in-memory root is
-// available. In particular, malformed input must not be skipped merely because
-// ParseJSON failed. requireReject distinguishes malformed JSON from valid JSON
-// containing an out-of-range number, which Raw and unselected Values may accept.
-func fuzzByteSimpleDiff(t *testing.T, p *Path, data []byte, requireReject bool) {
+// fuzzByteEvaluatorDiff compares the byte evaluator on and off when no
+// in-memory root is available. In particular, malformed input must not be
+// skipped merely because ParseJSON failed. requireReject distinguishes
+// malformed JSON from valid JSON containing an out-of-range number, which Raw
+// and unselected Values may accept.
+func fuzzByteEvaluatorDiff(t *testing.T, p *Path, data []byte, requireReject bool) {
 	t.Helper()
 	fallback := *p
-	fallback.byteSimple = false
+	fallback.plan.disableByte()
 	for _, output := range []string{"Nodes", "Values", "Raw"} {
 		var gotErr, wantErr error
 		switch output {
@@ -1673,11 +1671,11 @@ func fuzzByteSimpleDiff(t *testing.T, p *Path, data []byte, requireReject bool) 
 			wantErr = err
 			if gotErr == nil && wantErr == nil {
 				if len(got) != len(want) {
-					t.Fatalf("%s/Nodes returned %d nodes, byteSimple=false returned %d", p.src, len(got), len(want))
+					t.Fatalf("%s/Nodes returned %d nodes, byte eval disabled returned %d", p.src, len(got), len(want))
 				}
 				for i := range got {
 					if !got[i].Value.Equal(want[i].Value) || got[i].NormalizedPath() != want[i].NormalizedPath() || got[i].Pointer() != want[i].Pointer() {
-						t.Fatalf("%s/Nodes node %d differs from byteSimple=false", p.src, i)
+						t.Fatalf("%s/Nodes node %d differs from byte eval disabled", p.src, i)
 					}
 				}
 			}
@@ -1687,7 +1685,7 @@ func fuzzByteSimpleDiff(t *testing.T, p *Path, data []byte, requireReject bool) 
 			want, err := fallback.Values(FromJSON(data)).Collect()
 			wantErr = err
 			if gotErr == nil && wantErr == nil && !Array(got...).Equal(Array(want...)) {
-				t.Fatalf("%s/Values differ from byteSimple=false", p.src)
+				t.Fatalf("%s/Values differ from byte eval disabled", p.src)
 			}
 		default:
 			got, err := p.Raw(FromJSON(data)).Collect()
@@ -1695,14 +1693,14 @@ func fuzzByteSimpleDiff(t *testing.T, p *Path, data []byte, requireReject bool) 
 			want, err := fallback.Raw(FromJSON(data)).Collect()
 			wantErr = err
 			if gotErr == nil && wantErr == nil && !slices.EqualFunc(got, want, func(a, b jsontext.Value) bool { return bytes.Equal(a, b) }) {
-				t.Fatalf("%s/Raw differs from byteSimple=false", p.src)
+				t.Fatalf("%s/Raw differs from byte eval disabled", p.src)
 			}
 		}
 		if gotClass, wantClass := fuzzErrorClass(gotErr), fuzzErrorClass(wantErr); gotClass != wantClass {
-			t.Fatalf("%s/%s error class = %q (%v), byteSimple=false = %q (%v)", p.src, output, gotClass, gotErr, wantClass, wantErr)
+			t.Fatalf("%s/%s error class = %q (%v), byte eval disabled = %q (%v)", p.src, output, gotClass, gotErr, wantClass, wantErr)
 		}
 		if requireReject && (gotErr == nil || wantErr == nil) {
-			t.Fatalf("%s/%s on malformed JSON: byteSimple error = %v, byteSimple=false error = %v", p.src, output, gotErr, wantErr)
+			t.Fatalf("%s/%s on malformed JSON: byte eval error = %v, byte eval disabled error = %v", p.src, output, gotErr, wantErr)
 		}
 	}
 }
@@ -1748,11 +1746,11 @@ func FuzzStreamQuery(f *testing.F) {
 			if syntaxErr == nil {
 				syntaxErr = expectEOF(dec)
 			}
-			fuzzByteSimpleDiff(t, p, data, syntaxErr != nil)
+			fuzzByteEvaluatorDiff(t, p, data, syntaxErr != nil)
 			return
 		}
 		byteOff := *p
-		byteOff.byteSimple = false
+		byteOff.plan.disableByte()
 		reader := func() io.Reader { return &fuzzChunkReader{r: bytes.NewReader(data), chunk: 1 + int(chunk)%64} }
 		want := fuzzResultPrefix(t, p.Nodes(FromValue(root)))
 		for _, source := range []struct {
@@ -1973,10 +1971,10 @@ func BenchmarkStreamKeys(b *testing.B) {
 	} {
 		indexed := MustParse(tt.query)
 		linear := *indexed
-		linear.plans = slices.Clone(indexed.plans)
-		for i := range linear.plans {
-			linear.plans[i].names.index = nil
-			linear.plans[i].indexes.index = nil
+		linear.plan.segments = slices.Clone(indexed.plan.segments)
+		for i := range linear.plan.segments {
+			linear.plan.segments[i].names.index = nil
+			linear.plan.segments[i].indexes.index = nil
 		}
 		for _, v := range []struct {
 			name string
@@ -2075,9 +2073,9 @@ func BenchmarkStreamFilter(b *testing.B) {
 	} {
 		compiled := MustParse(tt.query)
 		generic := *compiled
-		generic.plans = slices.Clone(compiled.plans)
-		for i := range generic.plans {
-			generic.plans[i].simple = nil
+		generic.plan.segments = slices.Clone(compiled.plan.segments)
+		for i := range generic.plan.segments {
+			generic.plan.segments[i].simple = nil
 		}
 		for _, buffered := range []bool{false, true} {
 			input := "Reader"
@@ -2217,14 +2215,14 @@ func BenchmarkStreamModes(b *testing.B) {
 	for _, tt := range []struct {
 		name, query string
 	}{
-		{"Wildcard", `$.items[*].id`},            // streamWildcard, every element
-		{"Index", `$.items[5000].id`},            // streamNames, single non-negative index
-		{"Indexes", `$.items[0,1].id`},           // streamNames, several indexes
+		{"Wildcard", `$.items[*].id`},            // selectWildcard, every element
+		{"Index", `$.items[5000].id`},            // selectNames, single non-negative index
+		{"Indexes", `$.items[0,1].id`},           // selectNames, several indexes
 		{"NegativeIndex", `$.items[-1].id`},      // raw window, hold=1
-		{"Slice", `$.items[100:200].id`},         // streamSlice, non-negative bounds
+		{"Slice", `$.items[100:200].id`},         // selectSlice, non-negative bounds
 		{"SliceEnd", `$.items[:-1].id`},          // negative end, decoded window
 		{"SliceStart", `$.items[-100:].id`},      // negative start, raw window
-		{"Filter", `$.items[?@.price == 99].id`}, // streamFilter, projected candidates
+		{"Filter", `$.items[?@.price == 99].id`}, // selectFilter, projected candidates
 	} {
 		p := MustParse(tt.query)
 		b.Run(tt.name+"/Stream", func(b *testing.B) {
@@ -2439,14 +2437,11 @@ func BenchmarkStreamKeptTail(b *testing.B) {
 		{"Suffix", `$[-16:].meta..id`},
 	} {
 		tail := MustParse(tt.query)
-		if tail.streamPrefix <= 1 || !tail.plans[1].direct {
+		if tail.plan.streamPrefix() <= 1 || !tail.plan.keptTail().activeAt(1) {
 			b.Fatalf("%s has no kept tail", tt.query)
 		}
 		full := *tail
-		full.plans = slices.Clone(tail.plans)
-		for i := range full.plans {
-			full.plans[i].direct = false
-		}
+		full.plan.tailStartPlusOne = 0
 		want, err := tail.Nodes(FromValue(root)).Collect()
 		if err != nil || len(want) == 0 {
 			b.Fatalf("reference %s: %d results, %v", tt.query, len(want), err)
@@ -2455,8 +2450,11 @@ func BenchmarkStreamKeptTail(b *testing.B) {
 			name   string
 			p      *Path
 			resume int
-		}{{"tail", tail, int(tail.streamPrefix)}, {"full", &full, 1}} {
-			s := streamer{buffered: true, segs: v.p.q.segments, plans: v.p.plans, prefix: int(v.p.streamPrefix)}
+		}{{"tail", tail, tail.plan.streamPrefix()}, {"full", &full, 1}} {
+			s := streamer{
+				buffered: true, segs: v.p.q.segments, plans: v.p.plan.segments,
+				prefix: v.p.plan.streamPrefix(), keptTail: v.p.plan.keptTail(),
+			}
 			if next := s.keptIndex(1); next != v.resume {
 				b.Fatalf("%s/%s resumes at %d, want %d", tt.name, v.name, next, v.resume)
 			}
@@ -2513,17 +2511,14 @@ func BenchmarkStreamDirect(b *testing.B) {
 	} {
 		direct := MustParse(tt.query)
 		stream := *direct
-		stream.byteSimple = false
+		stream.plan.disableByte()
 		token := stream
-		token.plans = slices.Clone(direct.plans)
-		for i := range token.plans {
-			token.plans[i].direct = false
-		}
+		token.plan.tailStartPlusOne = 0
 		variants := []struct {
 			name string
 			p    *Path
 		}{{"byte", direct}, {"direct", &stream}, {"token", &token}}
-		if !direct.byteSimple {
+		if !direct.plan.byteEnabled() {
 			variants = variants[1:]
 		}
 		for _, v := range variants {

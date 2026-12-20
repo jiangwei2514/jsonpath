@@ -79,7 +79,7 @@ func (k *keySet[K]) visit(s *streamer, i int, b *streamBuf, first, n int, loc *l
 // A negative index needs the length of the array, so the last elements are
 // kept as raw text in a window until it ends, and only the selected ones are
 // decoded.
-func (s *streamer) keyed(i int, p *streamPlan, loc *location, obj bool) bool {
+func (s *streamer) keyed(i int, p *segmentPlan, loc *location, obj bool) bool {
 	if obj && len(p.names.keys) == 1 {
 		return s.objectName(i, p.names.keys[0], loc)
 	}
@@ -136,7 +136,7 @@ func (s *streamer) keyed(i int, p *streamPlan, loc *location, obj bool) bool {
 
 // nameKey handles the next member of an object, whose name token is tok, as
 // input of segment i.
-func (s *streamer) nameKey(i int, p *streamPlan, b *streamBuf, tok jsontext.Token, loc *location) bool {
+func (s *streamer) nameKey(i int, p *segmentPlan, b *streamBuf, tok jsontext.Token, loc *location) bool {
 	if b.next == len(p.names.keys) {
 		// Every selector is resolved: nothing left in the object can be
 		// observed.
@@ -154,7 +154,7 @@ func (s *streamer) nameKey(i int, p *streamPlan, b *streamBuf, tok jsontext.Toke
 
 // indexKey handles the next element of an array, at index j, as input of
 // segment i.
-func (s *streamer) indexKey(i int, p *streamPlan, b *streamBuf, j int64, loc *location) bool {
+func (s *streamer) indexKey(i int, p *segmentPlan, b *streamBuf, j int64, loc *location) bool {
 	first, n := p.indexes.match(b, j)
 	if p.hold > 0 {
 		// The element may be one of the last ones that a negative index
@@ -213,7 +213,7 @@ func (s *streamer) objectName(i int, name string, loc *location) bool {
 // negative bound needs the length of the array: a negative start keeps the text
 // of the trailing elements, and a negative end keeps a window of the elements
 // on the step until enough elements have followed each of them to select it.
-func (s *streamer) arraySlice(i int, p *streamPlan, loc *location) bool {
+func (s *streamer) arraySlice(i int, p *segmentPlan, loc *location) bool {
 	if p.hold == 0 {
 		_, ok := s.eachChild(func(tok jsontext.Token, j int64) bool {
 			if !inSlice(p.slice, j) {

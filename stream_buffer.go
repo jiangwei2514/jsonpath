@@ -20,7 +20,7 @@ type streamBuf struct {
 	next int        // first selector whose turn has not come
 	ring []*Value   // trailing decoded elements, see ringPush
 	raw  [][]byte   // trailing raw elements, see rawPush
-	hold int64      // size of the trailing window, see streamPlan.hold
+	hold int64      // size of the trailing window, see segmentPlan.hold
 }
 
 // selState is the state of a selector of a segment that streamBuf keeps in
@@ -162,7 +162,7 @@ func (s *streamer) emitPending(i int, b *streamBuf) bool {
 // at i. This helper applies no selectors itself. Preparation and emission must
 // use the same decision, or the tail is skipped or evaluated twice.
 func (s *streamer) keptIndex(i int) int {
-	if s.buffered && i < s.prefix && s.plans[i].direct {
+	if s.buffered && s.keptTail.activeAt(i) {
 		return s.prefix
 	}
 	return i

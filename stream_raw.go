@@ -9,7 +9,7 @@ import "encoding/json/jsontext"
 // the descendant the chain selects is found in that text by bytes. Neither the
 // value nor its other members are decoded, and the selected descendant is
 // decoded only when it is not yielded as text (see final).
-func (s *streamer) direct(tail []streamPlan, loc *location) bool {
+func (s *streamer) direct(tail []segmentPlan, loc *location) bool {
 	if k := s.dec.PeekKind(); k != tail[0].kind() {
 		// The first selector selects nothing from this value.
 		return s.skip()
@@ -39,7 +39,7 @@ func (s *streamer) direct(tail []streamPlan, loc *location) bool {
 // tailAt locates the descendant that a singular tail selects in validated raw:
 // it returns the index of the descendant in raw and its location, or reports
 // that the tail selects nothing.
-func (s *streamer) tailAt(raw []byte, tail []streamPlan, loc *location) (int, *location, bool) {
+func (s *streamer) tailAt(raw []byte, tail []segmentPlan, loc *location) (int, *location, bool) {
 	at := 0
 	for k := range tail {
 		p := &tail[k]
@@ -66,7 +66,7 @@ func (s *streamer) tailAt(raw []byte, tail []streamPlan, loc *location) (int, *l
 
 // tailValue decodes the descendant that tail selects in validated raw, and
 // returns it with its location, or nil if the tail selects nothing.
-func (s *streamer) tailValue(raw []byte, tail []streamPlan, loc *location) (*Value, *location, error) {
+func (s *streamer) tailValue(raw []byte, tail []segmentPlan, loc *location) (*Value, *location, error) {
 	at, loc, ok := s.tailAt(raw, tail, loc)
 	if !ok {
 		return nil, nil, nil
@@ -77,7 +77,7 @@ func (s *streamer) tailValue(raw []byte, tail []streamPlan, loc *location) (*Val
 
 // stepLoc returns the location of the child of loc that p selects: the plan
 // must be a name or index plan, as in a singular tail.
-func (s *streamer) stepLoc(p *streamPlan, loc *location) *location {
+func (s *streamer) stepLoc(p *segmentPlan, loc *location) *location {
 	if p.names.keys != nil {
 		return loc.child(&s.locs, p.names.keys[0])
 	}
@@ -85,7 +85,7 @@ func (s *streamer) stepLoc(p *streamPlan, loc *location) *location {
 }
 
 // tailLoc returns the location reached from loc through a singular tail.
-func (s *streamer) tailLoc(tail []streamPlan, loc *location) *location {
+func (s *streamer) tailLoc(tail []segmentPlan, loc *location) *location {
 	if loc == nil {
 		return nil
 	}
@@ -96,7 +96,7 @@ func (s *streamer) tailLoc(tail []streamPlan, loc *location) *location {
 }
 
 // kind returns the kind of value that the singular plan p selects from.
-func (p *streamPlan) kind() jsontext.Kind {
+func (p *segmentPlan) kind() jsontext.Kind {
 	if p.names.keys != nil {
 		return jsontext.KindBeginObject
 	}

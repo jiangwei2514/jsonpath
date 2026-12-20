@@ -1,33 +1,50 @@
 package jsonpath
 
-// streamMode is how a streamed segment selects children from the token stream.
-type streamMode uint8
+// Execution planning is split into two layers:
+//
+//   - segmentPlan is backend-neutral. It records the compiled selector facts
+//     that every evaluator needs: selection mode, key sets, length-dependent
+//     windows, filter predicates and what a filter may project away.
+//   - pathPlan holds the shared segmentPlans plus compact execution metadata:
+//     the streamable prefix, the byte-evaluator capability, and the direct
+//     singular-tail range shared by both evaluators.
+//
+// This keeps selector semantics in one place while letting the memory walker,
+// token streamer and byte evaluator remain specialized for their input model.
+
+// planMode is how a segment selects children. It is backend-neutral.
+type planMode uint8
 
 const (
-	// streamNames selects object members by name and array elements by index.
-	streamNames streamMode = iota
-	// streamWildcard selects every child.
-	streamWildcard
-	// streamFilter selects the children that satisfy a filter expression.
-	streamFilter
-	// streamSlice selects array elements by a slice with a positive step.
-	streamSlice
+	selectNames planMode = iota
+	selectWildcard
+	selectFilter
+	selectSlice
 )
 
-// streamPlan is the compiled form of a segment evaluated directly on the
-// token stream.
-type streamPlan struct {
-	mode streamMode
+// tailPlan describes a trailing singular tail that can be followed directly in
+// validated raw text without decoding the whole kept value. startPlusOne is
+// the first segment of the tail plus one, and end is the first segment after
+// it. Encoding start+1 makes the zero value mean no tail and lets activeAt be a
+// single comparison; callers only pass non-negative segment indices.
+type tailPlan struct {
+	startPlusOne uint32
+	end          uint32
+}
+
+func (t tailPlan) activeAt(i int) bool {
+	return uint32(i)+1 == t.startPlusOne
+}
+
+// segmentPlan is the compiled, backend-neutral form of one segment's
+// selectors. Token and byte execution both consume this representation.
+type segmentPlan struct {
+	mode planMode
 	// resolveAtEnd is set for a slice whose start is negative: its first
 	// selected index depends on the length of the array, so the window is
 	// resolved when the array ends.
 	resolveAtEnd bool
-	// direct is set for the first plan of the singular segments that end the
-	// streamed ones, when a segment before them can visit many values; see
-	// markDirect. On a buffered stream the value is then read as text and the
-	// descendant the chain selects is found in it by bytes, see direct.
-	direct bool
-	// names and indexes hold the key selectors of a streamNames segment, in
+	// names and indexes hold the key selectors of a selectNames segment, in
 	// selector order. Names select object members and indexes select array
 	// elements: a segment with both selects by name on an object and by index
 	// on an array.
@@ -40,7 +57,7 @@ type streamPlan struct {
 	slice  *sliceSelector
 	filter *filterSelector
 	simple *streamPredicate
-	proj   map[string]struct{} // streamFilter: see projectableNames
+	proj   map[string]struct{} // selectFilter: see projectableNames
 	// testProj is set for a filter of the last segment to the members of a
 	// candidate that the filter observes, or nil if it observes the candidate
 	// as a whole. When the results are yielded as text, the decoded candidate
@@ -88,26 +105,54 @@ func newKeySet[K comparable](keys []K) keySet[K] {
 	return k
 }
 
-// planFor returns the plan that evaluates s on the token stream, and reports
-// whether s can be streamed at all.
-func planFor(s *segment, segs []*segment, i int) (streamPlan, bool) {
-	if s.descendant {
-		return streamPlan{}, false
+// pathPlan packs its execution metadata to keep Path small: parse performance
+// is sensitive to its size, while the segment slice accounts for most of the
+// state. Prefixes and tail starts beyond 31 bits are not streamed or byte-evaluated;
+// the in-memory walker still evaluates every segment correctly.
+const (
+	planByteEnabled  = uint32(1) << 31
+	planPrefixMask   = planByteEnabled - 1
+	planSegmentLimit = int(planPrefixMask)
+)
+
+type pathPlan struct {
+	segments []segmentPlan
+	// prefix holds the token-stream prefix length in its low 31 bits and the
+	// byte-evaluator capability in its high bit.
+	prefix uint32
+	// tailStartPlusOne is the direct singular-tail start plus one, or zero
+	// when there is no direct tail. Its end is always the stream prefix.
+	tailStartPlusOne uint32
+}
+
+func (p *pathPlan) streamPrefix() int {
+	return int(p.prefix & planPrefixMask)
+}
+
+func (p *pathPlan) byteEnabled() bool {
+	return p.prefix&planByteEnabled != 0
+}
+
+func (p *pathPlan) keptTail() tailPlan {
+	if p.tailStartPlusOne == 0 {
+		return tailPlan{}
 	}
-	return selectorPlan(s, segs, i)
+	return tailPlan{
+		startPlusOne: p.tailStartPlusOne,
+		end:          p.prefix & planPrefixMask,
+	}
 }
 
-// bytePlanFor returns the plan that evaluates s in byteEvaluator, including
-// descendant segments. Its selector capabilities are the same as planFor's;
-// only the descendant flag is handled by the evaluator itself.
-func bytePlanFor(s *segment, segs []*segment, i int) (streamPlan, bool) {
-	return selectorPlan(s, segs, i)
+func (p *pathPlan) disableByte() {
+	p.prefix &^= planByteEnabled
+	p.segments = p.segments[:min(len(p.segments), p.streamPrefix())]
 }
 
-// selectorPlan returns how the selectors of s select children. s.descendant is
-// handled by the caller: the streamer refuses it, while byteEvaluator applies
-// the same selector plan at every node of the descendant subtree.
-func selectorPlan(s *segment, segs []*segment, i int) (streamPlan, bool) {
+// compileSegmentPlan returns the backend-neutral selector plan of segment s.
+// The descendant flag is handled by each evaluator, not here. The last
+// argument is the index of s in segs and lets filter planning inspect the
+// following segment.
+func compileSegmentPlan(s *segment, segs []*segment, i int) (segmentPlan, bool) {
 	if len(s.selectors) > 1 {
 		return keyedPlan(s.selectors)
 	}
@@ -115,18 +160,23 @@ func selectorPlan(s *segment, segs []*segment, i int) (streamPlan, bool) {
 	case *nameSelector, *indexSelector:
 		return keyedPlan(s.selectors)
 	case wildcardSelector:
-		return streamPlan{mode: streamWildcard}, true
+		return segmentPlan{mode: selectWildcard}, true
 	case *filterSelector:
-		p := streamPlan{mode: streamFilter, filter: sel, proj: projectableNames(sel, segs, i), simple: simplePredicate(sel.expr)}
+		p := segmentPlan{
+			mode:   selectFilter,
+			filter: sel,
+			proj:   projectableNames(sel, segs, i),
+			simple: simplePredicate(sel.expr),
+		}
 		if i+1 == len(segs) {
 			p.testProj = filterNames(sel)
 		}
 		return p, true
 	case *sliceSelector:
 		if sel.step <= 0 {
-			return streamPlan{}, false
+			return segmentPlan{}, false
 		}
-		p := streamPlan{mode: streamSlice, slice: sel}
+		p := segmentPlan{mode: selectSlice, slice: sel}
 		switch {
 		case sel.hasStart && sel.start < 0:
 			// The first selected index depends on the array length.
@@ -139,7 +189,7 @@ func selectorPlan(s *segment, segs []*segment, i int) (streamPlan, bool) {
 		}
 		return p, true
 	}
-	return streamPlan{}, false
+	return segmentPlan{}, false
 }
 
 // keyedPlan returns the plan of a segment that selects children by name or
@@ -147,8 +197,8 @@ func selectorPlan(s *segment, segs []*segment, i int) (streamPlan, bool) {
 // wildcard, slice or filter would be able to select a child that another
 // selector selects too, and the copy would have to be kept to be emitted again
 // in selector order.
-func keyedPlan(selectors []selector) (streamPlan, bool) {
-	p := streamPlan{mode: streamNames}
+func keyedPlan(selectors []selector) (segmentPlan, bool) {
+	p := segmentPlan{mode: selectNames}
 	var names []string
 	var indexes []int64
 	for _, sel := range selectors {
@@ -161,74 +211,74 @@ func keyedPlan(selectors []selector) (streamPlan, bool) {
 				p.hold = max(p.hold, -sel.index)
 			}
 		default:
-			return streamPlan{}, false
+			return segmentPlan{}, false
 		}
 	}
 	p.names, p.indexes = newKeySet(names), newKeySet(indexes)
 	return p, true
 }
 
-// compilePlans builds the segment plans of q. It returns how many leading
-// segments can be evaluated directly on a token stream, the plans for the
-// segments, and whether q can be evaluated on JSON bytes.
-//
-// When byteSimple is true, plans has one entry per segment of q, and a query
-// uses the plans[:prefix] of them for streaming or all of them for the byte
-// evaluator. Otherwise plans holds only the streamed prefix. Keeping a single
-// slice avoids storing and copying the plan of every streamed segment twice.
-func compilePlans(q *query, absRef bool) (plans []streamPlan, prefix int, byteSimple bool) {
-	if absRef {
-		return nil, 0, false
-	}
+// compilePathPlan builds the shared semantic plans and execution metadata. The
+// direct tail is shared by both evaluators and is deliberately limited to the
+// streamable prefix: inside a descendant segment it would need a separate
+// descendant-tree implementation, so it is not planned there.
+func compilePathPlan(q *query, absRef bool) pathPlan {
 	segs := q.segments
-	byteSimple = byteSimpleQuery(q)
-	if byteSimple {
-		plans = make([]streamPlan, len(segs))
-	}
-	for i, s := range segs {
-		p, ok := planFor(s, segs, i)
-		if !ok {
-			break
-		}
-		if byteSimple {
-			plans[i] = p
-		} else {
-			plans = append(plans, p)
-		}
-		prefix = i + 1
-	}
-	markDirect(segs[:prefix], plans)
-	if byteSimple {
-		for i := prefix; i < len(segs); i++ {
-			p, ok := bytePlanFor(segs[i], segs, i)
-			if !ok {
-				// byteSimpleQuery matched these selectors, so this is only a
-				// safety net: fall back to the general streamer.
-				return plans[:prefix], prefix, false
-			}
-			plans[i] = p
-		}
-	}
-	return plans, prefix, byteSimple
-}
+	byteEnabled := !absRef && byteSimpleQuery(q) && len(segs) <= planSegmentLimit
 
-// markDirect sets streamPlan.direct on the first plan of the static segments
-// (see staticStep) that end the streamed ones, as in $.a[*].b.c[3] or
-// $.a[2:5].b, where the chain is .b.c[3] or .b: the value it starts from is
-// read as text, and the descendant the chain selects is found in that text
-// without decoding the rest. segs are the streamed segments, and plans their
-// plans.
-//
-// The chain must be preceded by a segment, since the value that a query starts
-// from, such as $.a.b, is visited once, so that reading it as text would only
-// scan it twice. Whatever the segment before the chain is, it reaches the chain
-// once per value it selects.
-func markDirect(segs []*segment, plans []streamPlan) {
-	k := staticTail(segs)
-	if k == 0 || k == len(segs) {
-		return
+	var plans []segmentPlan
+	if byteEnabled {
+		plans = make([]segmentPlan, len(segs))
 	}
-	plans[k].direct = true
+
+	prefix := 0
+	if !absRef {
+		for i, s := range segs {
+			if i >= planSegmentLimit || s.descendant {
+				break
+			}
+			p, ok := compileSegmentPlan(s, segs, i)
+			if !ok {
+				break
+			}
+			if byteEnabled {
+				plans[i] = p
+			} else {
+				plans = append(plans, p)
+			}
+			prefix = i + 1
+		}
+	}
+
+	if byteEnabled {
+		for i := prefix; i < len(segs); i++ {
+			// byteSimpleQuery admits exactly the selector forms that
+			// compileSegmentPlan supports; TestByteSimplePlanInvariant guards
+			// this synchronization between capability and plan compilation.
+			plans[i], _ = compileSegmentPlan(segs[i], segs, i)
+		}
+	}
+
+	// Compile the trailing static chain within the streamable prefix. A chain
+	// that covers the whole prefix or starts at segment zero is not a separate
+	// kept-value tail. Keep this inline: BenchmarkParse/Root is sensitive to
+	// an extra non-inlined helper call for a query with no segments.
+	var tailStartPlusOne uint32
+	if prefix > 0 {
+		if k := staticTail(segs[:prefix]); k != 0 && k != prefix {
+			tailStartPlusOne = uint32(k + 1)
+		}
+	}
+
+	packedPrefix := uint32(prefix)
+	if byteEnabled {
+		packedPrefix |= planByteEnabled
+	}
+	return pathPlan{
+		segments:         plans,
+		prefix:           packedPrefix,
+		tailStartPlusOne: tailStartPlusOne,
+	}
 }
 
 // streamedSegments reports how many leading segments of the query are
@@ -237,5 +287,5 @@ func markDirect(segs []*segment, plans []streamPlan) {
 // select. It is internal: the split is an implementation detail that may
 // change between versions.
 func (p *Path) streamedSegments() (streamed, total int) {
-	return int(p.streamPrefix), len(p.q.segments)
+	return p.plan.streamPrefix(), len(p.q.segments)
 }

@@ -197,7 +197,7 @@ func (p *streamPredicate) collectNames(names map[string]struct{}) {
 //
 // The name of a member is copied to s.name, which decoding the candidate
 // overwrites, and only made a string for the members that pass the filter.
-func (s *streamer) filter(i int, p *streamPlan, loc *location) bool {
+func (s *streamer) filter(i int, p *segmentPlan, loc *location) bool {
 	final := s.final(i + 1)
 	_, ok := s.eachChild(func(tok jsontext.Token, j int64) bool {
 		if final {
@@ -228,7 +228,7 @@ func (s *streamer) filter(i int, p *streamPlan, loc *location) bool {
 // to emit, and the segment index to resume at: i+1 for the candidate itself,
 // or s.prefix when it is the descendant selected by the kept tail. A nil value
 // with no error means that the filter rejects the candidate.
-func (s *streamer) filterNext(i int, p *streamPlan) (v *Value, next int, err error) {
+func (s *streamer) filterNext(i int, p *segmentPlan) (v *Value, next int, err error) {
 	if s.simpleTail(i, p) && s.dec.PeekKind() == jsontext.KindBeginObject {
 		v, err = s.filteredTail(i, p)
 		return v, s.prefix, err
@@ -250,12 +250,13 @@ func (s *streamer) filterNext(i int, p *streamPlan) (v *Value, next int, err err
 	return v, i + 1, nil
 }
 
-func (s *streamer) simpleTail(i int, p *streamPlan) bool {
-	return p.simple != nil && p.proj != nil && i+1 < s.prefix &&
-		s.plans[i+1].direct && s.plans[i+1].names.keys != nil
+func (s *streamer) simpleTail(i int, p *segmentPlan) bool {
+	j := i + 1
+	return p.simple != nil && p.proj != nil && j < s.prefix &&
+		s.keptTail.activeAt(j) && s.plans[j].names.keys != nil
 }
 
-func (s *streamer) filteredTail(i int, p *streamPlan) (*Value, error) {
+func (s *streamer) filteredTail(i int, p *segmentPlan) (*Value, error) {
 	outName := s.plans[i+1].names.keys[0]
 	tested, out, err := s.vd.filterFields(s.dec, p.simple.observed, outName, s.buffered, s.tested)
 	if err != nil {
@@ -382,10 +383,10 @@ func (d *valueDecoder) filterName(name []byte, tests observedNames) string {
 // The candidate is read as text, which the decoder validates with a byte
 // scan, and the value the filter tests is then taken out of that text by
 // valueDecoder.rawValue, which needs no validation and skips the members the
-// filter does not observe (see streamPlan.testProj) by bytes. Decoding the
+// filter does not observe (see segmentPlan.testProj) by bytes. Decoding the
 // text again with a jsontext.Decoder instead would cost about as much as
 // decoding the candidate in the first place.
-func (s *streamer) filterRaw(p *streamPlan) bool {
+func (s *streamer) filterRaw(p *segmentPlan) bool {
 	raw, err := s.readRaw()
 	if err != nil {
 		return s.fail(err)
@@ -419,7 +420,7 @@ func (s *streamer) filterRaw(p *streamPlan) bool {
 // candidate reads the next filter candidate. Candidates are objects in
 // practice, and only the members the query can still observe need to be
 // decoded; see projectableNames.
-func (s *streamer) candidate(p *streamPlan) (*Value, error) {
+func (s *streamer) candidate(p *segmentPlan) (*Value, error) {
 	if p.proj != nil && s.dec.PeekKind() == jsontext.KindBeginObject {
 		return s.vd.decodeObject(s.dec, p.proj, s.buffered)
 	}

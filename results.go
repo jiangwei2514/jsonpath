@@ -119,7 +119,7 @@ func (r Results[T]) Collect() ([]T, error) {
 		}
 		return nil, nil
 	}
-	if r.src.in.kind == sourceJSON && r.path.streamPrefix == 0 && !r.path.byteSimple && r.kind != resultRaw {
+	if r.src.in.kind == sourceJSON && r.path.plan.streamPrefix() == 0 && !r.path.plan.byteEnabled() && r.kind != resultRaw {
 		root, err := ParseJSON(r.src.in.data, r.src.in.opts...)
 		if err != nil {
 			return nil, documentError(err)
@@ -146,7 +146,7 @@ func (r Results[T]) Collect() ([]T, error) {
 		return true
 	}, collectPolicy)
 	if err != nil {
-		if r.src.in.kind == sourceJSON && len(r.src.in.opts) == 0 && r.path.streamPrefix == 0 && r.path.byteSimple && r.kind != resultRaw {
+		if r.src.in.kind == sourceJSON && len(r.src.in.opts) == 0 && r.path.plan.streamPrefix() == 0 && r.path.plan.byteEnabled() && r.kind != resultRaw {
 			// Without the byte path this branch parses the whole document
 			// first, and ParseJSON has its own error precedence and
 			// diagnostics for malformed input.
@@ -339,7 +339,7 @@ func (r Results[T]) walk(root *Value, yield func(T, error) bool) {
 // handle a decoded value themselves.
 func (r Results[T]) run(yield func(T) bool, policy executionPolicy) error {
 	in := r.src.in
-	if in.kind == sourceJSON && len(in.opts) == 0 && r.path.byteSimple {
+	if in.kind == sourceJSON && len(in.opts) == 0 && r.path.plan.byteEnabled() {
 		return r.runBytes(yield, policy)
 	}
 	var dec *jsontext.Decoder
@@ -384,17 +384,17 @@ func (r Results[T]) run(yield func(T) bool, policy executionPolicy) error {
 	return policy.finish(in, dec, depth, s.stopped)
 }
 
-// runBytes evaluates a byteSimple query directly on its immutable JSON input.
+// runBytes evaluates a byte-enabled query directly on its immutable JSON input.
 // FromJSON Raw results already have retention ownership, so retain is not
 // needed here; Values and Nodes are materialized by the byte evaluator.
 func (r Results[T]) runBytes(yield func(T) bool, policy executionPolicy) error {
 	e := &byteEvaluator{
-		data:   r.src.in.data,
-		segs:   r.path.q.segments,
-		plans:  r.path.plans,
-		prefix: int(r.path.streamPrefix),
-		static: r.path.q.staticLoc(),
-		tail:   int(r.path.q.tail),
+		jsonDecoder: jsonDecoder{data: r.src.in.data},
+		segs:        r.path.q.segments,
+		plans:       r.path.plan.segments,
+		keptTail:    r.path.plan.keptTail(),
+		static:      r.path.q.staticLoc(),
+		tail:        int(r.path.q.tail),
 	}
 	switch r.kind {
 	case resultNodes:
@@ -425,7 +425,7 @@ func (r Results[T]) runBytes(yield func(T) bool, policy executionPolicy) error {
 // Replaying the early-stop position also preserves completion-error behavior.
 func (r Results[T]) byteValidationError(e *byteEvaluator, policy executionPolicy) error {
 	fallback := *r.path
-	fallback.byteSimple = false
+	fallback.plan.disableByte()
 	results := Results[T]{path: &fallback, src: r.src, kind: r.kind}
 	stopAt := 0
 	if e.stopped {

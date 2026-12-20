@@ -72,7 +72,7 @@ func staticHead(segs []*segment) int {
 // staticTail returns the index of the first of the trailing segments of segs
 // for which staticStep holds, or len(segs) if there is none. Such a chain
 // selects at most one descendant of the node it starts from, which a streamed
-// query finds without decoding the rest of that node, see markDirect.
+// query finds without decoding the rest of that node, see compilePathPlan.
 func staticTail(segs []*segment) int {
 	n := len(segs)
 	for n > 0 {

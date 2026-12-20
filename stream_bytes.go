@@ -100,12 +100,9 @@ type byteEvaluator struct {
 	// jsonDecoder is the shared JSON validation, skipping, span and Value
 	// decoding kernel. Query execution is layered on top of it.
 	jsonDecoder
-	segs  []*segment
-	plans []streamPlan
-	// prefix is the number of leading segments the streamer would evaluate on
-	// the token stream. Plans below it keep their direct flags, which decide
-	// how a kept value is decoded or yielded as raw text.
-	prefix int
+	segs     []*segment
+	plans    []segmentPlan
+	keptTail tailPlan // direct-tail optimization within the streamed prefix
 
 	locs       locArena
 	static     *location        // precomputed path of a wholly static query, if any
@@ -133,13 +130,6 @@ type byteEvaluator struct {
 	// the node currently being visited. Locations are materialized only when a
 	// result below them needs one, like walker.frames.
 	descFrames []descFrame
-	// checkRange makes skipValue check the range of every number as well as
-	// validating the subtree of a descendant segment. rangeErr records the
-	// first out-of-range number and validation continues, so that a syntax
-	// error later in the input still takes precedence, as it does when the
-	// fallback path decodes the subtree.
-	checkRange bool
-	rangeErr   bool
 }
 
 // run evaluates one document. If a terminal operation stops at a result but
@@ -185,7 +175,7 @@ func (e *byteEvaluator) eval(i int, loc *location, depth int) bool {
 	}
 	p := &e.plans[i]
 	switch p.mode {
-	case streamWildcard:
+	case selectWildcard:
 		switch e.data[e.at] {
 		case '{':
 			return e.objectWildcard(i, loc, depth)
@@ -194,7 +184,7 @@ func (e *byteEvaluator) eval(i int, loc *location, depth int) bool {
 		default:
 			return e.skipValue(depth)
 		}
-	case streamNames:
+	case selectNames:
 		switch e.data[e.at] {
 		case '{':
 			if len(p.names.keys) == 0 {
@@ -215,7 +205,7 @@ func (e *byteEvaluator) eval(i int, loc *location, depth int) bool {
 		default:
 			return e.skipValue(depth)
 		}
-	case streamFilter:
+	case selectFilter:
 		switch e.data[e.at] {
 		case '{':
 			return e.filterObject(i, p, loc, depth)
@@ -224,7 +214,7 @@ func (e *byteEvaluator) eval(i int, loc *location, depth int) bool {
 		default:
 			return e.skipValue(depth)
 		}
-	case streamSlice:
+	case selectSlice:
 		if e.data[e.at] != '[' {
 			return e.skipValue(depth)
 		}
@@ -523,10 +513,9 @@ type keyedState struct {
 }
 
 // emitStored yields a kept value at span as input of segment j. When the value
-// is the last result of a Raw query and the streamer would yield its text
-// without decoding, the input text is borrowed; otherwise the remaining
-// segments are evaluated on the value, with Raw results encoded compactly as
-// the streamer does for a decoded value.
+// is the last result of a Raw query and can be yielded without decoding, the
+// input text is borrowed; otherwise the remaining segments are evaluated on the
+// value, with Raw results encoded compactly for a decoded value.
 func (e *byteEvaluator) emitStored(j int, span valueSpan, loc *location, depth int) bool {
 	if e.yieldRaw != nil && j == len(e.segs) && !e.compactRaw {
 		e.produced++
@@ -539,8 +528,8 @@ func (e *byteEvaluator) emitStored(j int, span valueSpan, loc *location, depth i
 	return e.evalKept(span.start, j, loc, depth, parent)
 }
 
-// emitDecoded yields a value the streamer decoded before resuming at segment
-// seg, so Raw results from it are encoded compactly.
+// emitDecoded yields a value decoded before resuming at segment seg, so Raw
+// results from it are encoded compactly.
 func (e *byteEvaluator) emitDecoded(span valueSpan, seg int, loc *location, depth int) bool {
 	old := e.compactRaw
 	e.compactRaw = true
@@ -564,10 +553,10 @@ func (e *byteEvaluator) validateSpanRange(span valueSpan, depth int) bool {
 	return ok
 }
 
-// directTail reports whether the streamer would decode a kept value at segment
-// j through its direct singular tail (see streamer.keptIndex).
+// directTail reports whether a kept value at segment j can be decoded through
+// the shared direct singular tail.
 func (e *byteEvaluator) directTail(j int) bool {
-	return j < e.prefix && j < len(e.plans) && e.plans[j].direct
+	return e.keptTail.activeAt(j) && j < len(e.plans)
 }
 
 // locateDirectTail returns the span of the descendant selected by the direct
@@ -576,7 +565,7 @@ func (e *byteEvaluator) directTail(j int) bool {
 func (e *byteEvaluator) locateDirectTail(j int, span valueSpan) (valueSpan, bool) {
 	raw := e.data[span.start:span.end]
 	at := 0
-	for k := j; k < e.prefix; k++ {
+	for k := j; k < int(e.keptTail.end); k++ {
 		p := &e.plans[k]
 		if p.names.keys != nil {
 			if raw[at] != '{' {
@@ -604,7 +593,7 @@ func (e *byteEvaluator) locateDirectTail(j int, span valueSpan) (valueSpan, bool
 
 // advanceLoc advances loc through the direct singular step of segment k when
 // the walker builds that step itself (k < e.tail).
-func (e *byteEvaluator) advanceLoc(loc *location, k int, p *streamPlan) *location {
+func (e *byteEvaluator) advanceLoc(loc *location, k int, p *segmentPlan) *location {
 	if loc == nil || e.draining || k >= e.tail {
 		return loc
 	}
@@ -617,11 +606,11 @@ func (e *byteEvaluator) advanceLoc(loc *location, k int, p *streamPlan) *locatio
 	return loc
 }
 
-// prepareKept decodes (conceptually) a kept child value at span as input of
-// segment j, mirroring the streamer: a Raw result at the end is kept as text,
-// a direct singular tail selects and decodes only its descendant, and anything
-// else decodes the whole value. It returns the span to evaluate and whether it
-// is the descendant of a direct tail (in which case a zero span means the tail
+// prepareKept prepares a kept child value at span as input of segment j using
+// the shared execution rules: a Raw result at the end is kept as text, a direct
+// singular tail selects and decodes only its descendant, and anything else
+// decodes the whole value. It returns the span to evaluate and whether it is
+// the descendant of a direct tail (in which case a zero span means the tail
 // selected nothing).
 func (e *byteEvaluator) prepareKept(j int, span valueSpan, depth int) (valueSpan, bool, bool) {
 	if e.inDesc {
@@ -654,10 +643,11 @@ func (e *byteEvaluator) emitKeyed(j int, st *keyedState, cl *location, depth int
 			return true
 		}
 		tl := cl
-		for k := j; k < e.prefix; k++ {
+		end := int(e.keptTail.end)
+		for k := j; k < end; k++ {
 			tl = e.advanceLoc(tl, k, &e.plans[k])
 		}
-		return e.emitDecoded(st.span, e.prefix, tl, depth+(e.prefix-j))
+		return e.emitDecoded(st.span, end, tl, depth+(end-j))
 	}
 	if st.span.end == 0 {
 		return true
@@ -666,10 +656,10 @@ func (e *byteEvaluator) emitKeyed(j int, st *keyedState, cl *location, depth int
 }
 
 // objectNames evaluates a keyed segment with several name selectors on the
-// object at e.at, mirroring the streamer's keyed traversal: a member whose
-// selector is the next pending one is streamed directly, the others are kept
+// object at e.at with the shared selector-order contract: a member whose
+// selector is the next pending one is evaluated directly, the others are kept
 // until their turn in selector order comes.
-func (e *byteEvaluator) objectNames(i int, p *streamPlan, loc *location, depth int) bool {
+func (e *byteEvaluator) objectNames(i int, p *segmentPlan, loc *location, depth int) bool {
 	if depth >= maxDepth {
 		return e.fail(errByteSyntax)
 	}
@@ -965,10 +955,10 @@ arrayIndexDone:
 }
 
 // arrayIndexes evaluates a keyed segment with several index selectors on the
-// array at e.at, mirroring the streamer's keyed traversal: positive matches are
+// array at e.at with the shared selector-order contract: positive matches are
 // streamed or kept in document order, and negative indexes are resolved
 // against the length from a trailing window of spans.
-func (e *byteEvaluator) arrayIndexes(i int, p *streamPlan, loc *location, depth int) bool {
+func (e *byteEvaluator) arrayIndexes(i int, p *segmentPlan, loc *location, depth int) bool {
 	if depth >= maxDepth {
 		return e.fail(errByteSyntax)
 	}
@@ -1186,7 +1176,7 @@ arrayIndexesDone:
 }
 
 // arraySlice evaluates a positive-step slice selector on the array at e.at.
-func (e *byteEvaluator) arraySlice(i int, p *streamPlan, loc *location, depth int) bool {
+func (e *byteEvaluator) arraySlice(i int, p *segmentPlan, loc *location, depth int) bool {
 	if depth >= maxDepth {
 		return e.fail(errByteSyntax)
 	}
@@ -1200,7 +1190,7 @@ func (e *byteEvaluator) arraySlice(i int, p *streamPlan, loc *location, depth in
 }
 
 // arraySliceDirect evaluates a slice with non-negative bounds while scanning.
-func (e *byteEvaluator) arraySliceDirect(i int, p *streamPlan, loc *location, depth int) bool {
+func (e *byteEvaluator) arraySliceDirect(i int, p *segmentPlan, loc *location, depth int) bool {
 	e.at++ // '['
 	e.at = rawSpace(e.data, e.at)
 	if e.at < len(e.data) && e.data[e.at] == ']' {
@@ -1235,7 +1225,7 @@ func (e *byteEvaluator) arraySliceDirect(i int, p *streamPlan, loc *location, de
 
 // arraySliceStart evaluates a slice with a negative start, whose selected
 // elements are among the trailing window kept as spans.
-func (e *byteEvaluator) arraySliceStart(i int, p *streamPlan, loc *location, depth int) bool {
+func (e *byteEvaluator) arraySliceStart(i int, p *segmentPlan, loc *location, depth int) bool {
 	hold := p.hold
 	e.at++ // '['
 	e.at = rawSpace(e.data, e.at)
@@ -1304,7 +1294,7 @@ sliceStartDone:
 // arraySliceEnd evaluates a slice with a non-negative start and negative end.
 // An element is selected once the window has seen the elements that follow it,
 // so it is evaluated before the next element is read.
-func (e *byteEvaluator) arraySliceEnd(i int, p *streamPlan, loc *location, depth int) bool {
+func (e *byteEvaluator) arraySliceEnd(i int, p *segmentPlan, loc *location, depth int) bool {
 	hold := p.hold
 	e.at++ // '['
 	e.at = rawSpace(e.data, e.at)
@@ -1368,12 +1358,12 @@ func (e *byteEvaluator) arraySliceEnd(i int, p *streamPlan, loc *location, depth
 }
 
 // simpleTail reports whether the segment after filter i is a single name that
-// the streamer reads directly on the kept object, testing only the observed
-// members and that name (see streamer.simpleTail).
-func (e *byteEvaluator) simpleTail(i int, p *streamPlan) bool {
+// can be read directly on the kept object, testing only the observed members
+// and that name.
+func (e *byteEvaluator) simpleTail(i int, p *segmentPlan) bool {
 	j := i + 1
-	return p.simple != nil && p.proj != nil && j < e.prefix &&
-		j < len(e.plans) && e.plans[j].direct && e.plans[j].names.keys != nil
+	return p.simple != nil && p.proj != nil && e.keptTail.activeAt(j) &&
+		j < len(e.plans) && e.plans[j].names.keys != nil
 }
 
 // filterProjected scans the object text raw and decodes the observed members
@@ -1459,12 +1449,12 @@ func (e *byteEvaluator) filterSimpleFields(raw []byte, base int, observed observ
 }
 
 // filterCandidate evaluates the filter predicate of segment i and p against
-// the validated candidate occupying e.data[start:end]. It mirrors the decoding
-// the streamer performs for the same output: a kept candidate is decoded in
-// full or projected to the members the query can observe, while a Raw result
-// at the end of the query is read as text and only the values the predicate
-// tests are decoded.
-func (e *byteEvaluator) filterCandidate(i int, p *streamPlan, start, end, depth int) (*Value, bool) {
+// the validated candidate occupying e.data[start:end]. It follows the shared
+// decoding policy for the requested output: a kept candidate is decoded in full
+// or projected to the members the query can observe, while a Raw result at the
+// end of the query is read as text and only the values the predicate tests are
+// decoded.
+func (e *byteEvaluator) filterCandidate(i int, p *segmentPlan, start, end, depth int) (*Value, bool) {
 	raw := e.data[start:end]
 	j := i + 1
 	finalRaw := e.yieldRaw != nil && j == len(e.segs)
@@ -1542,7 +1532,7 @@ func (e *byteEvaluator) filterCandidate(i int, p *streamPlan, start, end, depth 
 }
 
 // filterObject applies a filter segment to the members of the object at e.at.
-func (e *byteEvaluator) filterObject(i int, p *streamPlan, loc *location, depth int) bool {
+func (e *byteEvaluator) filterObject(i int, p *segmentPlan, loc *location, depth int) bool {
 	if depth >= maxDepth {
 		return e.fail(errByteSyntax)
 	}
@@ -1620,7 +1610,7 @@ func (e *byteEvaluator) filterObject(i int, p *streamPlan, loc *location, depth 
 }
 
 // filterArray applies a filter segment to the elements of the array at e.at.
-func (e *byteEvaluator) filterArray(i int, p *streamPlan, loc *location, depth int) bool {
+func (e *byteEvaluator) filterArray(i int, p *segmentPlan, loc *location, depth int) bool {
 	if depth >= maxDepth {
 		return e.fail(errByteSyntax)
 	}
@@ -1691,10 +1681,10 @@ type descendCtx struct {
 }
 
 // descendSegment evaluates descendant segment i at the value e.at. The subtree
-// is validated once up front, matching the streamer, which decodes the whole
-// subtree before the in-memory walker applies a descendant segment. The
-// traversal then uses raw validated offsets. Fallback decoding applies to the
-// whole subtree, so Raw results below it are compact encodings.
+// is validated once up front, as a descendant segment has to materialize the
+// subtree in the in-memory walker. The traversal then uses raw validated
+// offsets. Fallback decoding applies to the whole subtree, so Raw results below
+// it are compact encodings.
 func (e *byteEvaluator) descendSegment(i int, loc *location, depth int) bool {
 	start := e.at
 	oldCheck, oldRange := e.checkRange, e.rangeErr
@@ -1780,7 +1770,7 @@ func (e *byteEvaluator) descendObject(start, i int, ctx descendCtx, depth int) (
 	return e.descendWalkObject(start, i, ctx, depth)
 }
 
-func (e *byteEvaluator) descendSelectObjectNames(start, i int, p *streamPlan, ctx descendCtx, depth int) bool {
+func (e *byteEvaluator) descendSelectObjectNames(start, i int, p *segmentPlan, ctx descendCtx, depth int) bool {
 	n := len(p.names.keys)
 	var small [8]selectorSpan
 	var states []selectorSpan
@@ -1844,7 +1834,7 @@ func (e *byteEvaluator) descendArray(start, i int, ctx descendCtx, depth int) (i
 	return e.descendWalkArray(start, i, ctx, depth)
 }
 
-func (e *byteEvaluator) descendSelectArrayIndexes(start, i int, p *streamPlan, ctx descendCtx, depth int) bool {
+func (e *byteEvaluator) descendSelectArrayIndexes(start, i int, p *segmentPlan, ctx descendCtx, depth int) bool {
 	n := len(p.indexes.keys)
 	var small [8]selectorSpan
 	var states []selectorSpan
