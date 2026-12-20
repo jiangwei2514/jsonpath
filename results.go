@@ -84,7 +84,7 @@ func (r Results[T]) All() iter.Seq2[T, error] {
 			r.walk(r.src.value, yield)
 			return
 		}
-		err := r.run(func(v T) bool { return yield(v, nil) }, false, false, false)
+		err := r.run(func(v T) bool { return yield(v, nil) }, allPolicy)
 		if err != nil {
 			var zero T
 			yield(zero, err)
@@ -144,7 +144,7 @@ func (r Results[T]) Collect() ([]T, error) {
 			st.out = append(st.out, v)
 		}
 		return true
-	}, true, true, true)
+	}, collectPolicy)
 	if err != nil {
 		if r.src.in.kind == sourceJSON && len(r.src.in.opts) == 0 && r.path.streamPrefix == 0 && r.path.byteSimple && r.kind != resultRaw {
 			// Without the byte path this branch parses the whole document
@@ -283,7 +283,7 @@ func (r Results[T]) takeFirst(limit int) (first T, count int, err error) {
 		}
 		count++
 		return count < limit
-	}, true, true, false)
+	}, singlePolicy)
 	return
 }
 
@@ -337,10 +337,10 @@ func (r Results[T]) walk(root *Value, yield func(T, error) bool) {
 // run keeps transport, output conversion and completion policy independent.
 // It evaluates JSON, Reader and Decoder sources only: the terminal operations
 // handle a decoded value themselves.
-func (r Results[T]) run(yield func(T) bool, retain, complete, share bool) error {
+func (r Results[T]) run(yield func(T) bool, policy executionPolicy) error {
 	in := r.src.in
 	if in.kind == sourceJSON && len(in.opts) == 0 && r.path.byteSimple {
-		return r.runBytes(yield, complete)
+		return r.runBytes(yield, policy)
 	}
 	var dec *jsontext.Decoder
 	switch in.kind {
@@ -366,7 +366,7 @@ func (r Results[T]) run(yield func(T) bool, retain, complete, share bool) error 
 			if err != nil {
 				return false
 			}
-			if retain && in.kind != sourceJSON {
+			if policy.retainsRaw(in.kind) {
 				v = bytes.Clone(v)
 			}
 			return yield(any(v).(T))
@@ -375,41 +375,19 @@ func (r Results[T]) run(yield func(T) bool, retain, complete, share bool) error 
 	if in.kind == sourceJSON {
 		s.buffered, s.vd.buffered, s.input = true, true, in.data
 	}
-	s.shareValues = share
+	s.shareValues = policy.sharesValues()
 	depth := dec.StackDepth()
 	s.run()
 	if s.err != nil {
 		return documentError(s.err)
 	}
-	if s.stopped {
-		switch in.kind {
-		case sourceReader:
-			return nil
-		case sourceDecoder:
-			err := skipToDepth(dec, depth, false)
-			if complete {
-				return documentError(err)
-			}
-			return nil
-		case sourceJSON:
-			if !complete {
-				return nil
-			}
-			if err := skipToDepth(dec, depth, true); err != nil {
-				return documentError(err)
-			}
-		}
-	}
-	if in.kind == sourceDecoder {
-		return nil
-	}
-	return documentError(expectEOF(dec))
+	return policy.finish(in, dec, depth, s.stopped)
 }
 
 // runBytes evaluates a byteSimple query directly on its immutable JSON input.
 // FromJSON Raw results already have retention ownership, so retain is not
 // needed here; Values and Nodes are materialized by the byte evaluator.
-func (r Results[T]) runBytes(yield func(T) bool, complete bool) error {
+func (r Results[T]) runBytes(yield func(T) bool, policy executionPolicy) error {
 	e := &byteEvaluator{
 		data:   r.src.in.data,
 		segs:   r.path.q.segments,
@@ -432,11 +410,11 @@ func (r Results[T]) runBytes(yield func(T) bool, complete bool) error {
 			return err == nil && yield(any(v).(T))
 		}
 	}
-	if err := e.run(complete); err != nil {
+	if err := e.run(policy.completion); err != nil {
 		if err != errByteSyntax {
 			return documentError(err)
 		}
-		return r.byteValidationError(e, complete)
+		return r.byteValidationError(e, policy)
 	}
 	return nil
 }
@@ -445,7 +423,7 @@ func (r Results[T]) runBytes(yield func(T) bool, complete bool) error {
 // discarding every result. This preserves its exact error and location even
 // where tokenization and whole-value validation report different diagnostics.
 // Replaying the early-stop position also preserves completion-error behavior.
-func (r Results[T]) byteValidationError(e *byteEvaluator, complete bool) error {
+func (r Results[T]) byteValidationError(e *byteEvaluator, policy executionPolicy) error {
 	fallback := *r.path
 	fallback.byteSimple = false
 	results := Results[T]{path: &fallback, src: r.src, kind: r.kind}
@@ -460,7 +438,7 @@ func (r Results[T]) byteValidationError(e *byteEvaluator, complete bool) error {
 		}
 		seen++
 		return seen < stopAt
-	}, false, complete, false)
+	}, policy.replayPolicy())
 	if err == nil {
 		// A scanner bug must not turn invalid fast-path behavior into success.
 		return documentError(errors.New("jsonpath: byte scanner rejected a valid JSON document"))

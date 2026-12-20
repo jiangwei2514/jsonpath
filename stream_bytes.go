@@ -107,13 +107,13 @@ type byteEvaluator struct {
 	// how a kept value is decoded or yielded as raw text.
 	prefix int
 
-	locs     locArena
-	static   *location // precomputed path of a wholly static query, if any
-	tail     int       // first static tail segment, whose location is built on a match
-	complete bool      // the terminal operation requires validation after an early stop
-	draining bool      // validating after an early stop, without producing results
-	stopped  bool
-	produced int // results yielded before an error or early stop
+	locs       locArena
+	static     *location        // precomputed path of a wholly static query, if any
+	tail       int              // first static tail segment, whose location is built on a match
+	completion completionPolicy // completion required after an early stop
+	draining   bool             // validating after an early stop, without producing results
+	stopped    bool
+	produced   int // results yielded before an error or early stop
 
 	yield      func(Node, error) bool
 	yieldValue func(*Value, error) bool
@@ -145,8 +145,8 @@ type byteEvaluator struct {
 // run evaluates one document. If a terminal operation stops at a result but
 // still requires complete validation, result switches to draining at that exact
 // position and the current parser stack continues. No input is scanned twice.
-func (e *byteEvaluator) run(complete bool) error {
-	e.complete = complete
+func (e *byteEvaluator) run(completion completionPolicy) error {
+	e.completion = completion
 	start := e.startLocation()
 	e.eval(0, start, 0)
 	if e.err == nil && (!e.stopped || e.draining) {
@@ -332,7 +332,7 @@ func (e *byteEvaluator) result(loc *location, depth int) bool {
 // All can stop immediately because its unread input need not be validated.
 func (e *byteEvaluator) stop() bool {
 	e.stopped = true
-	if e.complete {
+	if e.completion == requireCompletion {
 		e.draining = true
 		return true
 	}
