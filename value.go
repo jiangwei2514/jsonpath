@@ -1245,6 +1245,12 @@ const maxTextSlab = 16 << 10
 // once with its exact length instead of being grown by appending. Popped
 // entries of the shared stacks are cleared so that a reused decoder does not
 // keep earlier values alive.
+//
+// While a filter tests one candidate, d.scoped redirects leaf, text, name and
+// container creation to the reusable checkpointable result arena of d (see
+// valueArena) instead of these result slabs. A candidate that the filter
+// rejects rolls the arena back for reuse; a candidate that passes keeps its
+// arena slots as persistent result storage, without a copy.
 type valueDecoder struct {
 	// checkNames is only set when newDecoder delegates duplicate detection.
 	checkNames bool
@@ -1253,9 +1259,9 @@ type valueDecoder struct {
 	// value.
 	buffered bool
 	leaves   []Value // unused part of the current leaf slab
-	slab     int     // size of the current leaf slab
+	slab     uint32  // size of the current leaf slab
+	textSlab uint32  // size of the current text slab
 	text     []byte  // unused part of the current text slab
-	textSlab int     // size of the current text slab
 	unquoted []byte  // scratch buffer of unquote
 	elems    []*Value
 	members  []Member
@@ -1263,6 +1269,14 @@ type valueDecoder struct {
 	// it may hold any, so that reset only clears it then.
 	names     [nameCacheSize]string
 	namesUsed bool
+	// scoped redirects leaf, text, name and container creation to the
+	// checkpointable result arena used for filter candidates. scopeAlias lets
+	// a scratch-only scope keep number text in the validated input instead of
+	// copying it into the arena. arena is allocated only when a filter scope is
+	// actually used, so ordinary decoding does not carry its storage.
+	scoped     bool
+	scopeAlias bool
+	arena      *valueArena
 }
 
 // nameCacheSize is the number of entries of the member name cache of a
@@ -1319,7 +1333,7 @@ func (d *valueDecoder) decodeShared(dec *jsontext.Decoder) (*Value, error) {
 func (d *valueDecoder) leaf() *Value {
 	if len(d.leaves) == 0 {
 		d.slab = min(max(2*d.slab, 2), maxLeafSlab)
-		d.leaves = make([]Value, d.slab)
+		d.leaves = make([]Value, int(d.slab))
 	}
 	v := &d.leaves[0]
 	d.leaves = d.leaves[1:]
@@ -1554,7 +1568,7 @@ func (d *valueDecoder) textOf(b []byte) string {
 			return string(b)
 		}
 		d.textSlab = min(max(2*d.textSlab, 64), maxTextSlab)
-		d.text = make([]byte, max(d.textSlab, n))
+		d.text = make([]byte, max(int(d.textSlab), n))
 	}
 	copy(d.text, b)
 	s := unsafe.String(&d.text[0], n)
@@ -1572,8 +1586,15 @@ func (d *valueDecoder) nameOf(b []byte) string {
 	if n == 0 {
 		return ""
 	}
-	h := (uint(n) + 7*uint(b[0]) + 31*uint(b[n-1])) % nameCacheSize
+	h := nameHash(b)
 	if s := d.names[h]; s == string(b) {
+		return s
+	}
+	if d.scoped {
+		// Keep the name in the arena until the candidate commits; only then
+		// may the cache point at it.
+		s := d.arena.text(b)
+		d.arena.pendingNames = append(d.arena.pendingNames, s)
 		return s
 	}
 	s := d.textOf(b)
@@ -1582,12 +1603,20 @@ func (d *valueDecoder) nameOf(b []byte) string {
 	return s
 }
 
+// nameHash returns the name cache slot of a non-empty name.
+func nameHash[T ~string | ~[]byte](s T) int {
+	return int((uint(len(s)) + 7*uint(s[0]) + 31*uint(s[len(s)-1])) % nameCacheSize)
+}
+
 // leafText returns a string or number, of the given kind, whose content or
 // literal text is b, which must be valid number text for a number. The text
 // is copied.
 func (d *valueDecoder) leafText(kind jsontext.Kind, b []byte) (*Value, error) {
 	if !fitsLen(len(b)) {
 		return nil, errValueTooLong
+	}
+	if d.scoped {
+		return d.scopedLeafText(kind, b)
 	}
 	s := d.textOf(b)
 	v := d.leaf()
@@ -1599,6 +1628,34 @@ func (d *valueDecoder) leafText(kind jsontext.Kind, b []byte) (*Value, error) {
 		}
 		v.f = f
 	}
+	return v, nil
+}
+
+// scopedLeafText is leafText into the checkpointable result arena. Strings
+// are copied into arena text; numbers are parsed from the validated input text
+// directly, and are copied unless this is a scratch-only scope whose result is
+// always rolled back.
+func (d *valueDecoder) scopedLeafText(kind jsontext.Kind, b []byte) (*Value, error) {
+	if kind == jsontext.KindNumber {
+		raw := ""
+		if len(b) > 0 {
+			raw = unsafe.String(&b[0], len(b))
+		}
+		f, ok := numberValue(raw)
+		if !ok {
+			return nil, ErrNumberOutOfRange
+		}
+		text := raw
+		if !d.scopeAlias {
+			text = d.arena.text(b)
+		}
+		v := d.arena.newValue()
+		*v = Value{kind: kind, l: uint32(len(text)), p: unsafe.Pointer(unsafe.StringData(text)), f: f}
+		return v, nil
+	}
+	s := d.arena.text(b)
+	v := d.arena.newValue()
+	*v = Value{kind: kind, l: uint32(len(s)), p: unsafe.Pointer(unsafe.StringData(s))}
 	return v, nil
 }
 
@@ -1678,6 +1735,9 @@ func (s *stage[T]) entries(spill []T) []T {
 // from d.elems if they were spilled.
 func (d *valueDecoder) endArray(s *stage[*Value]) *Value {
 	if s.n <= len(s.small) {
+		if d.scoped {
+			return d.arena.arrayOf(s.small[:s.n])
+		}
 		return arrayOf(s.small[:s.n])
 	}
 	return d.popArray(s.start)
@@ -1686,6 +1746,9 @@ func (d *valueDecoder) endArray(s *stage[*Value]) *Value {
 // endObject is endArray for the members of an object.
 func (d *valueDecoder) endObject(s *stage[Member]) *Value {
 	if s.n <= len(s.small) {
+		if d.scoped {
+			return d.arena.objectOf(s.small[:s.n])
+		}
 		return objectOf(s.small[:s.n])
 	}
 	return d.popObject(s.start)
@@ -1694,7 +1757,12 @@ func (d *valueDecoder) endObject(s *stage[Member]) *Value {
 // popArray returns the array of the elements collected on d.elems from index
 // start on, and pops them.
 func (d *valueDecoder) popArray(start int) *Value {
-	v := arrayOf(d.elems[start:])
+	var v *Value
+	if d.scoped {
+		v = d.arena.arrayOf(d.elems[start:])
+	} else {
+		v = arrayOf(d.elems[start:])
+	}
 	clear(d.elems[start:])
 	d.elems = d.elems[:start]
 	return v
@@ -1702,7 +1770,12 @@ func (d *valueDecoder) popArray(start int) *Value {
 
 // popObject is like popArray for the members collected on d.members.
 func (d *valueDecoder) popObject(start int) *Value {
-	v := objectOf(d.members[start:])
+	var v *Value
+	if d.scoped {
+		v = d.arena.objectOf(d.members[start:])
+	} else {
+		v = objectOf(d.members[start:])
+	}
 	clear(d.members[start:])
 	d.members = d.members[:start]
 	return v

@@ -233,18 +233,43 @@ func (s *streamer) filterNext(i int, p *segmentPlan) (v *Value, next int, err er
 		v, err = s.filteredTail(i, p)
 		return v, s.prefix, err
 	}
+	if p.tempPred {
+		// Decode the candidate into the checkpointable result arena. A miss
+		// rolls the arena back for the next candidate; a hit keeps its slots
+		// as the result itself, without a copy.
+		s.vd.beginScope()
+		v, err = s.candidate(p)
+		if err != nil {
+			s.vd.endScope(false)
+			return nil, 0, err
+		}
+		var pass bool
+		if p.simple != nil {
+			// The projected candidate holds every member the predicate observes
+			// (see projectableNames): test it directly instead of walking the
+			// expression tree of the generic evaluator.
+			pass = p.simple.test(v)
+		} else {
+			pass = p.filter.expr.test(s.rest.root, v)
+		}
+		if !pass {
+			s.vd.endScope(false)
+			return nil, 0, nil
+		}
+		s.vd.endScope(true)
+		return v, i + 1, nil
+	}
 	v, err = s.candidate(p)
 	if err != nil {
 		return nil, 0, err
 	}
+	var pass bool
 	if p.simple != nil {
-		// The projected candidate holds every member the predicate
-		// observes (see projectableNames): test it directly instead of
-		// walking the expression tree of the generic evaluator.
-		if !p.simple.test(v) {
-			return nil, 0, nil
-		}
-	} else if !p.filter.expr.test(s.rest.root, v) {
+		pass = p.simple.test(v)
+	} else {
+		pass = p.filter.expr.test(s.rest.root, v)
+	}
+	if !pass {
 		return nil, 0, nil
 	}
 	return v, i + 1, nil
@@ -258,6 +283,30 @@ func (s *streamer) simpleTail(i int, p *segmentPlan) bool {
 
 func (s *streamer) filteredTail(i int, p *segmentPlan) (*Value, error) {
 	outName := s.plans[i+1].names.keys[0]
+	if p.tempPred {
+		s.vd.beginScope()
+		tested, out, err := s.vd.filterFields(s.dec, p.simple.observed, outName, s.buffered, s.tested)
+		if err != nil {
+			s.vd.endScope(false)
+			return nil, err
+		}
+		s.tested = tested
+		if !p.simple.testMembers(tested) {
+			s.vd.endScope(false)
+			return nil, nil
+		}
+		// The out member is decoded even when the predicate never reads it, so
+		// a missing one must reject the candidate exactly as evaluating the
+		// tail segment on a fully decoded candidate would.
+		if out == nil {
+			s.vd.endScope(false)
+			return nil, nil
+		}
+		// The candidate passed and its storage is kept: follow the remaining
+		// singular tail on the decoded value without copying it out.
+		s.vd.endScope(true)
+		return evalSegments(out, s.segs[i+2:s.prefix]), nil
+	}
 	tested, out, err := s.vd.filterFields(s.dec, p.simple.observed, outName, s.buffered, s.tested)
 	if err != nil {
 		return nil, err
@@ -266,9 +315,6 @@ func (s *streamer) filteredTail(i int, p *segmentPlan) (*Value, error) {
 	if !p.simple.testMembers(tested) {
 		return nil, nil
 	}
-	// The out member is decoded even when the predicate never reads it, so a
-	// missing one must reject the candidate exactly as evaluating the tail
-	// segment on a fully decoded candidate would.
 	if out == nil {
 		return nil, nil
 	}
@@ -280,8 +326,9 @@ func (s *streamer) filteredTail(i int, p *segmentPlan) (*Value, error) {
 // counts, as in a fully decoded candidate. The observed members are appended to
 // ms, the caller's reusable scratch slice (cleared on entry), and returned in
 // document order, so that the predicate evaluates them as on a fully decoded
-// candidate (see streamPredicate.testMembers) and a stream of candidates
-// allocates nothing for them. No object is built.
+// candidate (see streamPredicate.testMembers). Under a scoped decode the values
+// come from the checkpointable result arena, so a stream of candidates allocates
+// nothing per one. No object is built.
 func (d *valueDecoder) filterFields(dec *jsontext.Decoder, tests observedNames, outName string, buffered bool, ms []Member) ([]Member, *Value, error) {
 	if buffered {
 		raw, err := dec.ReadValue()
@@ -395,6 +442,20 @@ func (s *streamer) filterRaw(p *segmentPlan) bool {
 		// The candidate itself is the result, so no member of it is kept: the
 		// out name only repeats the tested name of a single-name predicate, and
 		// a conjunction leaves it empty.
+		if p.tempPred {
+			s.vd.beginScratch()
+			ms, _, err := s.vd.rawFilterFields(raw, p.simple.observed, p.simple.name, s.tested)
+			if err != nil {
+				s.vd.endScope(false)
+				return s.fail(err)
+			}
+			s.tested = ms
+			pass := p.simple.testMembers(ms)
+			// The result is the raw text, so the decoded candidate is scratch
+			// and is always rolled back.
+			s.vd.endScope(false)
+			return !pass || s.yieldText(raw)
+		}
 		ms, _, err := s.vd.rawFilterFields(raw, p.simple.observed, p.simple.name, s.tested)
 		if err != nil {
 			return s.fail(err)
@@ -403,6 +464,21 @@ func (s *streamer) filterRaw(p *segmentPlan) bool {
 		return !p.simple.testMembers(ms) || s.yieldText(raw)
 	}
 	var v *Value
+	if p.tempPred {
+		s.vd.beginScratch()
+		if p.testProj != nil && raw[0] == '{' {
+			v, _, err = s.vd.rawObject(raw, 0, p.testProj)
+		} else {
+			v, _, err = s.vd.rawValue(raw, 0)
+		}
+		if err != nil {
+			s.vd.endScope(false)
+			return s.fail(err)
+		}
+		pass := p.filter.expr.test(s.rest.root, v)
+		s.vd.endScope(false)
+		return !pass || s.yieldText(raw)
+	}
 	if p.testProj != nil && raw[0] == '{' {
 		v, _, err = s.vd.rawObject(raw, 0, p.testProj)
 	} else {
@@ -423,6 +499,11 @@ func (s *streamer) filterRaw(p *segmentPlan) bool {
 func (s *streamer) candidate(p *segmentPlan) (*Value, error) {
 	if p.proj != nil && s.dec.PeekKind() == jsontext.KindBeginObject {
 		return s.vd.decodeObject(s.dec, p.proj, s.buffered)
+	}
+	if s.vd.scoped {
+		// Keep the scoped candidate in the checkpointable arena; decode's
+		// standaloneText and slab reset path would bypass it.
+		return s.vd.value(s.dec)
 	}
 	return s.decode()
 }

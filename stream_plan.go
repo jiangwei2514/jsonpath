@@ -44,6 +44,10 @@ type segmentPlan struct {
 	// selected index depends on the length of the array, so the window is
 	// resolved when the array ends.
 	resolveAtEnd bool
+	// tempPred reports that the filter expression cannot call a custom
+	// function or cache candidate text, so its candidate may be decoded into
+	// the reusable checkpointable result arena and rolled back on a miss.
+	tempPred bool
 	// names and indexes hold the key selectors of a selectNames segment, in
 	// selector order. Names select object members and indexes select array
 	// elements: a segment with both selects by name on an object and by index
@@ -163,10 +167,11 @@ func compileSegmentPlan(s *segment, segs []*segment, i int) (segmentPlan, bool) 
 		return segmentPlan{mode: selectWildcard}, true
 	case *filterSelector:
 		p := segmentPlan{
-			mode:   selectFilter,
-			filter: sel,
-			proj:   projectableNames(sel, segs, i),
-			simple: simplePredicate(sel.expr),
+			mode:     selectFilter,
+			filter:   sel,
+			proj:     projectableNames(sel, segs, i),
+			simple:   simplePredicate(sel.expr),
+			tempPred: !exprBlocksTemp(sel.expr),
 		}
 		if i+1 == len(segs) {
 			p.testProj = filterNames(sel)

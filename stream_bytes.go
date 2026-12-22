@@ -1458,9 +1458,23 @@ func (e *byteEvaluator) filterCandidate(i int, p *segmentPlan, start, end, depth
 	raw := e.data[start:end]
 	j := i + 1
 	finalRaw := e.yieldRaw != nil && j == len(e.segs)
+	finalValue := !finalRaw && j == len(e.segs)
 	if p.simple != nil {
 		if finalRaw {
 			if raw[0] == '{' {
+				if p.tempPred {
+					e.vd.beginScratch()
+					ms, _, err := e.filterSimpleFields(raw, start, p.simple.observed, p.simple.name, e.tested)
+					if err != nil {
+						e.vd.endScope(false)
+						e.err = err
+						return nil, false
+					}
+					e.tested = ms
+					pass := p.simple.testMembers(ms)
+					e.vd.endScope(false)
+					return nil, pass
+				}
 				ms, _, err := e.filterSimpleFields(raw, start, p.simple.observed, p.simple.name, e.tested)
 				if err != nil {
 					e.err = err
@@ -1478,18 +1492,69 @@ func (e *byteEvaluator) filterCandidate(i int, p *segmentPlan, start, end, depth
 		}
 		if e.simpleTail(i, p) && raw[0] == '{' {
 			outName := e.plans[j].names.keys[0]
+			if p.tempPred {
+				e.vd.beginScratch()
+				ms, out, err := e.filterSimpleFields(raw, start, p.simple.observed, outName, e.tested)
+				if err != nil {
+					e.vd.endScope(false)
+					e.err = err
+					return nil, false
+				}
+				e.tested = ms
+				pass := p.simple.testMembers(ms) && out
+				e.vd.endScope(false)
+				return nil, pass
+			}
 			ms, out, err := e.filterSimpleFields(raw, start, p.simple.observed, outName, e.tested)
 			if err != nil {
 				e.err = err
 				return nil, false
 			}
 			e.tested = ms
-			if !p.simple.testMembers(ms) {
+			return nil, p.simple.testMembers(ms) && out
+		}
+		if finalValue && raw[0] == '{' {
+			// The candidate itself is the result: decode it once into result
+			// storage, roll back on miss, and yield it directly on hit.
+			if p.tempPred {
+				e.vd.beginScope()
+				v, _, err := e.vd.rawValue(raw, 0)
+				if err != nil {
+					e.vd.endScope(false)
+					e.err = err
+					return nil, false
+				}
+				if !p.simple.test(v) {
+					e.vd.endScope(false)
+					return nil, false
+				}
+				e.vd.endScope(true)
+				return v, true
+			}
+			v, _, err := e.vd.rawValue(raw, 0)
+			if err != nil {
+				e.err = err
 				return nil, false
 			}
-			return nil, out
+			if !p.simple.test(v) {
+				return nil, false
+			}
+			return v, true
 		}
 		if raw[0] == '{' {
+			if p.tempPred {
+				e.vd.beginScratch()
+				ms, err := e.filterProjected(raw, start, p.proj, p.simple.observed, e.tested)
+				if err != nil {
+					e.vd.endScope(false)
+					e.err = err
+					return nil, false
+				}
+				e.tested = ms
+				pass := p.simple.testMembers(ms)
+				e.vd.endScope(false)
+				return nil, pass
+			}
 			ms, err := e.filterProjected(raw, start, p.proj, p.simple.observed, e.tested)
 			if err != nil {
 				e.err = err
@@ -1505,6 +1570,56 @@ func (e *byteEvaluator) filterCandidate(i int, p *segmentPlan, start, end, depth
 	}
 	var v *Value
 	var err error
+	if finalValue {
+		if p.tempPred {
+			e.vd.beginScope()
+			v, _, err = e.vd.rawValue(raw, 0)
+			if err != nil {
+				e.vd.endScope(false)
+				e.err = err
+				return nil, false
+			}
+			if !p.filter.expr.test(nil, v) {
+				e.vd.endScope(false)
+				return nil, false
+			}
+			e.vd.endScope(true)
+			return v, true
+		}
+		v, _, err = e.vd.rawValue(raw, 0)
+		if err != nil {
+			e.err = err
+			return nil, false
+		}
+		if !p.filter.expr.test(nil, v) {
+			return nil, false
+		}
+		return v, true
+	}
+	if p.tempPred {
+		// The decoded candidate only serves the predicate test; the result (if
+		// any) is decoded from the original span after the test passes.
+		e.vd.beginScratch()
+		if finalRaw {
+			if p.testProj != nil && raw[0] == '{' {
+				v, _, err = e.vd.rawObject(raw, 0, p.testProj)
+			} else {
+				v, _, err = e.vd.rawValue(raw, 0)
+			}
+		} else if p.proj != nil && raw[0] == '{' {
+			v, _, err = e.vd.rawObject(raw, 0, p.proj)
+		} else {
+			v, _, err = e.vd.rawValue(raw, 0)
+		}
+		if err != nil {
+			e.vd.endScope(false)
+			e.err = err
+			return nil, false
+		}
+		pass := p.filter.expr.test(nil, v)
+		e.vd.endScope(false)
+		return nil, pass
+	}
 	if finalRaw {
 		if p.testProj != nil && raw[0] == '{' {
 			v, _, err = e.vd.rawObject(raw, 0, p.testProj)
@@ -1520,15 +1635,7 @@ func (e *byteEvaluator) filterCandidate(i int, p *segmentPlan, start, end, depth
 		e.err = err
 		return nil, false
 	}
-	if p.filter.expr.test(nil, v) {
-		if !finalRaw && j == len(e.segs) {
-			// The decoded candidate is the result itself, as the streamer
-			// emits the value it decoded for the test.
-			return v, true
-		}
-		return nil, true
-	}
-	return nil, false
+	return nil, p.filter.expr.test(nil, v)
 }
 
 // filterObject applies a filter segment to the members of the object at e.at.
