@@ -7,14 +7,14 @@
 [![Go Version](https://img.shields.io/badge/go-1.27%2B-00ADD8?logo=go)](https://go.dev/)
 [![RFC 9535](https://img.shields.io/badge/RFC-9535-blue)](https://www.rfc-editor.org/rfc/rfc9535)
 
-A **high-performance, low-memory** JSONPath library for Go, implementing [RFC 9535](https://www.rfc-editor.org/rfc/rfc9535) with **streaming queries** directly on an `io.Reader`. Unrelated values are skipped instead of decoded, so large files, HTTP bodies and NDJSON streams can be queried without building a full document tree.
+A **high-performance, low-memory** [RFC 9535](https://www.rfc-editor.org/rfc/rfc9535) JSONPath library for Go. Query JSON directly from `[]byte`, stream large documents from an `io.Reader`, or reuse an immutable parsed document. The same compiled path works with all three.
 
 ## Features
 
 - **Standards-based**: full RFC 9535 syntax — all selectors, child and descendant segments, filters and the five standard functions. Passes the official [Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite) (see [Important limits](#important-limits)).
-- **Fast streaming**: query any `io.Reader` via `encoding/json/jsontext`, skipping unrelated values.
-- **Low allocation**: streamable queries can allocate kilobytes instead of megabytes; `Raw` output avoids decoding results at all.
-- **Zero-copy bytes**: `FromJSON` queries a `[]byte` without copying it.
+- **Direct byte queries**: `FromJSON` borrows your `[]byte`. For supported queries, it validates and scans the bytes directly without building a document tree.
+- **Streaming**: query files, HTTP bodies and NDJSON via `encoding/json/jsontext`, skipping unrelated values.
+- **Low allocation**: use `All()` to process matches incrementally. `Raw` can return JSON text without decoding the matched values when the execution plan allows it.
 - **Result locations**: Normalized Paths (RFC 9535 §2.7) and JSON Pointers (RFC 6901), or values only when locations aren't needed.
 - **Faithful values**: immutable `*Value` keeps object member order and original number text, and works with `encoding/json/v2`.
 - **Extensible**: register custom functions; `match()` / `search()` support [RFC 9485](https://www.rfc-editor.org/rfc/rfc9485) I-Regexp.
@@ -114,14 +114,25 @@ func printUsers() error {
 
 ## API overview
 
-Pick an input, an output and a delivery method — every combination works:
+### Choosing an input
 
-| Input | Output | Delivery |
-| --- | --- | --- |
-| `FromValue(v)` — decoded `*Value` tree | `p.Nodes(src)` — values with locations | `All()` — lazy `iter.Seq2[T, error]` |
-| `FromJSON(data)` — `[]byte`, no copy | `p.Values(src)` — values only | `Collect()` — `([]T, error)` |
-| `FromReader(r)` — one document | `p.Raw(src)` — `jsontext.Value` text | `One()` — exactly one match |
-| `FromDecoder(dec)` — next value / NDJSON | | `First()` — first match, if any |
+| Use case | Start with |
+| --- | --- |
+| JSON bytes already in memory | `FromJSON(data)` — no input copy; keep the bytes unchanged during evaluation and while using borrowed `Raw` results |
+| Large file or HTTP response | `FromReader(r)` — stream one document without reading it all into a byte slice first |
+| NDJSON or consecutive JSON values | `FromDecoder(dec)` — reuse the decoder for the next value |
+| Repeated queries over the same document | `ParseJSON(data)` once, then `FromValue(v)` to avoid rescanning the JSON text |
+
+### Choosing results
+
+Any input works with any output and delivery method:
+
+| Output | Delivery |
+| --- | --- |
+| `p.Nodes(src)` — values with locations | `All()` — lazy `iter.Seq2[T, error]` |
+| `p.Values(src)` — values only | `Collect()` — `([]T, error)` |
+| `p.Raw(src)` — `jsontext.Value` text | `One()` — exactly one match |
+| | `First()` — first match, if any |
 
 ```go
 name, err := p.Values(jsonpath.FromJSON(data)).One()       // ErrNoMatch / ErrMultipleMatches
@@ -194,7 +205,7 @@ Projections such as `$.a.b[*].c` benefit most. Documents larger than memory can 
 
 ## Performance
 
-Benchmarked against popular Go JSONPath libraries on a 1.38 MiB document (two arrays of 20,000 objects). In this snapshot, streaming queries ran **1.4–3.4x faster than ojg** and **3–10x faster** than the other libraries tested, while `Raw` streaming allocated about **10 KiB instead of 18–25 MiB** for projection and single-value queries.
+The end-to-end benchmarks start with a 1.38 MiB document (two arrays of 20,000 objects). **For a comparison that retains results**, use the `Values(FromJSON(data)).Collect()` row. If you process each match immediately, compare the `All()` rows instead. `Raw` returns JSON text rather than decoded values.
 
 | Scenario | Query | Results |
 | --- | --- | --- |
@@ -210,13 +221,16 @@ From `[]byte` to results, including decoding. Each cell is time / allocated byte
 <!-- BEGIN BENCHMARK END-TO-END -->
 | Implementation | Projection | Filter | Single | Descendant |
 | --- | --- | --- | --- | --- |
-| This library `p.Values(FromReader(r)).All()` | 8.71 ms / 635.76 KiB | 9.16 ms / 1.17 MiB | 5.74 ms / 10.79 KiB | 21.35 ms / 8.83 MiB |
-| This library `p.Raw(FromReader(r)).All()` | 7.47 ms / 10.78 KiB | 9.16 ms / 1.17 MiB | 5.75 ms / 10.78 KiB | 21.62 ms / 8.83 MiB |
-| This library `ParseJSON` + `p.Values(FromValue(v)).Collect()` | 13.60 ms / 9.54 MiB | 13.61 ms / 8.82 MiB | 13.16 ms / 8.82 MiB | 15.96 ms / 10.42 MiB |
-| ojg | 21.69 ms / 21.62 MiB | 21.84 ms / 18.74 MiB | 19.60 ms / 18.32 MiB | 30.09 ms / 26.29 MiB |
-| theory | 62.31 ms / 23.76 MiB | 62.39 ms / 23.45 MiB | 60.48 ms / 22.21 MiB | 74.66 ms / 31.13 MiB |
-| AsaiYusuke | 61.69 ms / 23.94 MiB | 61.16 ms / 22.54 MiB | 60.40 ms / 22.21 MiB | 66.14 ms / 25.18 MiB |
-| PaesslerAG | 65.61 ms / 25.39 MiB | 65.36 ms / 24.32 MiB | 60.82 ms / 22.21 MiB | 167.29 ms / 104.23 MiB |
+| This library `p.Raw(FromJSON(data)).All()` | 3.71 ms / 272 B | 5.68 ms / 10.39 KiB | 3.19 ms / 272 B | 12.83 ms / 1.52 MiB |
+| This library `p.Values(FromJSON(data)).All()` | 4.50 ms / 628.16 KiB | 5.68 ms / 8.83 KiB | 3.21 ms / 384 B | 11.37 ms / 1.21 MiB |
+| This library `p.Values(FromJSON(data)).Collect()` | 4.65 ms / 952.78 KiB | 5.65 ms / 13.09 KiB | 3.22 ms / 280 B | 11.87 ms / 1.84 MiB |
+| This library `p.Values(FromReader(r)).All()` | 8.76 ms / 636.01 KiB | 9.35 ms / 25.61 KiB | 5.84 ms / 11.04 KiB | 21.68 ms / 8.83 MiB |
+| This library `p.Raw(FromReader(r)).All()` | 7.54 ms / 11.03 KiB | 9.42 ms / 25.64 KiB | 5.84 ms / 11.03 KiB | 21.85 ms / 8.83 MiB |
+| This library `ParseJSON` + `p.Values(FromValue(v)).Collect()` | 12.31 ms / 9.13 MiB | 12.14 ms / 8.82 MiB | 11.84 ms / 8.82 MiB | 13.74 ms / 9.45 MiB |
+| ojg | 22.05 ms / 21.61 MiB | 21.79 ms / 18.75 MiB | 20.15 ms / 18.32 MiB | 31.15 ms / 26.22 MiB |
+| theory | 61.76 ms / 23.76 MiB | 62.83 ms / 23.45 MiB | 61.02 ms / 22.21 MiB | 75.21 ms / 31.13 MiB |
+| AsaiYusuke | 61.57 ms / 24.03 MiB | 61.16 ms / 22.54 MiB | 61.14 ms / 22.21 MiB | 67.16 ms / 25.41 MiB |
+| PaesslerAG | 65.46 ms / 25.39 MiB | 65.64 ms / 24.32 MiB | 60.75 ms / 22.21 MiB | 167.05 ms / 104.23 MiB |
 <!-- END BENCHMARK END-TO-END -->
 
 <details>
@@ -229,21 +243,21 @@ Decoding excluded. Each cell is time / allocation count (`allocs/op`). PaesslerA
 <!-- BEGIN BENCHMARK QUERY-ONLY -->
 | Implementation | Projection | Filter | Single | Descendant |
 | --- | --- | --- | --- | --- |
-| This library `p.Values(FromValue(v)).Collect()` | 527.91 µs / 21 | 405.55 µs / 9 | 27.20 ns / 1 | 2.56 ms / 24 |
-| This library `p.Nodes(FromValue(v)).Collect()` | 1.28 ms / 109 | 416.63 µs / 19 | 31.15 ns / 1 | 5.82 ms / 191 |
-| AsaiYusuke | 568.84 µs / 1 | 852.47 µs / 2 | 53.70 ns / 1 | 4.80 ms / 1 |
-| ojg | 1.62 ms / 36 | 1.46 ms / 20421 | 358.45 ns / 2 | 9.59 ms / 120047 |
-| theory | 1.62 ms / 40009 | 1.91 ms / 60410 | 100.65 ns / 4 | 13.61 ms / 280015 |
-| PaesslerAG | 4.48 ms / 99952 | 4.57 ms / 80766 | 1.04 µs / 18 | 105.84 ms / 2999902 |
+| This library `p.Values(FromValue(v)).Collect()` | 487.85 µs / 20 | 414.22 µs / 9 | 26.07 ns / 1 | 2.47 ms / 26 |
+| This library `p.Nodes(FromValue(v)).Collect()` | 1.09 ms / 108 | 430.68 µs / 19 | 33.19 ns / 1 | 5.63 ms / 193 |
+| AsaiYusuke | 531.16 µs / 1 | 798.37 µs / 2 | 54.41 ns / 1 | 5.10 ms / 1 |
+| ojg | 1.56 ms / 36 | 1.41 ms / 20421 | 373.55 ns / 2 | 9.87 ms / 120047 |
+| theory | 1.53 ms / 40009 | 1.83 ms / 60410 | 97.13 ns / 4 | 13.88 ms / 280015 |
+| PaesslerAG | 4.45 ms / 99952 | 4.48 ms / 80766 | 1.09 µs / 18 | 107.22 ms / 2999901.5 |
 <!-- END BENCHMARK QUERY-ONLY -->
 
 ### Environment
 
 <!-- BEGIN BENCHMARK METADATA -->
-Measured on **2026-12-05** using revision `ab929bf`:
+Measured on **2026-12-23** using revision `b9d0c36`:
 
 - **Environment**: Intel(R) Core(TM) i5-10400F CPU @ 2.90GHz, go1.27.4, linux/amd64, `GOMAXPROCS=12`.
-- **Method**: 52 cases run serially with `-benchtime=1s -count=8`; each metric is the median of 8 samples. Time spread `(max - min) / median` was 0.7%–25.0%; small differences are not reliable rankings.
+- **Method**: 64 cases run serially with `-benchtime=1s -count=8`; each metric is the median of 8 samples. Time spread `(max - min) / median` was 0.9%–11.6%; small differences are not reliable rankings.
 <!-- END BENCHMARK METADATA -->
 
 <!-- BEGIN BENCHMARK VERSIONS -->
@@ -254,7 +268,7 @@ Versions: AsaiYusuke/jsonpath/v2 v2.2.0, ojg v1.28.9, theory/jsonpath v0.12.3, P
 
 - This is a snapshot for the revision above, not a live ranking; later changes have not been remeasured.
 - `B/op` is cumulative allocation, not peak memory; use the scale and peak-memory profiles below for sampled heap usage, RSS, GC cycles, first-result latency and throughput. File I/O is excluded. Only one input shape and size was tested in the comparison tables.
-- Streaming rows consume results without retaining them; other rows collect slices. Libraries use different decoders (`jsontext` here, `encoding/json` for AsaiYusuke, theory and PaesslerAG, ojg's own parser).
+- `All()` counts matches without retaining them. `Collect()` and the comparison libraries materialize results. The reader rows use `bytes.NewReader` over the same input. Decoders differ: this library uses direct byte evaluation or `jsontext`, AsaiYusuke, theory and PaesslerAG use `encoding/json`, and ojg uses its own parser.
 - AsaiYusuke, ojg and PaesslerAG use the parenthesized filter `?(@.price == 99)`. Result counts and values are verified outside the timed loops.
 
 ### Reproducing
@@ -263,8 +277,7 @@ The comparison lives in the separate [`benchmarks/`](benchmarks) module:
 
 ```bash
 cd benchmarks
-go test -mod=readonly -run "^$" -bench "^(BenchmarkEndToEnd|BenchmarkQueryOnly)$" -benchmem -benchtime=1s -count=8
-go run ./cmd/benchreadme   # regenerate the tables above
+go run ./cmd/benchreadme   # run all cases (1s × 8) and regenerate the tables above
 ```
 
 </details>
@@ -289,7 +302,9 @@ go run ./cmd/benchreadme   # regenerate the tables above
 
 ## Compatibility
 
-This module is at v0.x (first release: v0.1.0), so exported APIs may still change in minor releases; breaking changes will be noted in release notes. Patch releases stay source-compatible. The minimum Go version is 1.27 and is never raised in a patch release. Linux/amd64 and Windows/amd64 are primary targets; others are best effort. Fixes for standards bugs may change affected behavior and will be noted in release notes. Execution plans, allocations and error wording are not guaranteed.
+See the [changelog](CHANGELOG.md) for release highlights and compatibility notes.
+
+This module is at v0.x, so exported APIs may still change in minor releases; breaking changes will be noted in release notes. Patch releases stay source-compatible. The minimum Go version is 1.27 and is never raised in a patch release. Linux/amd64 and Windows/amd64 are primary targets; others are best effort. Fixes for standards bugs may change affected behavior and will be noted in release notes. Execution plans, allocations and error wording are not guaranteed.
 
 ## Testing
 
