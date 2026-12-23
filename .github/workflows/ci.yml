@@ -160,11 +160,12 @@ jobs:
           retention-days: 14
 
   benchstat:
-    name: Benchmark regression
+    name: Benchmark regression (Core)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     if: github.event_name == 'pull_request'
     env:
+      BENCH_TIER: core
       BENCH_MAX_TIME_REGRESSION: "25"
     steps:
       - name: Checkout

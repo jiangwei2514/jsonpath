@@ -1,0 +1,99 @@
+name: Benchmark tiers
+
+# Core runs on pull requests in ci.yml. Extended runs weekly here, and Full
+# runs when this workflow is dispatched manually before a release.
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: Benchmark tier
+        required: true
+        default: extended
+        type: choice
+        options:
+          - extended
+          - full
+      base_ref:
+        description: Git revision to compare against (default HEAD~1)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: local
+  GOWORK: "off"
+
+jobs:
+  benchmarks:
+    name: Benchmarks (${{ github.event_name == 'schedule' && 'extended' || inputs.tier }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      BENCH_TIER: ${{ github.event_name == 'schedule' && 'extended' || inputs.tier }}
+      BENCH_MAX_TIME_REGRESSION: "25"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: benchmarks/go.sum
+
+      - name: Check benchmark tier coverage
+        run: scripts/bench-smoke.sh
+
+      - name: Benchmark current revision
+        id: current
+        run: scripts/benchstat.sh run /tmp/bench-new.txt "$BENCH_TIER"
+
+      - name: Benchmark base revision
+        env:
+          BASE_REF: ${{ github.event.inputs.base_ref }}
+        run: |
+          base=${BASE_REF:-HEAD~1}
+          git worktree add --detach /tmp/jsonpath-base "$base"
+          BENCH_DIR=/tmp/jsonpath-base scripts/benchstat.sh run /tmp/bench-old.txt "$BENCH_TIER"
+
+      - name: Compare with benchstat
+        run: |
+          set -o pipefail
+          scripts/benchstat.sh compare /tmp/bench-old.txt /tmp/bench-new.txt | tee benchstat.txt
+
+      - name: Peak memory profile
+        if: ${{ !cancelled() && steps.current.outcome == 'success' && inputs.tier == 'full' }}
+        run: |
+          set -o pipefail
+          scripts/peakmem.sh peak-memory.json | tee peak-memory.txt
+
+      - name: Upload benchmark comparison
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchstat-${{ env.BENCH_TIER }}
+          path: benchstat.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload peak memory report
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.tier == 'full'
+        uses: actions/upload-artifact@v7
+        with:
+          name: peak-memory
+          path: |
+            peak-memory.json
+            peak-memory.txt
+          if-no-files-found: ignore
+          retention-days: 14

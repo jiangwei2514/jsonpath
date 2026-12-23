@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run and compare the benchmarks that guard the byte-slice execution paths.
+# Run and compare the benchmark tiers that guard performance regressions.
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -8,20 +8,64 @@ cd "${BENCH_DIR:-$root}"
 benchstat=golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
 benchtime=${BENCHTIME:-200ms}
 count=${COUNT:-8}
+tier=${BENCH_TIER:-core}
 time_limit=${BENCH_MAX_TIME_REGRESSION:-20}
 bytes_limit=${BENCH_MAX_BYTES_REGRESSION:-10}
 allocs_limit=${BENCH_MAX_ALLOCS_REGRESSION:-0}
 
+# Core runs on every pull request: parsing, common projections, filters,
+# negative windows and representative sizes. Patterns are matched against
+# slash-separated benchmark names, so each component is anchored independently.
+core_patterns=(
+    '^BenchmarkParse$'
+    '^BenchmarkParseJSON$'
+    '^BenchmarkDecode$/^(ParseJSON|ReadJSON)$'
+    '^BenchmarkRaw/^(Wildcard|Large)$/^QueryJSON'
+    '^BenchmarkJSONTerminals$'
+    '^BenchmarkStreamDirect$/^(Name|Chain|Items|Root)$/^(Nodes|Values|Raw)$/^.*$'
+    '^BenchmarkStreamFilter$/^(Projection|Raw)$/^(Reader|JSON)$/^(compiled|generic)$'
+    '^BenchmarkStreamModes$/^(Wildcard|Index|Slice|Filter)$/^(Stream|StreamValues)$'
+    '^BenchmarkStreamDescendant$/^(Root|PerElement)$/^(Stream|StreamValues)$'
+    '^BenchmarkDataset(ParseJSON|QueryJSON)$/^(long_ascii|pretty_whitespace)$'
+    '^BenchmarkScale$/^(Small|Medium|Large)$/^(ParseJSON|Projection|Filter|NegativeSlice|NegativeSliceEnd|Descendant)$/^(Decode|QueryJSON|Reader)$'
+)
+
+# Extended runs on a schedule: wide objects, Unicode, escape-heavy strings,
+# negative-window edge cases and the Huge scale. It includes Core.
+extended_patterns=(
+    '^BenchmarkDataset(ParseJSON|QueryJSON)$/^(unicode_mixed|escape_heavy|wide_sameprefix|wide_varied)$'
+    '^BenchmarkStreamFilter$/^(Wide|Compound)$/^(Reader|JSON)$/^(compiled|generic)$'
+    '^BenchmarkStreamModes$/^(Indexes|NegativeIndex|SliceEnd|SliceStart)$/^(Stream|StreamValues)$'
+    '^BenchmarkStreamDescendant$/^(PerElementDeep|PerElementFilter)$/^(Stream|StreamValues)$'
+    '^BenchmarkStreamDirect$/^(NameLast|Missing|Slice|SliceStep|SliceNegEnd|SliceNegStart|NegativeIndex|Pending|WindowMissing|Indexes|One)$/^(Nodes|Values|Raw)$/^.*$'
+    '^BenchmarkStreamName$'
+    '^BenchmarkStreamQueryJSON$'
+    '^BenchmarkStreamKeptTail$'
+    '^BenchmarkStreamKeys$'
+    '^BenchmarkRaw$/^(Filter|FilterWide|FilterWhole)$/^.*$'
+    '^BenchmarkRaw$/^(Wildcard|Large)$/^(StreamRaw|StreamValues)$'
+    '^BenchmarkFilter$'
+    '^BenchmarkScale$/^Huge$/^.*$/^.*$'
+    '^BenchmarkScale$/^(Small|Medium|Large)$/^(Projection|Filter|Descendant)$/^ParseJSONAndQuery$'
+    '^BenchmarkScale$/^(Small|Medium|Large)$/^(Projection|Filter)$/^RawReader$'
+)
+
 usage() {
     cat >&2 <<'EOF'
 Usage:
-  scripts/benchstat.sh run OUTPUT
+  scripts/benchstat.sh run OUTPUT [core|extended|full]
   scripts/benchstat.sh compare OLD.txt NEW.txt
 
 Environment for run:
   BENCH_DIR   source tree to benchmark (defaults to this script's repository)
-  BENCHTIME  -benchtime value (default 200ms)
-  COUNT      -count value (default 8)
+  BENCH_TIER  core, extended or full (default core)
+  BENCHTIME   -benchtime value (default 200ms)
+  COUNT       -count value (default 8)
+
+Tiers:
+  core      Every PR: parsing, common projections, filters and windows
+  extended  Scheduled: core plus wide, Unicode, escape and window cases
+  full      Before a release: every root benchmark plus the benchmarks module
 
 Environment for compare (percentage thresholds, benchstat significance still applies):
   BENCH_MAX_TIME_REGRESSION   sec/op regression allowed (default 20)
@@ -31,18 +75,47 @@ EOF
     exit 2
 }
 
+run_patterns() {
+    local out=$1
+    shift
+    local pattern
+    for pattern in "$@"; do
+        go test -mod=readonly -run '^$' -bench "$pattern" \
+            -benchmem -benchtime="$benchtime" -count="$count" >>"$out"
+    done
+}
+
 case "${1:-}" in
 run)
-    [[ $# -eq 2 ]] || usage
+    if [[ $# -ne 2 && $# -ne 3 ]]; then
+        usage
+    fi
     out=$2
-    go test -run '^$' -bench '^BenchmarkRaw/(Wildcard|Large)/QueryJSON' \
-        -benchmem -benchtime="$benchtime" -count="$count" >"$out"
-    go test -run '^$' -bench '^(BenchmarkStreamDirect|BenchmarkJSONTerminals)$' \
-        -benchmem -benchtime="$benchtime" -count="$count" >>"$out"
-    go test -run '^$' -bench '^(BenchmarkParse|BenchmarkParseJSON)$' \
-        -benchmem -benchtime="$benchtime" -count="$count" >>"$out"
-    go test -run '^$' -bench '^BenchmarkDecode/(ParseJSON|ReadJSON)$' \
-        -benchmem -benchtime="$benchtime" -count="$count" >>"$out"
+    tier=${3:-$tier}
+    : >"$out"
+    case "$tier" in
+    core)
+        run_patterns "$out" "${core_patterns[@]}"
+        ;;
+    extended)
+        run_patterns "$out" "${core_patterns[@]}" "${extended_patterns[@]}"
+        ;;
+    full)
+        go test -mod=readonly -run '^$' -bench . \
+            -benchmem -benchtime="$benchtime" -count="$count" >>"$out"
+        if [[ -d benchmarks ]]; then
+            (
+                cd benchmarks
+                go test -mod=readonly -run '^$' -bench '^(BenchmarkEndToEnd|BenchmarkQueryOnly)$' \
+                    -benchmem -benchtime="$benchtime" -count="$count"
+            ) >>"$out"
+        fi
+        ;;
+    *)
+        echo "unknown benchmark tier: $tier" >&2
+        usage
+        ;;
+    esac
     ;;
 compare)
     [[ $# -eq 3 ]] || usage

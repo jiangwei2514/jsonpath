@@ -253,7 +253,7 @@ Versions: AsaiYusuke/jsonpath/v2 v2.2.0, ojg v1.28.9, theory/jsonpath v0.12.3, P
 ### Caveats
 
 - This is a snapshot for the revision above, not a live ranking; later changes have not been remeasured.
-- `B/op` is cumulative allocation, not peak memory. File I/O is excluded. Only one input shape and size was tested.
+- `B/op` is cumulative allocation, not peak memory; use the scale and peak-memory profiles below for sampled heap usage, RSS, GC cycles, first-result latency and throughput. File I/O is excluded. Only one input shape and size was tested in the comparison tables.
 - Streaming rows consume results without retaining them; other rows collect slices. Libraries use different decoders (`jsontext` here, `encoding/json` for AsaiYusuke, theory and PaesslerAG, ojg's own parser).
 - AsaiYusuke, ojg and PaesslerAG use the parenthesized filter `?(@.price == 99)`. Result counts and values are verified outside the timed loops.
 
@@ -268,6 +268,16 @@ go run ./cmd/benchreadme   # regenerate the tables above
 ```
 
 </details>
+
+### Scales and peak memory
+
+`BenchmarkScale` repeats parsing, projections, filters, negative windows and descendants at four sizes: Small (10), Medium (1,000), Large (20,000) and Huge (200,000). Alongside `ns/op`, `MB/s`, `B/op` and `allocs/op`, it reports `ns/elem` and `gc/op`, so fixed initialization cost, per-element cost, allocation growth, GC pressure and strategy crossovers are visible. It compares `QueryJSON`, token `Reader`, `ParseJSONAndQuery` and `RawReader` paths.
+
+`scripts/peakmem.sh [OUTPUT.json]` runs each scenario in a fresh test process, consuming results with `All()` rather than retaining them with `Collect()`. Set `PEAKMEM_ELEMENTS` and `PEAKMEM_ITERATIONS` to adjust the workload. The report includes GC cycles per operation, median first-result latency (`n/a` or `-1` ns in JSON for no matches) and throughput in decimal MB/s.
+
+- **Sampled Heap** is the highest observed Go heap object occupancy (`HeapAlloc`), including garbage not yet reclaimed. It depends on GC behavior and is not the peak live set.
+- **Sampled RSS** uses Linux `VmRSS`. Heap and RSS deltas are measured from their respective pre-query baselines. **RSS HWM** (`VmHWM`) is the process lifetime high-water mark, including input construction; it is not used for the RSS delta.
+- The sampler targets a 100 µs interval and also samples after every iteration, outside the timer. `Samples` excludes the baseline. Short-lived peaks may be missed, and profiling can affect timing.
 
 ## Important limits
 
@@ -296,16 +306,25 @@ go test -run '^$' -fuzz '^FuzzStreamQuery$' -fuzztime=30s
 
 Issues and pull requests are welcome. Please include a minimal reproduction (query, input, expected and actual result), add tests for behavior changes, and attach before/after `-benchmem` results for performance changes.
 
-For byte-slice execution changes, the regression runner covers `BenchmarkRaw/{Wildcard,Large}/QueryJSON*`, `BenchmarkStreamDirect` and the early-stop `BenchmarkJSONTerminals`:
+Performance benchmarks are split into tiers so pull requests stay fast while wider coverage still runs regularly:
+
+| Tier | When | Coverage |
+| --- | --- | --- |
+| Core | Every pull request | Parsing, decodes, common projections, filters, negative windows, `BenchmarkStreamFilter`, `BenchmarkStreamModes`, `BenchmarkStreamDescendant`, `BenchmarkDataset*` and Small/Medium/Large scale cases |
+| Extended | Weekly schedule | Core plus wide objects, Unicode, escape-heavy data, window edge cases and the Huge scale |
+| Full | Before a release (manual dispatch) | Every root benchmark, the competitor `benchmarks` module and the peak-memory profile |
 
 ```bash
-scripts/benchstat.sh run /tmp/jsonpath-old.txt
-# Make and test the changes, then run the same benchmarks again.
-scripts/benchstat.sh run /tmp/jsonpath-new.txt
+scripts/bench-smoke.sh  # verify tier coverage with one iteration per case
+scripts/benchstat.sh run /tmp/jsonpath-core.txt core
+BENCH_TIER=extended scripts/benchstat.sh run /tmp/jsonpath-extended.txt
+scripts/benchstat.sh run /tmp/jsonpath-full.txt full
+scripts/peakmem.sh /tmp/jsonpath-peak-memory.json
+# Compare old and new results with the same tier.
 scripts/benchstat.sh compare /tmp/jsonpath-old.txt /tmp/jsonpath-new.txt
 ```
 
-The comparison uses benchstat significance testing and fails on time regressions over 20%, allocation-size regressions over 10%, or any allocation-count regression. Set `BENCHTIME`, `COUNT` and the `BENCH_MAX_*_REGRESSION` variables to adjust the run. Pull requests run the same comparison against the base revision, with a 25% time threshold for CI noise.
+The comparison uses benchstat significance testing and fails on time regressions over 20%, allocation-size regressions over 10%, or any allocation-count regression. Set `BENCHTIME`, `COUNT` and the `BENCH_MAX_*_REGRESSION` variables to adjust the run. Pull requests run the Core comparison against the base revision with a 25% time threshold for CI noise; scheduled Extended runs and manual Full runs live in `.github/workflows/benchmarks.yml`.
 
 ## References
 
