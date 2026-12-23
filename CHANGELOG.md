@@ -1,0 +1,17 @@
+# Changelog
+
+## [v0.2.0] — 2026-12-23
+
+No public API changes. Existing queries need no migration. The minimum Go version remains 1.27.
+
+- `FromJSON` now validates and evaluates common queries directly on the input bytes, including projections, positive-step slices, supported filters and name/index descendants. Other queries fall back to the existing execution paths.
+- `ParseJSON` now validates and builds the document in a single pass by default. Explicit decoder options still use the general decoder.
+- Streaming filters can reuse temporary storage for rejected candidates and avoid building entire objects for simple field comparisons.
+- The benchmark suite now compares byte, reader and parsed-document queries and includes scale and peak-memory profiles.
+
+## [v0.1.0] — 2026-12-05
+
+Initial release with RFC 9535 JSONPath queries, streaming and in-memory inputs, value and raw JSON results, normalized paths, JSON Pointers and custom functions.
+
+[v0.2.0]: https://github.com/jiangwei2514/jsonpath/compare/v0.1.0...v0.2.0
+[v0.1.0]: https://github.com/jiangwei2514/jsonpath/releases/tag/v0.1.0
