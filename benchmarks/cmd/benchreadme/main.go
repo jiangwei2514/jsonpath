@@ -25,6 +25,9 @@ type row struct {
 
 var scenarios = []string{"Project", "Filter", "Single", "Descendant"}
 var endToEndRows = []row{
+	{"this/BytesRaw", "This library `p.Raw(FromJSON(data)).All()`"},
+	{"this/BytesValues", "This library `p.Values(FromJSON(data)).All()`"},
+	{"this/BytesCollect", "This library `p.Values(FromJSON(data)).Collect()`"},
 	{"this/Stream", "This library `p.Values(FromReader(r)).All()`"},
 	{"this/StreamRaw", "This library `p.Raw(FromReader(r)).All()`"},
 	{"this/ParseJSON+Query", "This library `ParseJSON` + `p.Values(FromValue(v)).Collect()`"},

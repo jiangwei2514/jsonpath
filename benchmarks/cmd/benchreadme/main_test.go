@@ -48,11 +48,11 @@ func TestParseAndRender(t *testing.T) {
 			if err := validateReport(r, m); err != nil {
 				t.Fatal(err)
 			}
-			if len(r.cases) != 52 {
+			if len(r.cases) != 64 {
 				t.Fatalf("got %d cases", len(r.cases))
 			}
 			sections := renderSections(r, m)
-			for _, want := range []string{"**2026-11-20**", "`abc1234`", "52 cases", "-count=2", "18.2%–18.2%", fmt.Sprintf("GOMAXPROCS=%d", procs)} {
+			for _, want := range []string{"**2026-11-20**", "`abc1234`", "64 cases", "-count=2", "18.2%–18.2%", fmt.Sprintf("GOMAXPROCS=%d", procs)} {
 				if !strings.Contains(sections["METADATA"], want) {
 					t.Errorf("metadata missing %q: %s", want, sections["METADATA"])
 				}
@@ -63,7 +63,7 @@ func TestParseAndRender(t *testing.T) {
 			if !strings.Contains(sections["QUERY-ONLY"], "1.10 µs / 1.5") {
 				t.Error("wrong query-only medians")
 			}
-			if strings.Count(sections["END-TO-END"], "\n") != 8 || strings.Count(sections["QUERY-ONLY"], "\n") != 7 {
+			if strings.Count(sections["END-TO-END"], "\n") != 11 || strings.Count(sections["QUERY-ONLY"], "\n") != 7 {
 				t.Error("wrong table row count")
 			}
 			if !strings.Contains(sections["VERSIONS"], "ojg v1.2.3") {
@@ -93,6 +93,9 @@ func TestTableAPILabels(t *testing.T) {
 			section: "END-TO-END",
 			rows:    endToEndRows,
 			want: []row{
+				{"this/BytesRaw", "This library `p.Raw(FromJSON(data)).All()`"},
+				{"this/BytesValues", "This library `p.Values(FromJSON(data)).All()`"},
+				{"this/BytesCollect", "This library `p.Values(FromJSON(data)).Collect()`"},
 				{"this/Stream", "This library `p.Values(FromReader(r)).All()`"},
 				{"this/StreamRaw", "This library `p.Raw(FromReader(r)).All()`"},
 				{"this/ParseJSON+Query", "This library `ParseJSON` + `p.Values(FromValue(v)).Collect()`"},

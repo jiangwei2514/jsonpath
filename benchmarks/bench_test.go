@@ -97,6 +97,48 @@ type impl struct {
 }
 
 var impls = []impl{
+	{"this/BytesRaw", func(b bench) (func([]byte) (int, error), error) {
+		p, err := jsonpath.Parse(b.rfc)
+		if err != nil {
+			return nil, err
+		}
+		return func(data []byte) (int, error) {
+			n := 0
+			for _, err := range p.Raw(jsonpath.FromJSON(data)).All() {
+				if err != nil {
+					return 0, err
+				}
+				n++
+			}
+			return n, nil
+		}, nil
+	}},
+	{"this/BytesValues", func(b bench) (func([]byte) (int, error), error) {
+		p, err := jsonpath.Parse(b.rfc)
+		if err != nil {
+			return nil, err
+		}
+		return func(data []byte) (int, error) {
+			n := 0
+			for _, err := range p.Values(jsonpath.FromJSON(data)).All() {
+				if err != nil {
+					return 0, err
+				}
+				n++
+			}
+			return n, nil
+		}, nil
+	}},
+	{"this/BytesCollect", func(b bench) (func([]byte) (int, error), error) {
+		p, err := jsonpath.Parse(b.rfc)
+		if err != nil {
+			return nil, err
+		}
+		return func(data []byte) (int, error) {
+			values, err := p.Values(jsonpath.FromJSON(data)).Collect()
+			return len(values), err
+		}, nil
+	}},
 	{"this/Stream", func(b bench) (func([]byte) (int, error), error) {
 		p, err := jsonpath.Parse(b.rfc)
 		if err != nil {
@@ -273,6 +315,28 @@ func verifyBenchmarkResults(t testing.TB, bc bench, data []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	src := jsonpath.FromJSON(data)
+	collected, err := p.Values(src).Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var byteValues, byteRaw []*jsonpath.Value
+	for v, err := range p.Values(src).All() {
+		if err != nil {
+			t.Fatal(err)
+		}
+		byteValues = append(byteValues, v)
+	}
+	for raw, err := range p.Raw(src).All() {
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := jsonpath.ParseJSON(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		byteRaw = append(byteRaw, v)
+	}
 	var nodeValues, streamed, rawValues []*jsonpath.Value
 	for _, n := range nodes {
 		nodeValues = append(nodeValues, n.Value)
@@ -302,6 +366,7 @@ func verifyBenchmarkResults(t testing.TB, bc bench, data []byte) {
 		values any
 	}{
 		{"this/QueryValues", values}, {"this/Query", nodeValues},
+		{"this/BytesRaw", byteRaw}, {"this/BytesValues", byteValues}, {"this/BytesCollect", collected},
 		{"this/Stream", streamed}, {"this/StreamRaw", rawValues},
 		{"theory", tp.Select(std)}, {"ojg", x.Get(ojgDoc)}, {"AsaiYusuke", asaiValues},
 	}
