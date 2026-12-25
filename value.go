@@ -235,8 +235,7 @@ func newInt(i int64) *Value {
 // float64, such as 1e400, by the functions that decode JSON and by [Number].
 // It may be wrapped; use [errors.Is] to test for it. RFC 9535 Section 2.1
 // requires an implementation to indicate an overflow rather than to
-// malfunction silently, and two numbers that both became +Inf would compare
-// equal. A number that underflows to zero is not an error.
+// malfunction silently. A number that underflows to zero is not an error.
 var ErrNumberOutOfRange = errors.New("jsonpath: JSON number out of the range of float64")
 
 // numberValue returns the float64 value of already validated JSON number text,
@@ -303,8 +302,7 @@ func numberFromText(text string) (*Value, bool) {
 }
 
 // Int returns a JSON number holding i, written in decimal. [Value.As]
-// converts it back to i exactly, but comparisons and [Value.Equal] use its
-// float64 value, which rounds integers beyond 2^53.
+// converts it back to i exactly, even beyond 2^53.
 func Int(i int64) *Value { return newInt(i) }
 
 // Uint is like [Int] for an unsigned integer.
@@ -558,9 +556,8 @@ func (v *Value) Members() []Member {
 // Section 2.3.5.2.2: numbers compare by value, arrays element-wise and
 // objects by their sets of members, regardless of member order. If an object
 // has duplicate member names, only the first member with a given name is
-// considered, consistent with [Value.Get]. Numbers are compared as float64,
-// so distinct number texts can compare equal after rounding. Exact integer
-// conversion by [Value.As] does not change this comparison model.
+// considered, consistent with [Value.Get]. Numbers compare by the exact
+// decimal value of their JSON text, independently of float64 rounding.
 func (v *Value) Equal(o *Value) bool {
 	if v == nil || o == nil {
 		return v == o
@@ -575,7 +572,7 @@ func (v *Value) Equal(o *Value) bool {
 	case jsontext.KindNull, jsontext.KindFalse, jsontext.KindTrue:
 		return true
 	case jsontext.KindNumber:
-		return v.num() == o.num()
+		return compareNumbers(v, o) == 0
 	case jsontext.KindString:
 		return v.str() == o.str()
 	case jsontext.KindBeginArray:

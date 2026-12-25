@@ -132,7 +132,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [FuzzValue, FuzzAsIntegers, FuzzParse, FuzzIRegexp, FuzzStreamQuery]
+        target: [FuzzValue, FuzzAsIntegers, FuzzNumberCompare, FuzzParse, FuzzIRegexp, FuzzStreamQuery]
     steps:
       - name: Checkout
         uses: actions/checkout@v7

@@ -1654,8 +1654,8 @@ func TestValueEqualDuplicates(t *testing.T) {
 func TestValueNumericPrecision(t *testing.T) {
 	a := mustParseJSON(t, []byte(`9007199254740992`))
 	b := mustParseJSON(t, []byte(`9007199254740993`))
-	if !a.Equal(b) {
-		t.Error("numbers rounded to the same float64 should compare equal")
+	if a.Equal(b) {
+		t.Error("distinct integers must not compare equal after float64 rounding")
 	}
 	for _, tt := range []struct {
 		value *Value
@@ -1668,8 +1668,8 @@ func TestValueNumericPrecision(t *testing.T) {
 			t.Errorf("As[int64] = %d, %v, want %d, true", got, ok, tt.want)
 		}
 	}
-	if got := len(mustResult(MustParse(`$[?@ == 9007199254740992]`).Values(FromValue(Array(a, b))).Collect())); got != 2 {
-		t.Errorf("float64 comparison selected %d nodes, want 2", got)
+	if got := len(mustResult(MustParse(`$[?@ == 9007199254740992]`).Values(FromValue(Array(a, b))).Collect())); got != 1 {
+		t.Errorf("exact comparison selected %d nodes, want 1", got)
 	}
 }
 

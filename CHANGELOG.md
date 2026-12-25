@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Behavior change: filters and `Value.Equal` (including nested arrays and objects) compare JSON numbers by exact decimal value. Distinct numbers that round to the same `float64` no longer compare equal. Numeric range checks, conversions and original JSON text are unchanged.
+
 ## [v0.2.0] — 2026-12-23
 
 No public API changes. Existing queries need no migration. The minimum Go version remains 1.27.

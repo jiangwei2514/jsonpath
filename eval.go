@@ -845,7 +845,7 @@ func lessEq(a, b *Value) bool {
 	if a != nil && b != nil && a.kind == b.kind {
 		switch a.kind {
 		case jsontext.KindNumber:
-			return a.num() <= b.num()
+			return compareNumbers(a, b) <= 0
 		case jsontext.KindString:
 			return a.str() <= b.str()
 		}
@@ -859,7 +859,7 @@ func less(a, b *Value) bool {
 	}
 	switch a.kind {
 	case jsontext.KindNumber:
-		return a.num() < b.num()
+		return compareNumbers(a, b) < 0
 	case jsontext.KindString:
 		// Byte-wise comparison of UTF-8 equals comparison of Unicode scalar values.
 		return a.str() < b.str()

@@ -295,7 +295,7 @@ go run ./cmd/benchreadme   # run all cases (1s × 8) and regenerate the tables a
 ## Important limits
 
 - **Regexp anchors**: for compatibility with the CTS, `^` and `$` outside character classes act as anchors, unlike strict RFC 9485 where they are literals. Use `\^` and `[$]` to match them literally. Passing the CTS is therefore not a claim of unrestricted RFC conformance.
-- **Numbers**: comparisons use `float64`, so distinct large integers may compare equal (`As[int64]` still converts the original text exactly). Overflow such as `1e400` returns `ErrNumberOutOfRange`; skipped and raw numbers are not range-checked.
+- **Numbers**: filters and `Value.Equal` compare the exact decimal values of accepted JSON numbers. For example, `1.0 == 1e0`, `9007199254740992 < 9007199254740993` and `1e-400 > 0`, even though `As[float64]` may round. Overflow such as `1e400` returns `ErrNumberOutOfRange`; skipped and raw numbers are not range-checked.
 - **Singular queries**: whitespace inside brackets (`@[ 0 ]`) is not a singular query in filters; write `@[0]` or `value(@[ 0 ])`.
 - **Resource limits**: filter nesting is capped at 1000 levels (`*SyntaxError` beyond that). Regexps follow Go's `regexp` limits; invalid patterns make `match()` / `search()` return false rather than failing the query.
 - **Errors**: use `errors.Is` / `errors.As`, not message text.
