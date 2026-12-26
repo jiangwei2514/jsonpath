@@ -187,8 +187,16 @@ Streaming is an optimization, not a constant-memory guarantee — memory depends
 | Multi-selectors such as `[0,1]`, `['b','a']` | Streamed; early matches buffered to keep selector order |
 | Negative indexes / slice bounds such as `[-1]`, `[:-1]` | Bounded tail window of raw values |
 | Filters using only `@` | One candidate at a time, decoding only needed members |
-| Descendants `..`, negative-step slices | Current subtree decoded; `FromJSON` name/index descendants scan validated bytes directly |
+| `..name` followed by zero or more static steps (names or non-negative indexes) | `FromReader` and `FromDecoder` follow the steps on tokens and decode the selected values |
+| `..name[*]` or `..name[*].field` with optional static steps after `.field` | Readers and decoders decode each child for `[*]`, or each selected field for `[*].field` before applying any remaining steps |
+| Other descendants, negative-step slices | Current subtree decoded; `FromJSON` name/index descendants can scan validated bytes directly |
 | Filters referring to `$` | Whole document decoded |
+
+For example, `$..id` on `{"child":{"id":1},"id":2}` must yield `2` before `1` (RFC 9535 §2.5.2). The reader holds `1` until it finds the outer `id` or reaches the end of the object. An array of objects can yield matches as it is read, but an enclosing object without `id` can delay all of them.
+
+For `$..items[*].id`, the direct projection can yield before `items` ends; nested projections wait their turn. `$..a[0].b` follows only the selected path inside each matched `a`, while `$..items[*]` yields the children of each matched `items` before matches inside those children.
+
+A static tail directly after `..name` that repeats `name`, and a field of `..name[*]` that repeats `name`, use the in-memory walker. The stack grows with depth. For `Raw`, scalar results reached directly by the reader or decoder retain their original JSON text, even when buffered for ordering. Container results are decoded to find matches inside them and returned in compact form. Prefix steps that already materialize a value use the in-memory walker on that value.
 
 Projections such as `$.a.b[*].c` benefit most. Documents larger than memory can be queried as long as the selected values and buffers fit.
 

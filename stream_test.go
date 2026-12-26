@@ -127,8 +127,8 @@ func TestStreamedSegments(t *testing.T) {
 		{`$.a[0,'x'][0]`, 3, 3},
 		{`$.a[*,'x']`, 1, 2},
 		{`$.a[?@.b,0]`, 1, 2},
-		// Descendant segments, negative steps and filters on the root are
-		// evaluated in memory.
+		// The ordinary child prefix ends before a descendant, even when
+		// the reader has a token executor for the remaining segments.
 		{`$.a..b`, 1, 2},
 		{`$.a[?@.x == $.y]`, 0, 2},
 		{`$.a.b[?@.x == $.y]`, 0, 3},
@@ -399,9 +399,9 @@ func TestStreamRaw(t *testing.T) {
 		{`$.a[:-1:2]`, []string{obj}},
 		{`$.a[2,1]`, []string{`"x\/y"`, `2`}},  // 1 is kept for its turn
 		{`$.o['j','k']`, []string{`3`, `"v"`}}, // k is kept for its turn
-		// Values decoded on the way are yielded as their compact encoding.
 		{`$..n`, []string{`1.50E1`}},
-		{`$..s`, []string{`"é"`}},
+		{`$..s`, []string{`"\u00e9"`}},
+		// Values decoded on the way are yielded as their compact encoding.
 		{`$['o','a'][0]`, []string{`{"s":"é","n":1.50E1,"t":[1]}`}},
 		{`$.a[-3].t`, []string{`[1]`}},
 	} {
@@ -425,8 +425,13 @@ func TestStreamRaw(t *testing.T) {
 		for _, v := range vals {
 			got = append(got, string(v))
 		}
-		if !slices.Equal(got, tt.want) {
-			t.Errorf("QueryJSONRaw(%s) = %q, want %q", tt.query, got, tt.want)
+		want := tt.want
+		if tt.query == `$..s` {
+			// The byte evaluator still decodes descendant matches.
+			want = []string{`"é"`}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("QueryJSONRaw(%s) = %q, want %q", tt.query, got, want)
 		}
 	}
 
@@ -2250,18 +2255,17 @@ func BenchmarkStreamModes(b *testing.B) {
 	}
 }
 
-// BenchmarkStreamDescendant measures Stream on queries with a descendant
-// segment, which is evaluated in memory with a lazily built path (see
-// walker.lazy). After a streamed prefix, the in-memory walker is started once
-// per value the prefix selects, which is what the reuse of its frame stack
-// helps; on the root it is started once.
+// BenchmarkStreamDescendant covers token traversal and tree fallback.
 func BenchmarkStreamDescendant(b *testing.B) {
 	data := largeDocument(20000)
 	for _, tt := range []struct {
 		name, query string
 	}{
-		{"Root", `$..id`},                              // no streamed prefix, one walk
-		{"PerElement", `$.items[*]..id`},               // one walk per element
+		{"Sparse", `$..target`},
+		{"Root", `$..id`},
+		{"Items", `$.items..id`},
+		{"Projection", `$..items[*].id`},
+		{"PerElement", `$.items[*]..id`},
 		{"PerElementDeep", `$.skip[*]..*`},             // one walk per element, nested arrays
 		{"PerElementFilter", `$.items[*]..[?@ == 99]`}, // few results per walk
 	} {
@@ -2282,6 +2286,17 @@ func BenchmarkStreamDescendant(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				for _, err := range p.Values(FromReader(bytes.NewReader(data))).All() {
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+		b.Run(tt.name+"/Raw", func(b *testing.B) {
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, err := range p.Raw(FromReader(bytes.NewReader(data))).All() {
 					if err != nil {
 						b.Fatal(err)
 					}

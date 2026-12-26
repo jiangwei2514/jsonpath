@@ -819,12 +819,8 @@ func TestResultsRawAllRetention(t *testing.T) {
 				if next, err := dec.ReadValue(); err != nil || string(next) != `{"next":true}` {
 					t.Fatalf("next value = %s, %v", next, err)
 				}
-				wantFirst := first
-				if query == `$..v` {
-					wantFirst = `"first value"`
-				}
-				if string(retained[0]) != wantFirst {
-					t.Fatalf("retained Raw = %s, want %s", retained[0], wantFirst)
+				if string(retained[0]) != first {
+					t.Fatalf("retained Raw = %s, want %s", retained[0], first)
 				}
 			})
 		}

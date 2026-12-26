@@ -55,12 +55,15 @@ import (
 // the remaining segments are evaluated on them in memory.
 //
 // [Path.Raw] yields the JSON text of the values.
-// A value that is a result when the stream reaches it, as input of the end of
-// the query, is read as text and never decoded (see streamer.final); the
-// values kept in selector order or in a window are kept as text too, and a
-// filter of the last segment decodes only what it tests.
+// Direct results are read as text (see streamer.final and rawScalar), as are
+// values kept in selector order or in a window. Descendant containers are
+// decoded to search for nested matches. A filter of the last segment decodes
+// only what it tests.
 //
-// Descendant segments, negative-step slices and segments that mix a wildcard,
+// On a Reader or Decoder, a terminal named descendant, optionally followed by
+// static name/index steps, [*], or [*] and a different name plus static steps,
+// has its own token executor at the prefix boundary (see stream_descendant.go).
+// Other descendants, negative-step slices and segments that mix a wildcard,
 // slice or filter with other selectors are evaluated in memory on the subtree
 // they apply to. If a filter refers to the root ($), the whole document is
 // materialized.
@@ -110,9 +113,9 @@ type streamer struct {
 	// nil, so no location is ever allocated.
 	yieldValue func(*Value, error) bool
 	// yieldRaw is set instead of yield by the raw entry points, which yield
-	// the JSON text of the values; it disables location tracking too. The
-	// values that are results when the stream reaches them are never decoded,
-	// see final, and the others are encoded, see encode.
+	// the JSON text of the values; it disables location tracking too. Direct
+	// results are read as text (final and rawScalar). Values needed for
+	// further evaluation, including descendant containers, use encode.
 	yieldRaw func(jsontext.Value, error) bool
 	// out holds the encoding of the last value yielded by encode.
 	out   []byte
@@ -141,7 +144,8 @@ type streamer struct {
 	stopped     bool // the consumer stopped the iteration
 	err         error
 	bufs        []streamBuf // per streamed segment, allocated on demand
-	// name holds the name of the member a filter tests, see filter.
+	// name is scratch space for a filter candidate's key or the active
+	// object keys in descendTokens. Neither survives the current traversal.
 	name []byte
 	// tested is the scratch slice of observed members a simple filter tests,
 	// reused across candidates so that testing allocates nothing per one.
@@ -384,6 +388,9 @@ func (s *streamer) value(i int, loc *location) bool {
 		return s.yieldText(raw)
 	}
 	if i == s.prefix {
+		if !s.buffered && i < len(s.plans) && s.plans[i].descendant != nil {
+			return s.descendTokens(i, loc, *s.plans[i].descendant)
+		}
 		v, err := s.decode()
 		if err != nil {
 			return s.fail(err)

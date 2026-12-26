@@ -48,6 +48,9 @@ type segmentPlan struct {
 	// function or cache candidate text, so its candidate may be decoded into
 	// the reusable checkpointable result arena and rolled back on a miss.
 	tempPred bool
+	// Supported descendant tails also have byte plans. Store the token
+	// executor at the prefix boundary without growing Path.
+	descendant *descendantPlan
 	// names and indexes hold the key selectors of a selectNames segment, in
 	// selector order. Names select object members and indexes select array
 	// elements: a segment with both selects by name on an object and by index
@@ -261,6 +264,11 @@ func compilePathPlan(q *query, absRef bool) pathPlan {
 			// compileSegmentPlan supports; TestByteSimplePlanInvariant guards
 			// this synchronization between capability and plan compilation.
 			plans[i], _ = compileSegmentPlan(segs[i], segs, i)
+		}
+		if prefix < len(segs) && segs[prefix].descendant {
+			if plan, ok := planDescendant(segs[prefix:]); ok {
+				plans[prefix].descendant = &plan
+			}
 		}
 	}
 
