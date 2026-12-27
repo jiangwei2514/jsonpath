@@ -99,8 +99,12 @@
 //
 // Some segments, such as descendant segments and slices with a negative step,
 // are evaluated in memory, together with the segments after them, on the
-// value they apply to, and a filter that refers to the root ($) decodes the
-// whole document. Selecting $ with Nodes or Values requires the whole decoded
+// value they apply to. For filters referring to the root ($), [FromJSON] with
+// default options can retain just the referenced fields when each reference
+// starts with a child name and the query supports byte evaluation. [FromReader]
+// and [FromDecoder] also support sibling references for a named filter target,
+// buffering that target only when it appears before the referenced fields.
+// Otherwise the whole document is decoded. Selecting $ with Nodes or Values requires the whole decoded
 // value; Raw can return the whole input text without decoding a Value tree, but
 // still retains that entire text in memory. Streaming does not guarantee constant
 // memory: selected values, candidates, subtrees and buffers must fit in memory,

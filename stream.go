@@ -65,8 +65,9 @@ import (
 // has its own token executor at the prefix boundary (see stream_descendant.go).
 // Other descendants, negative-step slices and segments that mix a wildcard,
 // slice or filter with other selectors are evaluated in memory on the subtree
-// they apply to. If a filter refers to the root ($), the whole document is
-// materialized.
+// they apply to. On token inputs a filter referring to the root ($) normally
+// requires the whole document. A filter on a named root member can instead
+// use sibling fields as inputs (see stream_root.go).
 
 // newBufferedDecoder returns a decoder of data. A *bytes.Buffer lets jsontext
 // decode straight out of data, see ParseJSON.
@@ -389,6 +390,9 @@ func (s *streamer) value(i int, loc *location) bool {
 		return s.yieldText(raw)
 	}
 	if i == s.prefix {
+		if !s.buffered && i == 0 && len(s.plans) >= 2 && s.plans[0].rootInputs > 0 {
+			return s.rootFilter(loc)
+		}
 		if !s.buffered && i < len(s.plans) && s.plans[i].descendant != nil {
 			return s.descendTokens(i, loc, *s.plans[i].descendant)
 		}

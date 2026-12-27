@@ -50,6 +50,20 @@ func newFilterPlan(expr logicalExpr, simple *streamPredicate, tail []*segment) *
 	return p
 }
 
+// Unlike a candidate known to be an object, the root could be an array.
+// Only name selectors can safely treat a non-object root as an empty object.
+func (p *filterPlan) projectRoot(segs []*segment) bool {
+	if len(segs) == 0 {
+		return false
+	}
+	for _, sel := range segs[0].selectors {
+		if _, ok := sel.(*nameSelector); !ok {
+			return false
+		}
+	}
+	return p.project(segs)
+}
+
 // Only objects are projected. A top-level index cannot select anything.
 // Stop at a nested union rather than expanding the Cartesian product of
 // selectors (exponential in the number of segments). Decode that subtree in full.
@@ -100,7 +114,7 @@ func (p *filterPlan) collectExpr(e logicalExpr) bool {
 	case notExpr:
 		return p.collectExpr(e.x)
 	case existsExpr:
-		return e.q.relative && p.project(e.q.segments)
+		return !e.q.relative || p.project(e.q.segments)
 	case compareExpr:
 		return p.collectValue(e.left) && p.collectValue(e.right)
 	case funcLogicalExpr:
@@ -116,7 +130,7 @@ func (p *filterPlan) collectValue(v valueExpr) bool {
 	case literalExpr:
 		return true
 	case singularQueryExpr:
-		return v.q.relative && p.project(v.q.segments)
+		return !v.q.relative || p.project(v.q.segments)
 	case funcValueExpr:
 		return p.collectCall(v.call)
 	}
@@ -126,7 +140,7 @@ func (p *filterPlan) collectValue(v valueExpr) bool {
 func (p *filterPlan) collectNodes(n nodesExpr) bool {
 	switch n := n.(type) {
 	case queryNodesExpr:
-		return n.q.relative && p.project(n.q.segments)
+		return !n.q.relative || p.project(n.q.segments)
 	case funcNodesExpr:
 		return p.collectCall(n.call)
 	}
@@ -163,6 +177,12 @@ func (d *valueDecoder) decodeProjection(dec *jsontext.Decoder, p *filterPlan, bu
 		}
 		return d.rawProjectedObject(raw, p)
 	}
+	return d.projectedMembers(dec, p, 0)
+}
+
+// projectedMembers reads an object at a projection node. Starting below
+// node zero lets a root dependency skip unrelated siblings on the stream.
+func (d *valueDecoder) projectedMembers(dec *jsontext.Decoder, p *filterPlan, parent int32) (*Value, error) {
 	if _, err := dec.ReadToken(); err != nil {
 		return nil, err
 	}
@@ -172,7 +192,7 @@ func (d *valueDecoder) decodeProjection(dec *jsontext.Decoder, p *filterPlan, bu
 		if err != nil {
 			return nil, err
 		}
-		child := p.child(0, d.unquote(q, true), locNameIndex)
+		child := p.child(parent, d.unquote(q, true), locNameIndex)
 		if child == 0 {
 			if err := dec.SkipValue(); err != nil {
 				return nil, err

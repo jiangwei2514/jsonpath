@@ -63,8 +63,9 @@ type parser struct {
 	pos   int
 	// depth is the number of logical expressions being parsed, see maxNesting.
 	depth int
-	// absRef is set when a filter expression contains an absolute query ($...).
-	absRef bool
+	// root collects the fields used by absolute queries in filters, including
+	// nested filters. A non-nil but invalid plan requires the full root.
+	root *filterPlan
 }
 
 func (p *parser) errorf(pos int, format string, args ...any) error {
@@ -659,12 +660,16 @@ func (p *parser) parsePrimary() (expr, error) {
 	switch c := p.peek(); {
 	case c == '$' || c == '@':
 		p.pos++
-		if c == '$' {
-			p.absRef = true
-		}
 		segs, err := p.parseSegments()
 		if err != nil {
 			return expr{}, err
+		}
+		if c == '$' {
+			if p.root == nil {
+				p.root = &filterPlan{valid: true}
+				p.root.nodes = p.root.inline[:1]
+			}
+			p.root.valid = p.root.valid && p.root.projectRoot(segs)
 		}
 		q := &query{relative: c == '@', segments: segs, singular: isSingularQuery(segs)}
 		return expr{kind: exprQuery, query: q}, nil

@@ -48,9 +48,14 @@ type segmentPlan struct {
 	// function or cache candidate text, so its candidate may be decoded into
 	// the reusable checkpointable result arena and rolled back on a miss.
 	tempPred bool
+	// rootInputs is the number of distinct sibling fields needed by the
+	// token root filter, or zero if this optimization does not apply.
+	rootInputs int32
 	// Supported descendant tails also have byte plans. Store the token
 	// executor at the prefix boundary without growing Path.
 	descendant *descendantPlan
+	// root is the root projection shared by both executors on segment zero.
+	root *filterPlan
 	// names and indexes hold the key selectors of a selectNames segment, in
 	// selector order. Names select object members and indexes select array
 	// elements: a segment with both selects by name on an object and by index
@@ -225,9 +230,9 @@ func keyedPlan(selectors []selector) (segmentPlan, bool) {
 // direct tail is shared by both evaluators and is deliberately limited to the
 // streamable prefix: inside a descendant segment it would need a separate
 // descendant-tree implementation, so it is not planned there.
-func compilePathPlan(q *query, absRef bool) pathPlan {
+func compilePathPlan(q *query, root *filterPlan) pathPlan {
 	segs := q.segments
-	byteEnabled := !absRef && byteSimpleQuery(q) && len(segs) <= planSegmentLimit
+	byteEnabled := (root == nil || root.valid) && byteSimpleQuery(q) && len(segs) <= planSegmentLimit
 
 	var plans []segmentPlan
 	if byteEnabled {
@@ -235,7 +240,7 @@ func compilePathPlan(q *query, absRef bool) pathPlan {
 	}
 
 	prefix := 0
-	if !absRef {
+	if root == nil {
 		for i, s := range segs {
 			if i >= planSegmentLimit || s.descendant {
 				break
@@ -260,7 +265,12 @@ func compilePathPlan(q *query, absRef bool) pathPlan {
 			// this synchronization between capability and plan compilation.
 			plans[i], _ = compileSegmentPlan(segs[i], segs, i)
 		}
-		if prefix < len(segs) && segs[prefix].descendant {
+		if root != nil {
+			// Keep the generic stream prefix empty. A filter on a named root
+			// member has a dedicated token executor at this boundary.
+			plans[0].root = root
+			plans[0].rootInputs = planRootFilter(segs, plans)
+		} else if prefix < len(segs) && segs[prefix].descendant {
 			if plan, ok := planDescendant(segs[prefix:]); ok {
 				plans[prefix].descendant = &plan
 			}

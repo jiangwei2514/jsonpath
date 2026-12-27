@@ -190,7 +190,11 @@ Streaming is an optimization, not a constant-memory guarantee — memory depends
 | `..name` followed by zero or more static steps (names or non-negative indexes) | `FromReader` and `FromDecoder` follow the steps on tokens and decode the selected values |
 | `..name[*]` or `..name[*].field` with optional static steps after `.field` | Readers and decoders decode each child for `[*]`, or each selected field for `[*].field` before applying any remaining steps |
 | Other descendants, negative-step slices | Current subtree decoded; `FromJSON` name/index descendants can scan validated bytes directly |
-| Filters referring to `$` | Whole document decoded |
+| Filters referring to `$` | Default `FromJSON` can project named root fields; `FromReader` and `FromDecoder` support sibling-field references for a named array/object filter target; other sources and unsupported queries decode the whole document |
+
+For `$.items[?@.price < $.config.limit].name`, the byte evaluator validates the entire document (including number ranges) before yielding results. It retains `config.limit` even if it comes after `items`, then revisits the input to test one item at a time. Each root reference must start with a child name or a union of names. More complex steps can require decoding the referenced subtree. References such as `$`, `$[0]`, and `$..limit` still require the full document.
+
+For `FromReader` and `FromDecoder`, the filter must immediately follow a single named root member, and all root references must start at other members. In the example above, if `config` comes first, the filter tests each item as it arrives. If `items` comes first, the evaluator buffers its entire JSON text until `config` arrives or the root object ends, then replays it. This avoids building a tree for `items`, but the buffer grows with its size. Unrelated fields are skipped.
 
 For `$.items[?@.price < 100 && @.meta.stock > 0].meta.name`, the filter scans each object for `price`, `meta.stock`, and `meta.name`. It checks number ranges throughout `price` and `meta`, but only decodes `meta.name` as a result if the object passes. Readers may buffer the selected member text until the predicate is resolved. A filter returning the whole object as a `Value` decodes it once instead.
 

@@ -196,7 +196,7 @@ func TestExecutionContractMatrix(t *testing.T) {
 		`$.items[-2:].id`,
 		`$.items[1,0].id`,
 		`$.items[?@.x].*`,
-		`$.items[?@.id == $.target].name`, // root reference forces the memory path
+		`$.items[?@.id == $.target].name`, // projected root, with target replay on tokens
 	}
 	outputs := []string{"Nodes", "Values", "Raw"}
 	root := mustParseJSON(t, []byte(doc))

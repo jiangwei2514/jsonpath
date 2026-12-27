@@ -34,6 +34,11 @@ func TestByteSimpleQuery(t *testing.T) {
 		{`$.a[0,1]`, true},
 		{`$.a[0:1]`, true},
 		{`$.a[?@.b]`, true},
+		{`$.a[?@.b == $.config.b]`, true},
+		{`$.a[?@.b == $]`, false},
+		{`$[?@ == $[0]]`, false},
+		{`$.a[?$.x && $..b]`, false},
+		{`$.a[?count($['b',0]) > 0]`, false},
 		{`$.a[?@.b].c`, true},
 		{`$.a[::0]`, false},
 	} {
@@ -72,10 +77,17 @@ func TestByteSimpleAgainstStream(t *testing.T) {
 		`{"a":[{"b":[0,"x"]},{"b":[]},null,{"b":[2]}],"other":{"a":true},"tail":42}`,
 		`{"\u0061":[{"b":"first"},{"\u0062":"second"}],"é":{"~/":"value"},"":{"":0}}`,
 		`[[0,1],[2,[3]],{"a":[4]},5]`,
+		`  {"a":[{"b":1,"out":{ "s":"\u0061" }},{"b":2},{"b":3}],"cfg":{"\u006din":1,"max":2,"unused":4},"keys":[2,1]} `,
+		`{"cfg":42,"a":[{}, {"b":null}]}`,
 	}
 	queries := []string{
 		`$.a[*].b[0]`, `$.a[*].missing.deep`, `$.other.a`, `$.tail`, `$.none`,
 		`$['é']['~/']`, `$['']['']`, `$[0][1]`, `$[1][1][0]`, `$[*].a[0]`, `$.*`,
+		`$.a[?@.b >= $.cfg.min && @.b <= $.cfg.max].out`,
+		`$.a[?@.b == $.keys[-1]]`, `$.a[?@.b == $.cfg.min].b`,
+		`$.a[?$.cfg.min && length($.cfg) == 3].b`, `$[?!$.cfg.min]`,
+		`$.a[?count($.keys[?@ == $.cfg.max]) == 1].b`,
+		`$..a[?@.b == $.cfg.min].out`,
 	}
 	for _, doc := range docs {
 		for _, query := range queries {
@@ -93,6 +105,55 @@ func TestByteSimpleAgainstStream(t *testing.T) {
 			checkResults(t, func() Results[*Value] { return p.Values(source()) }, wantValues)
 			checkResults(t, func() Results[jsontext.Value] { return p.Raw(source()) }, wantRaw)
 		}
+	}
+}
+
+func TestByteRootProjection(t *testing.T) {
+	p := MustParse(`$.items[?@.v > $.cfg.min && @.v < $.cfg.max].name`)
+	if !p.plan.byteEnabled() || p.plan.streamPrefix() != 0 {
+		t.Fatal("expected byte evaluation with whole-document token fallback")
+	}
+	data := []byte(`{"items":[{"v":2}],"cfg":{"min":1,"extra":[1,2,3],"max":3},"unused":true}`)
+	e := byteEvaluator{jsonDecoder: jsonDecoder{data: data}}
+	if err := e.prepareRoot(p.plan.segments[0].root); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(e.root.AppendJSON(nil)); got != `{"cfg":{"min":1,"max":3}}` {
+		t.Fatalf("projected root = %s", got)
+	}
+}
+
+func TestByteRootValidatesBeforeYield(t *testing.T) {
+	p := MustParse(`$.a[?@ == $.target]`)
+	for _, suffix := range []string{`"bad":1e999}`, `"bad":]}`, `"target":2}`, `"b":1} true`} {
+		data := []byte(`{"target":1,"a":[1],` + suffix)
+		var got error
+		for v, err := range p.Values(FromJSON(data)).All() {
+			if err == nil {
+				t.Fatalf("%s: yielded %v before validation", suffix, v)
+			}
+			got = err
+		}
+		if got == nil || (strings.Contains(suffix, "1e999") && !errors.Is(got, ErrNumberOutOfRange)) {
+			t.Errorf("%s: unexpected error %v", suffix, got)
+		}
+	}
+}
+
+func BenchmarkByteRootProjection(b *testing.B) {
+	data := []byte(`{"a":[` + strings.Repeat(`{"x":0,"other":[1,2,3]},`, 10000) + `{"x":1}],"config":{"target":1}}`)
+	p := MustParse(`$.a[?@.x == $.config.target].x`)
+	fallback := *p
+	fallback.plan.disableByte()
+	for name, path := range map[string]*Path{"Projected": p, "Full": &fallback} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := path.Values(FromJSON(data)).Collect(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

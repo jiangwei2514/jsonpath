@@ -51,8 +51,9 @@ func byteSelectorCapabilityOf(sel selector) byteSelectorCapability {
 
 // byteSimpleQuery reports whether q can be evaluated by byteEvaluator. A
 // child segment may contain names and indexes (including negatives and
-// multiple selectors), wildcards, positive-step slices and filters that do not
-// refer to the root. A descendant segment is evaluated directly for name and
+// multiple selectors), wildcards, positive-step slices and filters. Root
+// projection eligibility is checked separately by compilePathPlan.
+// A descendant segment is evaluated directly for name and
 // index selectors, the selective case that benefits from walking validated
 // bytes; wildcard, slice and filter descendants are slower on bytes than
 // materializing the subtree once, so they retain the general streamer.
@@ -100,6 +101,7 @@ type byteEvaluator struct {
 	// jsonDecoder is the shared JSON validation, skipping, span and Value
 	// decoding kernel. Query execution is layered on top of it.
 	jsonDecoder
+	root     *Value // projected absolute filter inputs, independent of candidate scopes
 	segs     []*segment
 	plans    []segmentPlan
 	keptTail tailPlan // direct-tail optimization within the streamed prefix
@@ -133,9 +135,15 @@ type byteEvaluator struct {
 
 // run evaluates one document. If a terminal operation stops at a result but
 // still requires complete validation, result switches to draining at that exact
-// position and the current parser stack continues. No input is scanned twice.
+// position and the current parser stack continues. A root projection instead
+// validates up front, so a stopped consumer never needs to drain that input.
 func (e *byteEvaluator) run(completion completionPolicy) error {
 	e.completion = completion
+	if p := e.plans[0].root; p != nil {
+		if err := e.prepareRoot(p); err != nil {
+			return err
+		}
+	}
 	start := e.startLocation()
 	e.eval(0, start, 0)
 	if e.err == nil && (!e.stopped || e.draining) {
@@ -145,6 +153,29 @@ func (e *byteEvaluator) run(completion completionPolicy) error {
 		}
 	}
 	return e.err
+}
+
+// prepareRoot validates before yielding, just like decoding the entire root.
+// References may follow their candidates in document order. Only their named
+// paths need to survive the rewind; the second pass handles candidates normally.
+func (e *byteEvaluator) prepareRoot(p *filterPlan) error {
+	e.checkRange = true
+	if !e.skipValue(0) || rawSpace(e.data, e.at) != len(e.data) {
+		return errByteSyntax
+	}
+	if e.rangeErr {
+		return ErrNumberOutOfRange
+	}
+	e.checkRange = false
+	e.at = rawSpace(e.data, 0)
+	root, err := e.vd.rawProjectedObject(e.data[e.at:], p)
+	if err != nil {
+		return err
+	}
+	e.root = root
+	e.completion = stopWithoutCompletion
+	e.compactRaw = true
+	return nil
 }
 
 func (e *byteEvaluator) startLocation() *location {
@@ -1407,7 +1438,7 @@ func (e *byteEvaluator) filterCandidate(i int, p *segmentPlan, start, end, depth
 	} else {
 		v, _, err = e.vd.rawValue(raw, 0)
 	}
-	pass := err == nil && p.filter.expr.test(nil, v)
+	pass := err == nil && p.filter.expr.test(e.root, v)
 	if p.tempPred {
 		e.vd.endScope(pass && finalValue)
 	}
@@ -1418,6 +1449,16 @@ func (e *byteEvaluator) filterCandidate(i int, p *segmentPlan, start, end, depth
 		return v, true
 	}
 	return nil, pass
+}
+
+// skipCandidate locates the end of a filter candidate. Root projection and
+// descendant traversal have already validated the entire enclosing value.
+func (e *byteEvaluator) skipCandidate(depth int) bool {
+	if e.root != nil || e.inDesc {
+		e.at = rawValueEnd(e.data, e.at)
+		return true
+	}
+	return e.skipValue(depth)
 }
 
 // filterObject applies a filter segment to the members of the object at e.at.
@@ -1457,7 +1498,7 @@ func (e *byteEvaluator) filterObject(i int, p *segmentPlan, loc *location, depth
 		e.at = rawSpace(e.data, e.at)
 
 		start := e.at
-		if !e.skipValue(depth + 1) {
+		if !e.skipCandidate(depth + 1) {
 			return false
 		}
 		end := e.at
@@ -1512,7 +1553,7 @@ func (e *byteEvaluator) filterArray(i int, p *segmentPlan, loc *location, depth 
 	for j := int64(0); ; j++ {
 		e.at = rawSpace(e.data, e.at)
 		start := e.at
-		if !e.skipValue(depth + 1) {
+		if !e.skipCandidate(depth + 1) {
 			return false
 		}
 		end := e.at

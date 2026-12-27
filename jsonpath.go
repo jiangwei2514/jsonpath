@@ -73,7 +73,7 @@ func (p *Parser) Parse(query string) (*Path, error) {
 	return &Path{
 		src:  query,
 		q:    q,
-		plan: compilePathPlan(&q, ps.absRef),
+		plan: compilePathPlan(&q, ps.root),
 	}, nil
 }
 

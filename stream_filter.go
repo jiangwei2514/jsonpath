@@ -102,7 +102,9 @@ func (p *streamPredicate) test(leaf func(*streamPredicate) bool) bool {
 // Visit array elements in order and object members in document order. Save
 // the member name before reading its value invalidates the decoder token.
 func (s *streamer) filter(i int, p *segmentPlan, loc *location) bool {
-	final := s.final(i + 1)
+	// Root-dependent filters historically return compact Raw encodings from
+	// the walker, not the original candidate text.
+	final := s.final(i+1) && s.rest.root == nil
 	_, ok := s.eachChild(func(tok jsontext.Token, j int64) bool {
 		if final {
 			return s.filterRaw(p)
