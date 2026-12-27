@@ -683,16 +683,6 @@ func firstNamePos(ms []Member) map[string]int {
 	return m
 }
 
-// firstMember returns the value of the first member of ms named name, or nil.
-func firstMember(ms []Member, name string) *Value {
-	for _, m := range ms {
-		if m.Name == name {
-			return m.Value
-		}
-	}
-	return nil
-}
-
 // firstMemberPos returns the position of the first member of ms named name, or
 // -1 if there is none. Duplicates are told apart by position, not by value,
 // since distinct members may share a value.
