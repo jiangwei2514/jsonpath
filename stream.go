@@ -392,11 +392,14 @@ func (s *streamer) value(i int, loc *location) bool {
 		return s.yieldText(raw)
 	}
 	if i == s.prefix {
-		if !s.buffered && i == 0 && len(s.plans) >= 2 && s.plans[0].rootInputs > 0 {
-			return s.rootFilter(loc)
-		}
-		if !s.buffered && i < len(s.plans) && s.plans[i].descendant != nil {
-			return s.descendTokens(i, loc, *s.plans[i].descendant)
+		if !s.buffered && i < len(s.plans) {
+			boundary := &s.plans[i]
+			if boundary.rootInputs > 0 {
+				return s.rootFilter(loc)
+			}
+			if boundary.descendant != nil {
+				return s.descendTokens(i, loc, *boundary.descendant)
+			}
 		}
 		v, err := s.decode()
 		if err != nil {

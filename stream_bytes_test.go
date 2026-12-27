@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -52,22 +53,29 @@ type unknownSelector struct{}
 
 func (unknownSelector) apply(*walker, int, *Value) bool { return true }
 
-func TestByteSelectorCapabilityCoverage(t *testing.T) {
-	// Keep this inventory and byteSelectorCapabilityOf exhaustive when adding a
-	// selector.
+func TestSegmentClassification(t *testing.T) {
 	for _, tt := range []struct {
-		sel  selector
-		want byteSelectorCapability
+		sels       []selector
+		descendant bool
+		want       planMode
+		byteOK     bool
 	}{
-		{&nameSelector{}, byteSelectorName},
-		{wildcardSelector{}, byteSelectorWildcard},
-		{&indexSelector{}, byteSelectorIndex},
-		{&sliceSelector{}, byteSelectorSlice},
-		{&filterSelector{}, byteSelectorFilter},
-		{unknownSelector{}, byteSelectorUnsupported},
+		{[]selector{&nameSelector{}}, false, selectNames, true},
+		{[]selector{&nameSelector{}, &indexSelector{index: -1}}, true, selectNames, true},
+		{[]selector{&indexSelector{index: 1 << 40}}, false, selectNames, strconv.IntSize == 64},
+		{[]selector{&nameSelector{}, &indexSelector{index: 1 << 40}}, false, selectNames, strconv.IntSize == 64},
+		{[]selector{wildcardSelector{}}, false, selectWildcard, true},
+		{[]selector{wildcardSelector{}}, true, selectWildcard, false},
+		{[]selector{&sliceSelector{step: 1}}, false, selectSlice, true},
+		{[]selector{&sliceSelector{step: 1}}, true, selectSlice, false},
+		{[]selector{&sliceSelector{step: -1}}, false, selectUnsupported, false},
+		{[]selector{&filterSelector{}}, false, selectFilter, true},
+		{[]selector{&filterSelector{}}, true, selectFilter, false},
+		{[]selector{wildcardSelector{}, &indexSelector{}}, false, selectUnsupported, false},
+		{[]selector{unknownSelector{}}, false, selectUnsupported, false},
 	} {
-		if got := byteSelectorCapabilityOf(tt.sel); got != tt.want {
-			t.Errorf("%T capability = %v, want %v", tt.sel, got, tt.want)
+		if mode, byteOK := classifySegment(&segment{selectors: tt.sels, descendant: tt.descendant}); mode != tt.want || byteOK != tt.byteOK {
+			t.Errorf("selectors %v, descendant=%t: mode=%v byte=%t; want %v, %t", tt.sels, tt.descendant, mode, byteOK, tt.want, tt.byteOK)
 		}
 	}
 }

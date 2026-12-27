@@ -104,15 +104,14 @@ func TestStreamRootFilterDuplicates(t *testing.T) {
 func BenchmarkStreamRootFilter(b *testing.B) {
 	items := `"items":[` + strings.Repeat(`{"v":0,"other":[1,2,3]},`, 10000) + `{"v":1}]`
 	p := MustParse(`$.items[?@.v == $.cfg.limit].v`)
-	full := *p
-	full.plan.disableByte()
+	full := forceContractBackend(p, contractWholeDocument)
 	for _, tc := range []struct {
 		name, doc string
 		path      *Path
 	}{
 		{"Before", `{"cfg":{"limit":1},` + items + `}`, p},
 		{"After", `{` + items + `,"cfg":{"limit":1}}`, p},
-		{"Full", `{` + items + `,"cfg":{"limit":1}}`, &full},
+		{"Full", `{` + items + `,"cfg":{"limit":1}}`, full},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()

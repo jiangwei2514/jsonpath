@@ -30,9 +30,7 @@ func forceContractBackend(p *Path, backend contractBackend) *Path {
 	forced := *p
 	switch backend {
 	case contractWholeDocument:
-		forced.plan.prefix = 0
-		forced.plan.tailStartPlusOne = 0
-		forced.plan.segments = nil
+		forced.plan = pathPlan{}
 	case contractToken:
 		forced.plan.disableByte()
 	case contractByte:
@@ -177,8 +175,9 @@ func TestPathPlanContract(t *testing.T) {
 			continue
 		}
 		for i, seg := range p.q.segments {
-			if _, ok := compileSegmentPlan(seg, p.q.segments, i); !ok {
-				t.Errorf("%s byte-enabled segment %d has no plan", query, i)
+			mode, byteOK := classifySegment(seg)
+			if !byteOK || p.plan.segments[i].mode != mode {
+				t.Errorf("%s: byte-enabled segment %d has mode %v; classification = %v, %t", query, i, p.plan.segments[i].mode, mode, byteOK)
 			}
 		}
 	}
@@ -217,16 +216,19 @@ func TestPathBackendSelection(t *testing.T) {
 	} {
 		t.Run(tc.query, func(t *testing.T) {
 			p := MustParse(tc.query).plan
-			prefix := p.streamPrefix()
-			var descendant bool
-			var rootInputs int32
-			if prefix < len(p.segments) {
-				descendant = p.segments[prefix].descendant != nil
-				rootInputs = p.segments[prefix].rootInputs
-			}
-			if prefix != tc.prefix || p.byteEnabled() != tc.byte || descendant != tc.descendant || rootInputs != tc.rootInputs {
-				t.Fatalf("prefix=%d byte=%t descendant=%t root inputs=%d; want %d, %t, %t, %d",
-					prefix, p.byteEnabled(), descendant, rootInputs, tc.prefix, tc.byte, tc.descendant, tc.rootInputs)
+			for _, wantByte := range []bool{tc.byte, false} {
+				prefix := p.streamPrefix()
+				var descendant bool
+				var rootInputs int32
+				if prefix < len(p.segments) {
+					descendant = p.segments[prefix].descendant != nil
+					rootInputs = p.segments[prefix].rootInputs
+				}
+				if prefix != tc.prefix || p.byteEnabled() != wantByte || descendant != tc.descendant || rootInputs != tc.rootInputs {
+					t.Fatalf("prefix=%d byte=%t descendant=%t root inputs=%d; want %d, %t, %t, %d",
+						prefix, p.byteEnabled(), descendant, rootInputs, tc.prefix, wantByte, tc.descendant, tc.rootInputs)
+				}
+				p.disableByte() // disabling byte execution must not disable Reader planning
 			}
 		})
 	}

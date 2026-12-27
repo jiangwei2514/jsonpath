@@ -8,16 +8,16 @@ import (
 // planRootFilter recognizes $.items[?...], where all absolute queries in
 // the predicate and tail start at siblings of items. A reference into items
 // itself would need the same token stream both as root input and as candidates.
-func planRootFilter(segs []*segment, plans []segmentPlan) int32 {
-	first := &plans[0]
-	if len(plans) < 2 || segs[0].descendant || len(segs[0].selectors) != 1 ||
-		len(first.names.keys) != 1 || plans[1].mode != selectFilter {
+func planRootFilter(segs []*segment, plans []segmentPlan, root *filterPlan) int32 {
+	if len(plans) < 2 || segs[0].descendant || segs[1].descendant || len(segs[0].selectors) != 1 ||
+		len(plans[0].names.keys) != 1 || plans[1].mode != selectFilter {
 		return 0
 	}
+	name := plans[0].names.keys[0]
 	var need int32
-	nodes := first.root.nodes
+	nodes := root.nodes
 	for i := nodes[0].first; i != 0; i = nodes[i].next {
-		if nodes[i].name == first.names.keys[0] {
+		if nodes[i].name == name {
 			return 0
 		}
 		need++

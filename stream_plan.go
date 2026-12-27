@@ -6,8 +6,8 @@ package jsonpath
 //     that every evaluator needs: selection mode, key sets, length-dependent
 //     windows, filter predicates and what a filter may project away.
 //   - pathPlan holds the shared segmentPlans plus compact execution metadata:
-//     the streamable prefix, the byte-evaluator capability, and the direct
-//     singular-tail range shared by both evaluators.
+//     the ordinary token prefix and its optional specialized boundary, byte
+//     dispatch eligibility, and the singular tail shared by both evaluators.
 //
 // This keeps selector semantics in one place while letting the memory walker,
 // token streamer and byte evaluator remain specialized for their input model.
@@ -20,6 +20,7 @@ const (
 	selectWildcard
 	selectFilter
 	selectSlice
+	selectUnsupported // no compiled selector plan; use the walker
 )
 
 // tailPlan describes a trailing singular tail that can be followed directly in
@@ -51,8 +52,8 @@ type segmentPlan struct {
 	// rootInputs is the number of distinct sibling fields needed by the
 	// token root filter, or zero if this optimization does not apply.
 	rootInputs int32
-	// Supported descendant tails also have byte plans. Store the token
-	// executor at the prefix boundary without growing Path.
+	// The token-only descendant executor lives at the prefix boundary
+	// without growing Path.
 	descendant *descendantPlan
 	// root is the root projection shared by both executors on segment zero.
 	root *filterPlan
@@ -152,39 +153,70 @@ func (p *pathPlan) keptTail() tailPlan {
 	}
 }
 
+// disableByte changes dispatch only. A Reader or Decoder can still use
+// the planned token prefix and boundary on the same Path.
 func (p *pathPlan) disableByte() {
 	p.prefix &^= planByteEnabled
-	p.segments = p.segments[:min(len(p.segments), p.streamPrefix())]
 }
 
-// compileSegmentPlan returns the backend-neutral selector plan of segment s.
-// The descendant flag is handled by each evaluator, not here. The last
-// argument is the index of s in segs and lets filter planning inspect the
-// following segment.
-func compileSegmentPlan(s *segment, segs []*segment, i int) (segmentPlan, bool) {
+// classifySegment reports the shared selector mode and whether the byte
+// evaluator can run the segment. Token prefix execution uses the mode only,
+// and stops at descendants; large indexes can still stream on 32-bit Go.
+func classifySegment(s *segment) (planMode, bool) {
 	if len(s.selectors) > 1 {
-		return keyedPlan(s.selectors)
+		byteOK := true
+		for _, sel := range s.selectors {
+			switch sel := sel.(type) {
+			case *nameSelector:
+			case *indexSelector:
+				byteOK = byteOK && int64(int(sel.index)) == sel.index
+			default:
+				// A wildcard, slice or filter could select the same child
+				// as another selector. Leave ordering and duplicates to the walker.
+				return selectUnsupported, false
+			}
+		}
+		return selectNames, byteOK
 	}
 	switch sel := s.selectors[0].(type) {
-	case *nameSelector, *indexSelector:
-		return keyedPlan(s.selectors)
+	case *nameSelector:
+		return selectNames, true
+	case *indexSelector:
+		return selectNames, int64(int(sel.index)) == sel.index
 	case wildcardSelector:
-		return segmentPlan{mode: selectWildcard}, true
+		return selectWildcard, !s.descendant
 	case *filterSelector:
+		return selectFilter, !s.descendant
+	case *sliceSelector:
+		if sel.step > 0 {
+			return selectSlice, !s.descendant
+		}
+	}
+	return selectUnsupported, false
+}
+
+// compileSegmentPlan materializes selector state for a segment classified as
+// supported. Filter planning also inspects the suffix after the segment.
+func compileSegmentPlan(s *segment, mode planMode, suffix []*segment) segmentPlan {
+	switch mode {
+	case selectNames:
+		return keyedPlan(s.selectors)
+	case selectWildcard:
+		return segmentPlan{mode: mode}
+	case selectFilter:
+		sel := s.selectors[0].(*filterSelector)
 		simple := simplePredicate(sel.expr)
-		fp := newFilterPlan(sel.expr, simple, segs[i+1:])
+		fp := newFilterPlan(sel.expr, simple, suffix)
 		return segmentPlan{
-			mode:     selectFilter,
+			mode:     mode,
 			filter:   sel,
 			simple:   simple,
 			tempPred: !exprBlocksTemp(sel.expr),
 			fp:       fp,
-		}, true
-	case *sliceSelector:
-		if sel.step <= 0 {
-			return segmentPlan{}, false
 		}
-		p := segmentPlan{mode: selectSlice, slice: sel}
+	case selectSlice:
+		sel := s.selectors[0].(*sliceSelector)
+		p := segmentPlan{mode: mode, slice: sel}
 		switch {
 		case sel.hasStart && sel.start < 0:
 			// The first selected index depends on the array length.
@@ -195,17 +227,14 @@ func compileSegmentPlan(s *segment, segs []*segment, i int) (segmentPlan, bool) 
 			// element can be emitted once enough elements follow it.
 			p.hold = -sel.end
 		}
-		return p, true
+		return p
 	}
-	return segmentPlan{}, false
+	panic("jsonpath: cannot compile unsupported segment")
 }
 
-// keyedPlan returns the plan of a segment that selects children by name or
-// index, and reports whether all of its selectors are of those kinds. A
-// wildcard, slice or filter would be able to select a child that another
-// selector selects too, and the copy would have to be kept to be emitted again
-// in selector order.
-func keyedPlan(selectors []selector) (segmentPlan, bool) {
+// keyedPlan returns the plan for a segment already classified as selecting
+// only by name or index.
+func keyedPlan(selectors []selector) segmentPlan {
 	p := segmentPlan{mode: selectNames}
 	var names []string
 	var indexes []int64
@@ -218,12 +247,49 @@ func keyedPlan(selectors []selector) (segmentPlan, bool) {
 			if sel.index < 0 {
 				p.hold = max(p.hold, -sel.index)
 			}
-		default:
-			return segmentPlan{}, false
 		}
 	}
 	p.names, p.indexes = newKeySet(names), newKeySet(indexes)
-	return p, true
+	return p
+}
+
+// planCoverage computes the ordinary token prefix and whether the whole query
+// can use compiled direct plans. These decisions use the same selector facts,
+// but a token prefix can survive an unsupported byte segment.
+func planCoverage(q *query, root *filterPlan) (prefix int, full bool) {
+	segs := q.segments
+	prefixOpen := root == nil
+	full = !q.relative && len(segs) <= planSegmentLimit && (root == nil || root.valid)
+	for i, s := range segs {
+		if !prefixOpen && !full {
+			break
+		}
+		mode, byteOK := classifySegment(s)
+		prefixOpen = prefixOpen && i < planSegmentLimit && !s.descendant && mode != selectUnsupported
+		if prefixOpen {
+			prefix = i + 1
+		}
+		full = full && byteOK
+	}
+	return prefix, full
+}
+
+// compileTokenBoundary chooses a token executor where the ordinary prefix
+// ends. These executors are still scoped to queries with direct plans for all
+// segments: letting them accept new fallback suffixes could change when errors
+// and matches appear. This is a planning restriction, not a byte dispatch
+// requirement. Buffered FromJSON continues to use the walker at the boundary.
+func compileTokenBoundary(segs []*segment, plans []segmentPlan, prefix int) {
+	if prefix >= len(plans) || len(plans) != len(segs) {
+		return
+	}
+	if root := plans[0].root; root != nil {
+		plans[0].rootInputs = planRootFilter(segs, plans, root)
+	} else if segs[prefix].descendant {
+		if plan, ok := planDescendant(segs[prefix:]); ok {
+			plans[prefix].descendant = &plan
+		}
+	}
 }
 
 // compilePathPlan builds the shared semantic plans and execution metadata. The
@@ -232,55 +298,28 @@ func keyedPlan(selectors []selector) (segmentPlan, bool) {
 // descendant-tree implementation, so it is not planned there.
 func compilePathPlan(q *query, root *filterPlan) pathPlan {
 	segs := q.segments
-	byteEnabled := (root == nil || root.valid) && byteSimpleQuery(q) && len(segs) <= planSegmentLimit
-
+	if len(segs) == 0 {
+		return pathPlan{}
+	}
+	prefix, full := planCoverage(q, root)
+	count := prefix
+	if full {
+		count = len(segs)
+	}
 	var plans []segmentPlan
-	if byteEnabled {
-		plans = make([]segmentPlan, len(segs))
-	}
-
-	prefix := 0
-	if root == nil {
-		for i, s := range segs {
-			if i >= planSegmentLimit || s.descendant {
-				break
-			}
-			p, ok := compileSegmentPlan(s, segs, i)
-			if !ok {
-				break
-			}
-			if byteEnabled {
-				plans[i] = p
-			} else {
-				plans = append(plans, p)
-			}
-			prefix = i + 1
+	if count > 0 {
+		plans = make([]segmentPlan, count)
+		for i, s := range segs[:count] {
+			mode, _ := classifySegment(s)
+			plans[i] = compileSegmentPlan(s, mode, segs[i+1:])
 		}
-	}
-
-	if byteEnabled {
-		for i := prefix; i < len(segs); i++ {
-			// byteSimpleQuery admits exactly the selector forms that
-			// compileSegmentPlan supports; TestByteSimplePlanInvariant guards
-			// this synchronization between capability and plan compilation.
-			plans[i], _ = compileSegmentPlan(segs[i], segs, i)
-		}
-		if root != nil {
-			// Keep the generic stream prefix empty. A filter on a named root
-			// member has a dedicated token executor at this boundary.
-			plans[0].root = root
-			plans[0].rootInputs = planRootFilter(segs, plans)
-		} else if prefix < len(segs) && segs[prefix].descendant {
-			if plan, ok := planDescendant(segs[prefix:]); ok {
-				plans[prefix].descendant = &plan
-			}
-		}
+		plans[0].root = root
+		compileTokenBoundary(segs, plans, prefix)
 	}
 
 	// Compile the trailing static chain within the streamable prefix. A chain
 	// that covers the whole prefix or starts at segment zero is not a separate
-	// kept-value tail. Keep this inline: BenchmarkParse/Root is sensitive to
-	// an extra non-inlined helper call for a query with no segments.
+	// kept-value tail.
 	var tailStartPlusOne uint32
 	if prefix > 0 {
 		if k := staticTail(segs[:prefix]); k != 0 && k != prefix {
@@ -298,7 +337,7 @@ func compilePathPlan(q *query, root *filterPlan) pathPlan {
 	}
 
 	packedPrefix := uint32(prefix)
-	if byteEnabled {
+	if full {
 		packedPrefix |= planByteEnabled
 	}
 	return pathPlan{
@@ -309,10 +348,10 @@ func compilePathPlan(q *query, root *filterPlan) pathPlan {
 }
 
 // streamedSegments reports how many leading segments of the query are
-// evaluated directly on the token stream, and the number of segments. The
-// segments after them are evaluated in memory on each value the streamed ones
-// select. It is internal: the split is an implementation detail that may
-// change between versions.
+// evaluated directly by the ordinary token prefix, and the total number of
+// segments. A specialized boundary executor may run after the prefix;
+// otherwise the remaining segments use the walker. This is internal: the
+// split is an implementation detail that may change between versions.
 func (p *Path) streamedSegments() (streamed, total int) {
 	return p.plan.streamPrefix(), len(p.q.segments)
 }
