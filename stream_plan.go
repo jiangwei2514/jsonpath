@@ -64,12 +64,9 @@ type segmentPlan struct {
 	slice  *sliceSelector
 	filter *filterSelector
 	simple *streamPredicate
-	proj   map[string]struct{} // selectFilter: see projectableNames
-	// testProj is set for a filter of the last segment to the members of a
-	// candidate that the filter observes, or nil if it observes the candidate
-	// as a whole. When the results are yielded as text, the decoded candidate
-	// only serves the filter, so the other members are skipped; see filterRaw.
-	testProj map[string]struct{}
+	// fp holds the compiled raw predicate and nested member projection of a
+	// filter segment, or nil when the filter has no compiled plan.
+	fp *filterPlan
 }
 
 // keySet holds the keys of a segment that selects children by key: object
@@ -169,17 +166,15 @@ func compileSegmentPlan(s *segment, segs []*segment, i int) (segmentPlan, bool) 
 	case wildcardSelector:
 		return segmentPlan{mode: selectWildcard}, true
 	case *filterSelector:
-		p := segmentPlan{
+		simple := simplePredicate(sel.expr)
+		fp := newFilterPlan(sel.expr, simple, segs[i+1:])
+		return segmentPlan{
 			mode:     selectFilter,
 			filter:   sel,
-			proj:     projectableNames(sel, segs, i),
-			simple:   simplePredicate(sel.expr),
+			simple:   simple,
 			tempPred: !exprBlocksTemp(sel.expr),
-		}
-		if i+1 == len(segs) {
-			p.testProj = filterNames(sel)
-		}
-		return p, true
+			fp:       fp,
+		}, true
 	case *sliceSelector:
 		if sel.step <= 0 {
 			return segmentPlan{}, false
@@ -280,6 +275,15 @@ func compilePathPlan(q *query, absRef bool) pathPlan {
 	if prefix > 0 {
 		if k := staticTail(segs[:prefix]); k != 0 && k != prefix {
 			tailStartPlusOne = uint32(k + 1)
+			// Fuse the filter predicate with the static result tail: the same
+			// candidate scan extracts both the predicate fields and the result
+			// path. A result path is only built when the whole tail stays within
+			// the streamable prefix; segment i must be the filter right before it.
+			if fp := plans[k-1].fp; fp != nil && fp.hasRaw {
+				if first, _ := staticStep(segs[k]); first.index == locNameIndex {
+					fp.result = int(fp.addStatic(0, segs[k:prefix]))
+				}
+			}
 		}
 	}
 

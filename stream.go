@@ -22,7 +22,7 @@ import (
 //   - a wildcard selector ($.*, $[*]), or a filter selector
 //     ($[?@.price < 10]) that does not refer to the root; each filter candidate
 //     is materialized on its own, keeping only the members that the filter and
-//     the following segment can observe (see projectableNames)
+//     the following segment can observe (see filterPlan.project)
 //   - a slice selector with a positive step ($[1:10:2], $[-3:], $[:-1]);
 //     negative bounds are resolved against the length of the array, so each
 //     element is either emitted as soon as it is known to be selected, or
@@ -147,9 +147,10 @@ type streamer struct {
 	// name is scratch space for a filter candidate's key or the active
 	// object keys in descendTokens. Neither survives the current traversal.
 	name []byte
-	// tested is the scratch slice of observed members a simple filter tests,
-	// reused across candidates so that testing allocates nothing per one.
-	tested []Member
+	// Reusable scratch for whole-candidate spans or ephemeral member text.
+	rawSpans  []valueSpan
+	rawStates []rawState
+	rawResult []byte
 }
 
 func (p *Path) newStreamer(dec *jsontext.Decoder, yield func(Node, error) bool, yieldValue func(*Value, error) bool) *streamer {

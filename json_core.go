@@ -51,7 +51,14 @@ func (d *jsonDecoder) fail(err error) bool {
 // the index right after it, reporting whether all numbers fit in a float64.
 // Unlike skipping or decoding, it does not revalidate syntax.
 func (d *jsonDecoder) rangeAt(i, end int) (int, bool) {
-	b := d.data
+	next, ok := rawRangeAt(d.data, i, end)
+	if !ok {
+		d.err = ErrNumberOutOfRange
+	}
+	return next, ok
+}
+
+func rawRangeAt(b []byte, i, end int) (int, bool) {
 	switch b[i] {
 	case '"':
 		s, _ := rawStringEnd(b, i)
@@ -64,7 +71,7 @@ func (d *jsonDecoder) rangeAt(i, end int) (int, bool) {
 			return i + 1, true
 		}
 		for {
-			next, ok := d.rangeAt(i, end)
+			next, ok := rawRangeAt(b, i, end)
 			if !ok {
 				return 0, false
 			}
@@ -83,7 +90,7 @@ func (d *jsonDecoder) rangeAt(i, end int) (int, bool) {
 		for {
 			nameEnd, _ := rawStringEnd(b, i)
 			i = rawSpace(b, rawSpace(b, nameEnd)+1)
-			next, ok := d.rangeAt(i, end)
+			next, ok := rawRangeAt(b, i, end)
 			if !ok {
 				return 0, false
 			}
@@ -125,7 +132,6 @@ func (d *jsonDecoder) rangeAt(i, end int) (int, bool) {
 		}
 	numberDone:
 		if _, ok := numberValue(unsafe.String(&b[i], j-i)); !ok {
-			d.err = ErrNumberOutOfRange
 			return 0, false
 		}
 		return j, true

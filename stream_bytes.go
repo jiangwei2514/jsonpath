@@ -116,9 +116,8 @@ type byteEvaluator struct {
 	yieldValue func(*Value, error) bool
 	yieldRaw   func(jsontext.Value, error) bool
 
-	// tested is the scratch slice of observed members a simple filter tests,
-	// reused across candidates so that testing allocates nothing per one.
-	tested []Member
+	// rawSpans holds the leaf spans extracted by a raw simple predicate.
+	rawSpans []valueSpan
 	// compactRaw is set while evaluating the remaining segments of a value
 	// that a selector kept and therefore decoded on the way. Raw results from
 	// that subtree are yielded as compact encodings, not borrowed input text.
@@ -285,6 +284,11 @@ func (e *byteEvaluator) result(loc *location, depth int) bool {
 		}
 		return false
 	}
+	return e.yieldDecoded(v, loc)
+}
+
+// yieldDecoded completes the static path and emits a materialized result.
+func (e *byteEvaluator) yieldDecoded(v *Value, loc *location) bool {
 	if e.static != nil {
 		loc = e.static
 	} else {
@@ -297,24 +301,10 @@ func (e *byteEvaluator) result(loc *location, depth int) bool {
 			}
 		}
 	}
-	switch {
-	case e.yieldRaw != nil:
-		e.produced++
-		if !e.yieldRaw(v.AppendJSON(nil), nil) {
-			return e.stop()
-		}
-	case e.yieldValue != nil:
-		e.produced++
-		if !e.yieldValue(v, nil) {
-			return e.stop()
-		}
-	default:
-		e.produced++
-		if !e.yield(Node{Value: v, loc: loc}, nil) {
-			return e.stop()
-		}
+	if e.yieldRaw != nil {
+		return e.yieldText(v.AppendJSON(nil))
 	}
-	return true
+	return e.yieldResult(v, loc)
 }
 
 // stop handles a consumer that stopped at a result. Complete terminal
@@ -1357,97 +1347,6 @@ func (e *byteEvaluator) arraySliceEnd(i int, p *segmentPlan, loc *location, dept
 	}
 }
 
-// simpleTail reports whether the segment after filter i is a single name that
-// can be read directly on the kept object, testing only the observed members
-// and that name.
-func (e *byteEvaluator) simpleTail(i int, p *segmentPlan) bool {
-	j := i + 1
-	return p.simple != nil && p.proj != nil && e.keptTail.activeAt(j) &&
-		j < len(e.plans) && e.plans[j].names.keys != nil
-}
-
-// filterProjected scans the object text raw and decodes the observed members
-// needed by a simple predicate. The other members named in proj (or every
-// member when proj is nil) are only range-checked, since that is the only error
-// decoding them would report.
-func (e *byteEvaluator) filterProjected(raw []byte, base int, proj map[string]struct{}, observed observedNames, ms []Member) ([]Member, error) {
-	ms = ms[:0]
-	for i := rawSpace(raw, 1); raw[i] != '}'; i = rawNext(raw, i) {
-		end, esc := rawStringEnd(raw, i)
-		name := e.vd.unquote(raw[i:end], esc)
-		i = rawSpace(raw, rawSpace(raw, end)+1)
-		if proj != nil {
-			if _, keep := proj[string(name)]; !keep {
-				i = rawValueEnd(raw, i)
-				continue
-			}
-		}
-		if !observed.has(name) {
-			if e.inDesc || raw[i] == '"' || raw[i] == 'n' || raw[i] == 't' || raw[i] == 'f' {
-				i = rawValueEnd(raw, i)
-				continue
-			}
-			next, ok := e.rangeAt(base+i, base+len(raw))
-			if !ok {
-				return nil, e.err
-			}
-			i = next - base
-			continue
-		}
-		key := e.vd.filterName(name, observed)
-		v, next, err := e.vd.rawValue(raw, i)
-		if err != nil {
-			return nil, err
-		}
-		ms = append(ms, Member{Name: key, Value: v})
-		i = next
-	}
-	return ms, nil
-}
-
-// filterSimpleFields is filterProjected for a simple predicate that decodes
-// only the observed members and the out member of a direct tail, the latter
-// only range-checked when the predicate does not observe it. It reports
-// whether the out member is present.
-func (e *byteEvaluator) filterSimpleFields(raw []byte, base int, observed observedNames, outName string, ms []Member) ([]Member, bool, error) {
-	ms = ms[:0]
-	outPresent := false
-	for i := rawSpace(raw, 1); raw[i] != '}'; i = rawNext(raw, i) {
-		end, esc := rawStringEnd(raw, i)
-		name := e.vd.unquote(raw[i:end], esc)
-		i = rawSpace(raw, rawSpace(raw, end)+1)
-		test := observed.has(name)
-		keep := string(name) == outName
-		if !test && !keep {
-			i = rawValueEnd(raw, i)
-			continue
-		}
-		if keep {
-			outPresent = true
-		}
-		if !test {
-			if e.inDesc || raw[i] == '"' || raw[i] == 'n' || raw[i] == 't' || raw[i] == 'f' {
-				i = rawValueEnd(raw, i)
-				continue
-			}
-			next, ok := e.rangeAt(base+i, base+len(raw))
-			if !ok {
-				return nil, false, e.err
-			}
-			i = next - base
-			continue
-		}
-		key := e.vd.filterName(name, observed)
-		v, next, err := e.vd.rawValue(raw, i)
-		if err != nil {
-			return nil, false, err
-		}
-		ms = append(ms, Member{Name: key, Value: v})
-		i = next
-	}
-	return ms, outPresent, nil
-}
-
 // filterCandidate evaluates the filter predicate of segment i and p against
 // the validated candidate occupying e.data[start:end]. It follows the shared
 // decoding policy for the requested output: a kept candidate is decoded in full
@@ -1459,183 +1358,66 @@ func (e *byteEvaluator) filterCandidate(i int, p *segmentPlan, start, end, depth
 	j := i + 1
 	finalRaw := e.yieldRaw != nil && j == len(e.segs)
 	finalValue := !finalRaw && j == len(e.segs)
-	if p.simple != nil {
-		if finalRaw {
-			if raw[0] == '{' {
-				if p.tempPred {
-					e.vd.beginScratch()
-					ms, _, err := e.filterSimpleFields(raw, start, p.simple.observed, p.simple.name, e.tested)
-					if err != nil {
-						e.vd.endScope(false)
-						e.err = err
-						return nil, false
-					}
-					e.tested = ms
-					pass := p.simple.testMembers(ms)
-					e.vd.endScope(false)
-					return nil, pass
-				}
-				ms, _, err := e.filterSimpleFields(raw, start, p.simple.observed, p.simple.name, e.tested)
-				if err != nil {
-					e.err = err
-					return nil, false
-				}
-				e.tested = ms
-				return nil, p.simple.testMembers(ms)
-			}
-			if !e.inDesc {
-				if _, ok := e.rangeAt(start, end); !ok {
-					return nil, false
-				}
-			}
-			return nil, p.simple.testMembers(nil)
-		}
-		if e.simpleTail(i, p) && raw[0] == '{' {
-			outName := e.plans[j].names.keys[0]
-			if p.tempPred {
-				e.vd.beginScratch()
-				ms, out, err := e.filterSimpleFields(raw, start, p.simple.observed, outName, e.tested)
-				if err != nil {
-					e.vd.endScope(false)
-					e.err = err
-					return nil, false
-				}
-				e.tested = ms
-				pass := p.simple.testMembers(ms) && out
-				e.vd.endScope(false)
-				return nil, pass
-			}
-			ms, out, err := e.filterSimpleFields(raw, start, p.simple.observed, outName, e.tested)
-			if err != nil {
-				e.err = err
+	fp := p.fp
+	// For whole Value results decode once in the checkpointable arena.
+	// Pretesting the raw bytes would scan every passing candidate twice.
+	if !finalValue && p.simple != nil && fp.hasRaw {
+		if raw[0] != '{' {
+			if !e.validateSpanRange(valueSpan{start, end}, depth) {
 				return nil, false
 			}
-			e.tested = ms
-			return nil, p.simple.testMembers(ms) && out
+			return nil, p.simple.test(func(leaf *streamPredicate) bool { return leaf.matches(nil) })
 		}
-		if finalValue && raw[0] == '{' {
-			// The candidate itself is the result: decode it once into result
-			// storage, roll back on miss, and yield it directly on hit.
-			if p.tempPred {
-				e.vd.beginScope()
-				v, _, err := e.vd.rawValue(raw, 0)
-				if err != nil {
-					e.vd.endScope(false)
-					e.err = err
-					return nil, false
-				}
-				if !p.simple.test(v) {
-					e.vd.endScope(false)
-					return nil, false
-				}
-				e.vd.endScope(true)
-				return v, true
-			}
-			v, _, err := e.vd.rawValue(raw, 0)
-			if err != nil {
-				e.err = err
-				return nil, false
-			}
-			if !p.simple.test(v) {
-				return nil, false
-			}
-			return v, true
+		if cap(e.rawSpans) < fp.leaves {
+			e.rawSpans = make([]valueSpan, fp.leaves)
 		}
-		if raw[0] == '{' {
-			if p.tempPred {
-				e.vd.beginScratch()
-				ms, err := e.filterProjected(raw, start, p.proj, p.simple.observed, e.tested)
-				if err != nil {
-					e.vd.endScope(false)
-					e.err = err
-					return nil, false
-				}
-				e.tested = ms
-				pass := p.simple.testMembers(ms)
-				e.vd.endScope(false)
-				return nil, pass
-			}
-			ms, err := e.filterProjected(raw, start, p.proj, p.simple.observed, e.tested)
-			if err != nil {
-				e.err = err
-				return nil, false
-			}
-			e.tested = ms
-			return nil, p.simple.testMembers(ms)
-		}
-		if !e.validateSpanRange(valueSpan{start, end}, depth) {
-			return nil, false
-		}
-		return nil, p.simple.testMembers(nil)
-	}
-	var v *Value
-	var err error
-	if finalValue {
-		if p.tempPred {
-			e.vd.beginScope()
-			v, _, err = e.vd.rawValue(raw, 0)
-			if err != nil {
-				e.vd.endScope(false)
-				e.err = err
-				return nil, false
-			}
-			if !p.filter.expr.test(nil, v) {
-				e.vd.endScope(false)
-				return nil, false
-			}
-			e.vd.endScope(true)
-			return v, true
-		}
-		v, _, err = e.vd.rawValue(raw, 0)
+		scan := filterScan{plan: fp, d: &e.vd, spans: e.rawSpans[:fp.leaves]}
+		pass, err := scan.testObject(raw, p.simple, !fp.valid)
 		if err != nil {
 			e.err = err
 			return nil, false
 		}
-		if !p.filter.expr.test(nil, v) {
+		if !pass || finalRaw {
+			return nil, pass
+		}
+		if fp.result == 0 || !e.keptTail.activeAt(j) || int(e.keptTail.end) != len(e.segs) {
+			return nil, true
+		}
+		if scan.result.end == 0 {
+			return nil, false
+		}
+		v, err := e.vd.filterResult(raw[scan.result.start:scan.result.end])
+		if err != nil {
+			e.err = err
 			return nil, false
 		}
 		return v, true
 	}
+	var v *Value
+	var err error
 	if p.tempPred {
-		// The decoded candidate only serves the predicate test; the result (if
-		// any) is decoded from the original span after the test passes.
-		e.vd.beginScratch()
-		if finalRaw {
-			if p.testProj != nil && raw[0] == '{' {
-				v, _, err = e.vd.rawObject(raw, 0, p.testProj)
-			} else {
-				v, _, err = e.vd.rawValue(raw, 0)
-			}
-		} else if p.proj != nil && raw[0] == '{' {
-			v, _, err = e.vd.rawObject(raw, 0, p.proj)
+		if finalValue {
+			e.vd.beginScope()
 		} else {
-			v, _, err = e.vd.rawValue(raw, 0)
+			e.vd.beginScratch()
 		}
-		if err != nil {
-			e.vd.endScope(false)
-			e.err = err
-			return nil, false
-		}
-		pass := p.filter.expr.test(nil, v)
-		e.vd.endScope(false)
-		return nil, pass
 	}
-	if finalRaw {
-		if p.testProj != nil && raw[0] == '{' {
-			v, _, err = e.vd.rawObject(raw, 0, p.testProj)
-		} else {
-			v, _, err = e.vd.rawValue(raw, 0)
-		}
-	} else if p.proj != nil && raw[0] == '{' {
-		v, _, err = e.vd.rawObject(raw, 0, p.proj)
+	if !finalValue && fp.valid && raw[0] == '{' {
+		v, err = e.vd.rawProjectedObject(raw, fp)
 	} else {
 		v, _, err = e.vd.rawValue(raw, 0)
 	}
+	pass := err == nil && p.filter.expr.test(nil, v)
+	if p.tempPred {
+		e.vd.endScope(pass && finalValue)
+	}
 	if err != nil {
 		e.err = err
-		return nil, false
 	}
-	return nil, p.filter.expr.test(nil, v)
+	if pass && finalValue {
+		return v, true
+	}
+	return nil, pass
 }
 
 // filterObject applies a filter segment to the members of the object at e.at.
@@ -1690,7 +1472,7 @@ func (e *byteEvaluator) filterObject(i int, p *segmentPlan, loc *location, depth
 					cl = loc.child(&e.locs, strings.Clone(key))
 				}
 				if v != nil {
-					if !e.yieldResult(v, cl) {
+					if !e.yieldDecoded(v, cl) {
 						return false
 					}
 				} else if !e.emitStored(i+1, valueSpan{start, end}, cl, depth+1) {
@@ -1745,7 +1527,7 @@ func (e *byteEvaluator) filterArray(i int, p *segmentPlan, loc *location, depth 
 					cl = loc.elem(&e.locs, int(j))
 				}
 				if v != nil {
-					if !e.yieldResult(v, cl) {
+					if !e.yieldDecoded(v, cl) {
 						return false
 					}
 				} else if !e.emitStored(i+1, valueSpan{start, end}, cl, depth+1) {

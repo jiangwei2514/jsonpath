@@ -537,11 +537,16 @@ func TestRawValue(t *testing.T) {
 func TestStreamFilterProjection(t *testing.T) {
 	names := func(selector string) map[string]struct{} {
 		p := MustParse(selector)
-		for i, seg := range p.q.segments {
-			if len(seg.selectors) == 1 {
-				if f, ok := seg.selectors[0].(*filterSelector); ok {
-					return projectableNames(f, p.q.segments, i)
+		for _, seg := range p.plan.segments {
+			if fp := seg.fp; fp != nil {
+				if !fp.valid || fp.isTest {
+					return nil
 				}
+				names := make(map[string]struct{})
+				for i := fp.nodes[0].first; i != 0; i = fp.nodes[i].next {
+					names[fp.nodes[i].name] = struct{}{}
+				}
+				return names
 			}
 		}
 		t.Fatalf("%q: no streamed filter", selector)
@@ -562,7 +567,7 @@ func TestStreamFilterProjection(t *testing.T) {
 
 	// The filter and the segment after it are the only observable members.
 	check(`$.a[?@.p < 2].t`, "p", "t")
-	// Deeper segments run on a member that is decoded in full anyway.
+	// Deeper segments do not change the set of top-level members.
 	check(`$.a[?@.p < 2].o.d`, "p", "o")
 	check(`$.a[?@.p < 2].o[*]`, "p", "o")
 	// An index selects nothing from an object.

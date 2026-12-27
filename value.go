@@ -1274,6 +1274,8 @@ type valueDecoder struct {
 	scoped     bool
 	scopeAlias bool
 	arena      *valueArena
+	// Projection nodes already seen in each enclosing object.
+	projSeen []int32
 }
 
 // nameCacheSize is the number of entries of the member name cache of a

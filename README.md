@@ -186,11 +186,13 @@ Streaming is an optimization, not a constant-memory guarantee — memory depends
 | Names, wildcards, non-negative indexes, positive-step slices | Fully streamed; unrelated values skipped |
 | Multi-selectors such as `[0,1]`, `['b','a']` | Streamed; early matches buffered to keep selector order |
 | Negative indexes / slice bounds such as `[-1]`, `[:-1]` | Bounded tail window of raw values |
-| Filters using only `@` | One candidate at a time, decoding only needed members |
+| Filters using only `@` | One candidate at a time; projects nested member paths when possible. Simple predicates with a static result path can skip decoding rejected candidates |
 | `..name` followed by zero or more static steps (names or non-negative indexes) | `FromReader` and `FromDecoder` follow the steps on tokens and decode the selected values |
 | `..name[*]` or `..name[*].field` with optional static steps after `.field` | Readers and decoders decode each child for `[*]`, or each selected field for `[*].field` before applying any remaining steps |
 | Other descendants, negative-step slices | Current subtree decoded; `FromJSON` name/index descendants can scan validated bytes directly |
 | Filters referring to `$` | Whole document decoded |
+
+For `$.items[?@.price < 100 && @.meta.stock > 0].meta.name`, the filter scans each object for `price`, `meta.stock`, and `meta.name`. It checks number ranges throughout `price` and `meta`, but only decodes `meta.name` as a result if the object passes. Readers may buffer the selected member text until the predicate is resolved. A filter returning the whole object as a `Value` decodes it once instead.
 
 For example, `$..id` on `{"child":{"id":1},"id":2}` must yield `2` before `1` (RFC 9535 §2.5.2). The reader holds `1` until it finds the outer `id` or reaches the end of the object. An array of objects can yield matches as it is read, but an enclosing object without `id` can delay all of them.
 
