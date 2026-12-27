@@ -26,6 +26,7 @@ type peakMemoryScenario struct {
 	query      string
 	reader     bool
 	raw        bool
+	dataFor    func(elements int) []byte // defaults to largeDocument
 	resultsFor func(elements int) int
 }
 
@@ -70,6 +71,34 @@ var peakMemoryScenarios = []peakMemoryScenario{
 		name: "Reader/Projection/Raw", query: `$.items[*].id`, reader: true, raw: true,
 		resultsFor: func(n int) int { return n },
 	},
+	rootFilterMemoryScenario("Before", `{"cfg":{"limit":50},`, `}`),
+	rootFilterMemoryScenario("After", `{`, `,"cfg":{"limit":50}}`),
+	rootFilterMemoryScenario("Missing", `{`, `}`),
+}
+
+func rootFilterMemoryScenario(order, prefix, suffix string) peakMemoryScenario {
+	return peakMemoryScenario{
+		name: "Reader/RootFilter/" + order,
+		// Keep the same result counts and candidate work even if cfg is
+		// absent, so the profile isolates the cost of waiting for it.
+		query:  `$.items[?@.price < $.cfg.limit || (!$.cfg.limit && @.price < 50)].id`,
+		reader: true,
+		dataFor: func(n int) []byte {
+			var b bytes.Buffer
+			b.WriteString(prefix)
+			b.WriteString(`"items":[`)
+			for i := range n {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				fmt.Fprintf(&b, `{"id":%d,"price":%d}`, i, i%100)
+			}
+			b.WriteByte(']')
+			b.WriteString(suffix)
+			return b.Bytes()
+		},
+		resultsFor: func(n int) int { return (n/100)*50 + min(n%100, 50) },
+	}
 }
 
 type peakMemoryResult struct {
@@ -236,7 +265,11 @@ func TestPeakMemoryScenario(t *testing.T) {
 
 func measurePeakMemory(t *testing.T, sc peakMemoryScenario, elements, iterations int) peakMemoryResult {
 	t.Helper()
-	data := largeDocument(elements)
+	dataFor := sc.dataFor
+	if dataFor == nil {
+		dataFor = largeDocument
+	}
+	data := dataFor(elements)
 	p := MustParse(sc.query)
 	want := sc.resultsFor(elements)
 	result := peakMemoryResult{
@@ -399,8 +432,7 @@ func TestPeakMemory(t *testing.T) {
 			r.BytesPerSecond/1e6,
 		)
 	}
-	fmt.Printf("\nInput: %d elements, %d bytes; %d iterations per scenario.\n",
-		results[0].Elements, results[0].InputBytes, results[0].Iterations)
+	fmt.Printf("\n%d elements per data set; %d iterations per scenario.\n", results[0].Elements, results[0].Iterations)
 	if !results[0].RSSAvailable {
 		fmt.Println("Peak RSS is only available on Linux (/proc/self/status VmHWM).")
 	}

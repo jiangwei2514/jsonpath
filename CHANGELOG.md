@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `FromJSON` descendant queries index large nested container boundaries during validation to avoid repeatedly scanning the same subtree on deeply nested inputs.
+- Reader and Decoder descendant queries batch results waiting for an ancestor's match, reducing allocation without changing result order.
 - Behavior change: filters and `Value.Equal` (including nested arrays and objects) compare JSON numbers by exact decimal value. Distinct numbers that round to the same `float64` no longer compare equal. Numeric range checks, conversions and original JSON text are unchanged.
 - Streaming filters can project nested object members. Simple scalar predicates with a static result path can test raw fields and locate the result in the same scan, avoiding materialization of rejected objects.
 - Filters referring to the root (`$`) no longer decode the whole document. `FromJSON` validates the input up front and retains only the root members the references observe. `FromReader` and `FromDecoder` stream a filter placed directly on a named root member, using sibling fields as inputs and buffering only that member's text when it appears before them. Other layouts still decode the whole document.

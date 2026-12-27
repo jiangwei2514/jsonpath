@@ -3,6 +3,7 @@ package jsonpath
 import (
 	"bytes"
 	"encoding/json/jsontext"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -70,6 +71,79 @@ func TestReaderDescendantSparseAllocs(t *testing.T) {
 	})
 	if allocs > 100 {
 		t.Fatalf("sparse descendant allocated %.0f times; want no allocation per member or container", allocs)
+	}
+}
+
+func TestReaderDescendantBlockedSingleAllocs(t *testing.T) {
+	// Each intermediate object holds one decoded result before forwarding
+	// it to the root. Forwarding a singleton must not allocate a batch.
+	const count = 4000
+	doc := `{"items":[` + strings.Repeat(`{"nested":{"id":true}},`, count-1) + `{"nested":{"id":true}}]}`
+	p := MustParse(`$..id`)
+	allocs := testing.AllocsPerRun(5, func() {
+		seen := 0
+		for v, err := range p.Values(FromReader(strings.NewReader(doc))).All() {
+			if err != nil || v != Bool(true) {
+				t.Fatalf("got %v, %v; want true", v, err)
+			}
+			seen++
+		}
+		if seen != count {
+			t.Fatalf("got %d results; want %d", seen, count)
+		}
+	})
+	if allocs > count/8 {
+		t.Fatalf("allocated %.0f times for %d blocked booleans; want batched allocations", allocs, count)
+	}
+}
+
+func TestReaderDescendantPendingBatches(t *testing.T) {
+	// The nested object must release its own match before forwarding its
+	// descendants. Multiple batches then wait for the outer match.
+	const count = 512
+	var b strings.Builder
+	b.WriteString(`{"outer":[{"nested":[`)
+	for i := range count {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"id":%d}`, i)
+	}
+	b.WriteString(`],"id":"\u0061"},{"id":{ "id": "\u0062" }},{"id":"\u0063"}],"id":-1}`)
+	doc := b.String()
+	p := MustParse(`$..id`)
+	want := mustResult(p.Nodes(FromValue(mustParseJSON(t, []byte(doc)))).Collect())
+	src := func() Source { return FromReader(iotest.OneByteReader(strings.NewReader(doc))) }
+	checkResults(t, func() Results[Node] { return p.Nodes(src()) }, want)
+	checkResults(t, func() Results[*Value] { return p.Values(src()) }, nodeValues(want))
+	raw := mustResult(p.Raw(src()).Collect())
+	if len(raw) != len(want) || string(raw[0]) != `-1` || string(raw[1]) != `"\u0061"` ||
+		string(raw[count+2]) != `{"id":"b"}` || string(raw[count+3]) != `"b"` || string(raw[count+4]) != `"\u0063"` {
+		t.Fatalf("unexpected Raw encodings: count=%d", len(raw))
+	}
+	for i := range count {
+		if got := string(raw[i+2]); got != fmt.Sprint(i) {
+			t.Fatalf("Raw number %d = %s", i, got)
+		}
+	}
+	// Stop on a decoded Node still inside the queue; the Node is retainable,
+	// and the shared decoder must be positioned at the following document.
+	dec := jsontext.NewDecoder(strings.NewReader(doc + ` 42`))
+	var kept Node
+	for n, err := range p.Nodes(FromDecoder(dec)).All() {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n.Value.Equal(Int(256)) {
+			kept = n
+			break
+		}
+	}
+	if next, err := dec.ReadValue(); err != nil || string(next) != `42` {
+		t.Fatalf("next document = %s, %v", next, err)
+	}
+	if got := resultText(t, kept); got != resultText(t, want[258]) {
+		t.Fatalf("retained Node = %s, want %s", got, resultText(t, want[258]))
 	}
 }
 

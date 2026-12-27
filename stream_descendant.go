@@ -117,7 +117,7 @@ func applyTail(v *Value, loc *location, arena *locArena, tail []tailStep) (*Valu
 // any of its children. An object therefore blocks deeper results until its
 // own match (including the projection) finishes or the object closes.
 // Arrays never block. dest indexes the nearest blocking ancestor, or zero
-// for immediate output. Splice pending lists in O(1) when a blocker clears.
+// for immediate output. Splice pending queues in O(1) when a blocker clears.
 type descendantFrame struct {
 	loc              *location // cached only when a result needs this path
 	name             []byte    // incoming object key in the active path buffer
@@ -129,37 +129,84 @@ type descendantFrame struct {
 	matchSeen        bool // first ..name member of this container was processed
 	// Only the frame testing the next static step holds tailOwner, the
 	// index of the object whose ..name match started the tail.
-	tail           []tailStep
-	tailOwner      int
-	index, dest    int
-	head, tailNode *pendingNode
+	tail        []tailStep
+	tailOwner   int
+	index, dest int
+	pending     pendingQueue
 }
 
-type pendingNode struct {
-	node Node
-	raw  *bytes.Buffer // consecutive raw scalar results, separated by newlines
-	next *pendingNode
+// Pending results are kept in linked batches, not linked one by one. Values
+// and locations stay independently owned: a yielded Node does not retain its
+// batch. Raw scalars share a byte batch (literal newlines cannot occur in a JSON
+// scalar); neither a Raw batch nor a decoded one may cross a change of order.
+type pendingBatch struct {
+	nodes []Node
+	raw   []byte
+	next  *pendingBatch
 }
 
-func (f *descendantFrame) append(first, last *pendingNode) {
-	if f.head == nil {
-		f.head = first
+type pendingQueue struct {
+	single     Node // keep the first decoded result inline if it has no earlier batch
+	head, tail *pendingBatch
+}
+
+func (q *pendingQueue) link(first, last *pendingBatch) {
+	if q.head == nil {
+		q.head = first
 	} else {
-		f.tailNode.next = first
+		q.tail.next = first
 	}
-	f.tailNode = last
+	q.tail = last
 }
 
-func (f *descendantFrame) prepend(first, last *pendingNode) {
-	if first == nil {
+func (q *pendingQueue) append(other pendingQueue) {
+	if other.single.Value != nil {
+		q.add(other.single)
+	}
+	if other.head != nil {
+		q.link(other.head, other.tail)
+	}
+}
+
+func (q *pendingQueue) prepend(prefix pendingQueue) {
+	prefix.append(*q)
+	*q = prefix
+}
+
+func (q *pendingQueue) add(n Node) {
+	if q.single.Value == nil && q.head == nil {
+		// Many intermediate blockers forward just one match. Leave it
+		// inline and add it to the receiving batch when the blocker clears.
+		q.single = n
 		return
 	}
-	if f.head == nil {
-		f.head, f.tailNode = first, last
-		return
+	b := q.tail
+	if b == nil || len(b.nodes) == cap(b.nodes) {
+		const firstSize, maxSize = 4, 128
+		size := firstSize
+		if b != nil && cap(b.nodes) != 0 {
+			size = min(2*cap(b.nodes), maxSize)
+		}
+		b = &pendingBatch{nodes: make([]Node, 0, size)}
+		q.link(b, b)
 	}
-	last.next = f.head
-	f.head = first
+	b.nodes = append(b.nodes, n)
+}
+
+func (q *pendingQueue) addRaw(raw []byte) {
+	b := q.tail
+	const batchSize = 4096
+	if b == nil || b.raw == nil {
+		b = &pendingBatch{}
+		q.link(b, b)
+	} else if len(b.raw)+1+len(raw) > batchSize {
+		// Once a run fills a batch, avoid regrowing subsequent batches.
+		b = &pendingBatch{raw: make([]byte, 0, max(batchSize, len(raw)))}
+		q.link(b, b)
+	} else {
+		b.raw = append(b.raw, '\n')
+	}
+	b.raw = append(b.raw, raw...)
 }
 
 // descendantStack reserves index 0 as a sentinel: dest == 0 yields directly,
@@ -191,8 +238,7 @@ func (stack descendantStack) loc(s *streamer, top int) *location {
 }
 
 // rawScalar avoids a decode/encode round trip. Blocked results must outlive
-// the decoder's next read. Pack adjacent scalars together: unlike containers,
-// a JSON scalar cannot contain a literal newline.
+// the decoder's next read, so the queue copies those scalars.
 func (stack descendantStack) rawScalar(s *streamer, dest int) bool {
 	raw, err := s.readRaw()
 	if err != nil {
@@ -201,22 +247,7 @@ func (stack descendantStack) rawScalar(s *streamer, dest int) bool {
 	if dest == 0 {
 		return s.yieldText(raw)
 	}
-	f := &stack[dest]
-	p := f.tailNode
-	const batchSize = 4096
-	if p == nil || p.raw == nil {
-		p = &pendingNode{raw: new(bytes.Buffer)}
-		f.append(p, p)
-	} else if p.raw.Len()+1+len(raw) > batchSize {
-		// Once a run fills a batch, avoid growing each subsequent batch
-		// from scratch. Large individual scalars get their own buffer.
-		p = &pendingNode{raw: new(bytes.Buffer)}
-		p.raw.Grow(max(batchSize, len(raw)))
-		f.append(p, p)
-	} else {
-		p.raw.WriteByte('\n')
-	}
-	p.raw.Write(raw)
+	stack[dest].pending.addRaw(raw)
 	return true
 }
 
@@ -238,33 +269,35 @@ func (stack descendantStack) send(s *streamer, dest int, n Node) bool {
 	if dest == 0 {
 		return s.yieldNode(n)
 	}
-	p := &pendingNode{node: n}
-	stack[dest].append(p, p)
+	stack[dest].pending.add(n)
 	return true
 }
 
 func (stack descendantStack) resolve(s *streamer, i int) bool {
 	f := &stack[i]
 	f.resolved = true
-	if f.head != nil {
-		if f.dest != 0 {
-			stack[f.dest].append(f.head, f.tailNode)
-		} else {
-			for p := f.head; p != nil; p = p.next {
-				if p.raw != nil {
-					for raw := p.raw.Bytes(); len(raw) > 0; {
-						var scalar []byte
-						scalar, raw, _ = bytes.Cut(raw, []byte{'\n'})
-						if !s.yieldText(scalar[:len(scalar):len(scalar)]) {
-							return false
-						}
-					}
-				} else if !s.yieldNode(p.node) {
-					return false
-				}
+	q := f.pending
+	f.pending = pendingQueue{}
+	if f.dest != 0 {
+		stack[f.dest].pending.append(q)
+		return true
+	}
+	if q.single.Value != nil && !s.yieldNode(q.single) {
+		return false
+	}
+	for b := q.head; b != nil; b = b.next {
+		for raw := b.raw; len(raw) > 0; {
+			var scalar []byte
+			scalar, raw, _ = bytes.Cut(raw, []byte{'\n'})
+			if !s.yieldText(scalar[:len(scalar):len(scalar)]) {
+				return false
 			}
 		}
-		f.head, f.tailNode = nil, nil
+		for _, n := range b.nodes {
+			if !s.yieldNode(n) {
+				return false
+			}
+		}
 	}
 	return true
 }
@@ -349,27 +382,18 @@ func (stack descendantStack) wildcardChild(s *streamer, i, top int, name string,
 		return false
 	}
 	if match {
-		var first, last *pendingNode
-		add := func(n Node) {
-			p := &pendingNode{node: n}
-			if first == nil {
-				first = p
-			} else {
-				last.next = p
-			}
-			last = p
-		}
+		var prefix pendingQueue
 		switch v.Kind() {
 		case jsontext.KindBeginArray:
 			for j, e := range v.arr() {
-				add(Node{Value: e, loc: child.elem(&s.locs, j)})
+				prefix.add(Node{Value: e, loc: child.elem(&s.locs, j)})
 			}
 		case jsontext.KindBeginObject:
 			for _, m := range v.members() {
-				add(Node{Value: m.Value, loc: child.child(&s.locs, m.Name)})
+				prefix.add(Node{Value: m.Value, loc: child.child(&s.locs, m.Name)})
 			}
 		}
-		f.prepend(first, last)
+		f.pending.prepend(prefix)
 	}
 	if v.Kind() != jsontext.KindBeginArray && v.Kind() != jsontext.KindBeginObject {
 		return true
@@ -434,7 +458,18 @@ func (s *streamer) descendTokens(i int, loc *location, plan descendantPlan) bool
 	if !s.delim() {
 		return false
 	}
-	stack := descendantStack{{}, {loc: loc, object: kind == jsontext.KindBeginObject}}
+	stack := append(s.descStack[:0], descendantFrame{}, descendantFrame{loc: loc, object: kind == jsontext.KindBeginObject})
+	defer func() {
+		// Popped frames were cleared on the normal path; this also releases
+		// any pending results and locations on error or early stop. Don't
+		// retain a large stack after a single unusually deep subtree.
+		if cap(stack) <= 64 {
+			clear(stack)
+			s.descStack = stack[:0]
+		} else {
+			s.descStack = nil
+		}
+	}()
 	// PeekKind invalidates the name token. Keep the active path's keys in
 	// scratch space, converting them to strings only when building locations.
 	keys := s.name[:0]

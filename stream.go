@@ -148,6 +148,8 @@ type streamer struct {
 	// name is scratch space for a filter candidate's key or the active
 	// object keys in descendTokens. Neither survives the current traversal.
 	name []byte
+	// Reused by descendant queries applied to multiple streamed subtrees.
+	descStack descendantStack
 	// Reusable scratch for whole-candidate spans or ephemeral member text.
 	rawSpans  []valueSpan
 	rawStates []rawState
