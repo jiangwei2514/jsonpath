@@ -185,6 +185,17 @@ func (e *byteEvaluator) startLocation() *location {
 	return rootLocation
 }
 
+// skipValue advances over a value the evaluator does not need to inspect.
+// The enclosing descendant already checked syntax and number ranges, so it
+// can skip even a large nested value without a second validation pass.
+func (e *byteEvaluator) skipValue(depth int) bool {
+	if e.inDesc {
+		e.at = e.descValueEnd(rawSpace(e.data, e.at))
+		return true
+	}
+	return e.jsonDecoder.skipValue(depth)
+}
+
 // eval applies segment i to the value at e.at. loc is its location, or nil
 // when paths are not tracked. depth is the number of open containers.
 func (e *byteEvaluator) eval(i int, loc *location, depth int) bool {
@@ -514,13 +525,6 @@ func (e *byteEvaluator) objectName(i int, name string, loc *location, depth int)
 // valueSpan is the range in e.data of a validated value.
 type valueSpan struct {
 	start, end int
-}
-
-// selectorSpan is the state of one selector of a keyed segment while a
-// container is scanned.
-type selectorSpan struct {
-	span    valueSpan
-	matched bool
 }
 
 // keyedState is the state of one selector of a keyed segment while its
@@ -1454,7 +1458,7 @@ func (e *byteEvaluator) filterCandidate(i int, p *segmentPlan, start, end, depth
 // skipCandidate locates the end of a filter candidate. Root projection and
 // descendant traversal have already validated the entire enclosing value.
 func (e *byteEvaluator) skipCandidate(depth int) bool {
-	if e.root != nil || e.inDesc {
+	if e.root != nil && !e.inDesc {
 		e.at = rawValueEnd(e.data, e.at)
 		return true
 	}
@@ -1610,34 +1614,55 @@ type descendCtx struct {
 	base   int
 }
 
-// descendSegment evaluates descendant segment i at the value e.at. The subtree
-// is validated once up front, as a descendant segment has to materialize the
-// subtree in the in-memory walker. The traversal then uses raw validated
-// offsets. Fallback decoding applies to the whole subtree, so Raw results below
-// it are compact encodings.
+// descendSegment evaluates descendant segment i at the value e.at. Validate
+// the whole subtree before visiting it, retaining sparse container boundaries
+// so that selecting a container's children does not scan a deep subtree again
+// at each ancestor. A nested descendant can reuse that same validation pass.
+// Raw results remain compact, as if the subtree had been decoded in memory.
 func (e *byteEvaluator) descendSegment(i int, loc *location, depth int) bool {
 	start := e.at
-	oldCheck, oldRange := e.checkRange, e.rangeErr
-	e.checkRange, e.rangeErr = true, false
-	ok := e.skipValue(depth)
-	rangeErr := e.rangeErr
-	e.checkRange, e.rangeErr = oldCheck, oldRange
-	if !ok {
-		return false
-	}
-	if rangeErr {
-		e.err = ErrNumberOutOfRange
-		return false
-	}
-	end := e.at
-	base := len(e.descFrames)
 	oldCompact, oldIn := e.compactRaw, e.inDesc
+	var end int
+	if oldIn {
+		end = e.descValueEnd(start)
+	} else {
+		e.checkRange = true
+		e.rangeErr = false
+		e.indexDepth = depth + containerIndexDepth
+		ok := e.jsonDecoder.skipValue(depth)
+		e.checkRange = false
+		e.indexDepth = 0
+		if !ok {
+			e.containerEnds = nil
+			return false
+		}
+		if e.rangeErr {
+			e.containerEnds = nil
+			return e.fail(ErrNumberOutOfRange)
+		}
+		end = e.at
+	}
+	base := len(e.descFrames)
 	e.compactRaw, e.inDesc = true, true
-	_, ok = e.descendApply(start, i, descendCtx{anchor: loc, base: base}, depth)
+	_, ok := e.descendApply(start, i, descendCtx{anchor: loc, base: base}, depth)
 	e.descFrames = e.descFrames[:base]
 	e.compactRaw, e.inDesc = oldCompact, oldIn
+	if !oldIn {
+		e.containerEnds = nil
+	}
 	e.at = end
 	return ok
+}
+
+// descValueEnd advances past one validated value. Only containers can have an
+// indexed boundary; small or shallow ones still use the ordinary byte scan.
+func (e *byteEvaluator) descValueEnd(start int) int {
+	if e.containerEnds != nil && (e.data[start] == '{' || e.data[start] == '[') {
+		if end := e.containerEnds[start]; end != 0 {
+			return end
+		}
+	}
+	return rawValueEnd(e.data, start)
 }
 
 func (e *byteEvaluator) descendApply(start, i int, ctx descendCtx, depth int) (end int, ok bool) {
@@ -1702,12 +1727,13 @@ func (e *byteEvaluator) descendObject(start, i int, ctx descendCtx, depth int) (
 
 func (e *byteEvaluator) descendSelectObjectNames(start, i int, p *segmentPlan, ctx descendCtx, depth int) bool {
 	n := len(p.names.keys)
-	var small [8]selectorSpan
-	var states []selectorSpan
+	// Child offsets are strictly positive; zero means no match.
+	var small [8]int
+	var matches []int
 	if n <= len(small) {
-		states = small[:n]
+		matches = small[:n]
 	} else {
-		states = make([]selectorSpan, n)
+		matches = make([]int, n)
 	}
 	b := e.data
 	remaining := n
@@ -1715,19 +1741,18 @@ func (e *byteEvaluator) descendSelectObjectNames(start, i int, p *segmentPlan, c
 		nameEnd, esc := rawStringEnd(b, pos)
 		key := e.vd.unquote(b[pos:nameEnd], esc)
 		childStart := rawSpace(b, rawSpace(b, nameEnd)+1)
-		childEnd := rawValueEnd(b, childStart)
 		if idx := p.names.index; idx != nil {
 			for h := idx.heads[string(key)]; h != 0; h = idx.links[h-1] {
 				k := h - 1
-				if !states[k].matched {
-					states[k] = selectorSpan{span: valueSpan{childStart, childEnd}, matched: true}
+				if matches[k] == 0 {
+					matches[k] = childStart
 					remaining--
 				}
 			}
 		} else {
 			for k, want := range p.names.keys {
-				if !states[k].matched && string(key) == want {
-					states[k] = selectorSpan{span: valueSpan{childStart, childEnd}, matched: true}
+				if matches[k] == 0 && string(key) == want {
+					matches[k] = childStart
 					remaining--
 				}
 			}
@@ -1735,15 +1760,14 @@ func (e *byteEvaluator) descendSelectObjectNames(start, i int, p *segmentPlan, c
 		if remaining == 0 {
 			break
 		}
-		pos = rawNext(b, childEnd)
+		pos = rawNext(b, e.descValueEnd(childStart))
 	}
-	for k := range n {
-		st := &states[k]
-		if !st.matched {
+	for k, child := range matches {
+		if child == 0 {
 			continue
 		}
 		cl := e.descendChildName(ctx, i, p.names.keys[k])
-		if !e.evalAt(st.span.start, i+1, cl, depth+1, e.at) {
+		if !e.evalAt(child, i+1, cl, depth+1, e.at) {
 			return false
 		}
 		if e.draining {
@@ -1766,15 +1790,15 @@ func (e *byteEvaluator) descendArray(start, i int, ctx descendCtx, depth int) (i
 
 func (e *byteEvaluator) descendSelectArrayIndexes(start, i int, p *segmentPlan, ctx descendCtx, depth int) bool {
 	n := len(p.indexes.keys)
-	var small [8]selectorSpan
-	var states []selectorSpan
+	var small [8]int
+	var matches []int
 	if n <= len(small) {
-		states = small[:n]
+		matches = small[:n]
 	} else {
-		states = make([]selectorSpan, n)
+		matches = make([]int, n)
 	}
 	b := e.data
-	var ring []valueSpan
+	var ring []int
 	hold := p.hold
 	length := int64(0)
 	remaining := n
@@ -1785,53 +1809,48 @@ func (e *byteEvaluator) descendSelectArrayIndexes(start, i int, p *segmentPlan, 
 		}
 	}
 	for pos := rawSpace(b, start+1); b[pos] != ']'; length++ {
-		childEnd := rawValueEnd(b, pos)
-		span := valueSpan{pos, childEnd}
 		for k, idx := range p.indexes.keys {
-			if idx >= 0 && idx == length && !states[k].matched {
-				states[k] = selectorSpan{span: span, matched: true}
+			if idx >= 0 && idx == length {
+				matches[k] = pos
 				remaining--
 			}
 		}
 		if hold > 0 {
 			if int64(len(ring)) < hold {
-				ring = append(ring, span)
+				ring = append(ring, pos)
 			} else {
-				ring[length%hold] = span
+				ring[length%hold] = pos
 			}
 		}
 		if hold == 0 && remaining == 0 {
 			break
 		}
-		pos = rawNext(b, childEnd)
+		pos = rawNext(b, e.descValueEnd(pos))
 	}
 	for k, idx := range p.indexes.keys {
-		if idx >= 0 || states[k].matched {
+		if idx >= 0 {
 			continue
 		}
 		at := length + idx
 		if at < 0 {
 			continue
 		}
-		var span valueSpan
 		if int64(len(ring)) < hold {
-			span = ring[at]
+			matches[k] = ring[at]
 		} else {
-			span = ring[at%hold]
+			matches[k] = ring[at%hold]
 		}
-		states[k] = selectorSpan{span: span, matched: true}
 	}
-	for k, idx := range p.indexes.keys {
-		st := &states[k]
-		if !st.matched {
+	for k, child := range matches {
+		if child == 0 {
 			continue
 		}
-		at := idx
-		if at < 0 {
-			at = length + idx
+		idx := p.indexes.keys[k]
+		if idx < 0 {
+			idx += length
 		}
-		cl := e.descendChildElem(ctx, i, int(at))
-		if !e.evalAt(st.span.start, i+1, cl, depth+1, e.at) {
+		cl := e.descendChildElem(ctx, i, int(idx))
+		if !e.evalAt(child, i+1, cl, depth+1, e.at) {
 			return false
 		}
 		if e.draining {

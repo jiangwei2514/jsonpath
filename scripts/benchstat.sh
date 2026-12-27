@@ -45,6 +45,7 @@ extended_patterns=(
     '^BenchmarkRaw$/^(Filter|FilterWide|FilterWhole)$/^.*$'
     '^BenchmarkRaw$/^(Wildcard|Large)$/^(StreamRaw|StreamValues)$'
     '^BenchmarkFilter$'
+    '^BenchmarkByteDescendant$'
     '^BenchmarkScale$/^Huge$/^.*$/^.*$'
     '^BenchmarkScale$/^(Small|Medium|Large)$/^(Projection|Filter|Descendant)$/^ParseJSONAndQuery$'
     '^BenchmarkScale$/^(Small|Medium|Large)$/^(Projection|Filter)$/^RawReader$'

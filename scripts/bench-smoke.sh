@@ -41,6 +41,8 @@ require extended BenchmarkScale/Huge/Projection/Reader
 require extended BenchmarkDatasetParseJSON/unicode_mixed
 require extended BenchmarkDatasetQueryJSON/escape_heavy
 require extended BenchmarkDatasetQueryJSON/wide_sameprefix
+require extended BenchmarkByteDescendant/Object/2048
+require extended BenchmarkByteDescendant/Array/2048
 require full BenchmarkEndToEnd/Project/this/Stream
 require full BenchmarkQueryOnly/Project/this/QueryValues
 

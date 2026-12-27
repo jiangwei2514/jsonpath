@@ -40,6 +40,28 @@ type jsonDecoder struct {
 	// takes precedence, as it does when the fallback path decodes the subtree.
 	checkRange bool
 	rangeErr   bool
+	// indexDepth is nonzero during a validation pass that records large
+	// container ends. Offsets are absolute in data and scoped to that value.
+	indexDepth    int
+	containerEnds map[int]int
+}
+
+// Shallow containers can be rescanned only a bounded number of times. Only
+// index deeper spans, and let short spans use the bounded raw scan rather than
+// growing a table for every object or array in a large document.
+const (
+	containerIndexDepth = 8
+	containerIndexBytes = 128
+)
+
+func (d *jsonDecoder) indexContainer(start, depth int) {
+	if d.indexDepth == 0 || depth < d.indexDepth || d.at-start < containerIndexBytes {
+		return
+	}
+	if d.containerEnds == nil {
+		d.containerEnds = make(map[int]int)
+	}
+	d.containerEnds[start] = d.at
 }
 
 func (d *jsonDecoder) fail(err error) bool {
@@ -158,10 +180,18 @@ func (d *jsonDecoder) skipValue(depth int) bool {
 		}
 		d.at = end
 		return true
-	case '{':
-		return d.skipObject(depth)
-	case '[':
-		return d.skipArray(depth)
+	case '{', '[':
+		start := d.at
+		var ok bool
+		if d.data[start] == '{' {
+			ok = d.skipObject(depth)
+		} else {
+			ok = d.skipArray(depth)
+		}
+		if ok {
+			d.indexContainer(start, depth)
+		}
+		return ok
 	default:
 		start := d.at
 		end, ok := scanJSONNumber(d.data, start)
