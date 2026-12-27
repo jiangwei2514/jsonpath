@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json/jsontext"
 	"errors"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -185,6 +187,51 @@ func TestPathPlanContract(t *testing.T) {
 	}
 }
 
+// TestPathBackendSelection records which specialized executors are planned,
+// including queries whose byte and token capabilities deliberately differ.
+func TestPathBackendSelection(t *testing.T) {
+	for _, tc := range []struct {
+		query      string
+		prefix     int
+		byte       bool
+		descendant bool
+		rootInputs int32
+	}{
+		{`$`, 0, false, false, 0},
+		{`$.items[*].id`, 3, true, false, 0},
+		{`$.items[::-1].id`, 1, false, false, 0},
+		{`$.items[0,*].id`, 1, false, false, 0},
+		{`$.items[-1]..id`, 2, true, true, 0},
+		{`$.items[2147483648]..id`, 2, strconv.IntSize == 64, strconv.IntSize == 64, 0},
+		{`$.items[*]..id`, 2, true, true, 0},
+		{`$.items..id[0]`, 1, true, true, 0},
+		{`$.items..id.id`, 1, true, false, 0},
+		{`$.items..[0]`, 1, true, false, 0},
+		{`$.items..[?@.id]`, 1, false, false, 0},
+		{`$.items[?@.id == $.target].id`, 0, true, false, 1},
+		{`$.items[?@.id >= $.min && @.id < $.max].id`, 0, true, false, 2},
+		{`$.items[?@.id == $.items[0].id].id`, 0, true, false, 0},
+		{`$.items[?@.id == $.target][::-1]`, 0, false, false, 0},
+		{`$..items[?@.id == $.target].id`, 0, true, false, 0},
+		{`$.items[?@ == $].id`, 0, false, false, 0},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			p := MustParse(tc.query).plan
+			prefix := p.streamPrefix()
+			var descendant bool
+			var rootInputs int32
+			if prefix < len(p.segments) {
+				descendant = p.segments[prefix].descendant != nil
+				rootInputs = p.segments[prefix].rootInputs
+			}
+			if prefix != tc.prefix || p.byteEnabled() != tc.byte || descendant != tc.descendant || rootInputs != tc.rootInputs {
+				t.Fatalf("prefix=%d byte=%t descendant=%t root inputs=%d; want %d, %t, %t, %d",
+					prefix, p.byteEnabled(), descendant, rootInputs, tc.prefix, tc.byte, tc.descendant, tc.rootInputs)
+			}
+		})
+	}
+}
+
 // TestExecutionContractMatrix exercises Source × Backend × Output × Terminal.
 // Each public terminal must agree on values, order and paths regardless of which
 // internal backend evaluates the query.
@@ -193,6 +240,9 @@ func TestExecutionContractMatrix(t *testing.T) {
 	queries := []string{
 		`$.items[?@.price < 10].name`,
 		`$..id`,
+		`$..items[*].id`,
+		`$.items[*]..id`,
+		`$..['id','items','id']`,
 		`$.items[-2:].id`,
 		`$.items[1,0].id`,
 		`$.items[?@.x].*`,
@@ -403,4 +453,95 @@ func TestExecutionCompletionPolicy(t *testing.T) {
 			t.Fatalf("One error = %v; skip error must take precedence over cardinality", err)
 		}
 	})
+}
+
+// A byte descendant validates its whole input subtree before yielding. Token
+// sources can produce its ordered matches first, but only Reader.First may
+// ignore malformed input later in the current document.
+func TestDescendantCompletionAtBoundary(t *testing.T) {
+	p := MustParse(`$..id`)
+	const bad = `{"inside":[{"id":"\u0061"}],"id":"\u0062","broken":}`
+	for _, tc := range []struct {
+		name  string
+		src   func() Source
+		all   []string
+		first string
+	}{
+		{"JSON", func() Source { return FromJSON([]byte(bad)) }, nil, ""},
+		{"Reader", func() Source { return FromReader(strings.NewReader(bad)) }, []string{`"\u0062"`, `"\u0061"`}, `"\u0062"`},
+		{"Decoder", func() Source { return FromDecoder(jsontext.NewDecoder(strings.NewReader(bad))) }, []string{`"\u0062"`, `"\u0061"`}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := p.Raw(tc.src()).Collect(); err == nil || got != nil {
+				t.Fatalf("Collect = %q, %v; want nil and an input error", got, err)
+			}
+			var prefix []string
+			var allErr error
+			for raw, err := range p.Raw(tc.src()).All() {
+				if err != nil {
+					allErr = err
+				} else {
+					prefix = append(prefix, string(raw))
+				}
+			}
+			if allErr == nil || !slices.Equal(prefix, tc.all) {
+				t.Fatalf("All = %q, %v; want %q then an input error", prefix, allErr, tc.all)
+			}
+			raw, found, err := p.Raw(tc.src()).First()
+			if tc.first == "" {
+				if err == nil || found || raw != nil {
+					t.Fatalf("First = %s, %t, %v; want an input error", raw, found, err)
+				}
+			} else if err != nil || !found || string(raw) != tc.first {
+				t.Fatalf("First = %s, %t, %v; want %s", raw, found, err, tc.first)
+			}
+		})
+	}
+}
+
+// Stop while a descendant queue or a root filter (including replay) is still
+// active. The shared decoder must leave the next value alone, and text that the
+// caller retains must survive reads on that decoder.
+func TestTokenBoundaryDecoderCompletion(t *testing.T) {
+	for _, tc := range []struct{ name, query, doc, first string }{
+		{"Descendant", `$..id`, `{"inside":[{"id":"\u0061"}],"id":"\u0062","tail":0}`, `"\u0062"`},
+		{"RootFilter/Before", `$.items[?@.n < $.limit].id`, `{"limit":2,"items":[{"id":"\u0061","n":1},{"id":"next","n":0}],"tail":0}`, `"a"`},
+		{"RootFilter/Replay", `$.items[?@.n < $.limit].id`, `{"items":[{"id":"\u0061","n":1},{"id":"next","n":0}],"limit":2,"tail":0}`, `"a"`},
+		{"RootFilter/Missing", `$.items[?!$.limit].id`, `{"items":[{"id":"\u0061"},{"id":"next"}],"tail":0}`, `"a"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := MustParse(tc.query)
+			for _, stop := range []string{"First", "All"} {
+				t.Run(stop, func(t *testing.T) {
+					dec := jsontext.NewDecoder(strings.NewReader(`[` + tc.doc + `,42]`))
+					if _, err := dec.ReadToken(); err != nil {
+						t.Fatal(err)
+					}
+					results := p.Raw(FromDecoder(dec))
+					var retained jsontext.Value
+					if stop == "First" {
+						raw, found, err := results.First()
+						if err != nil || !found {
+							t.Fatalf("First: found=%t, %v", found, err)
+						}
+						retained = raw
+					} else {
+						for raw, err := range results.All() {
+							if err != nil {
+								t.Fatal(err)
+							}
+							retained = bytes.Clone(raw)
+							break
+						}
+					}
+					if next, err := dec.ReadValue(); err != nil || string(next) != `42` {
+						t.Fatalf("next value = %s, %v; want 42", next, err)
+					}
+					if string(retained) != tc.first {
+						t.Fatalf("retained Raw = %s; want %s", retained, tc.first)
+					}
+				})
+			}
+		})
+	}
 }
