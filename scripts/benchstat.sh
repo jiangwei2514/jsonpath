@@ -26,6 +26,8 @@ core_patterns=(
     '^BenchmarkStreamFilter$/^(Projection|Raw)$/^(Reader|JSON)$/^(compiled|generic)$'
     '^BenchmarkStreamModes$/^(Wildcard|Index|Slice|Filter)$/^(Stream|StreamValues)$'
     '^BenchmarkStreamDescendant$/^(Root|PerElement)$/^(Stream|StreamValues)$'
+    '^BenchmarkStreamDescendant$/^Root$/^Raw$'
+    '^BenchmarkStreamRootFilter$/^(Before|After)$'
     '^BenchmarkDataset(ParseJSON|QueryJSON)$/^(long_ascii|pretty_whitespace)$'
     '^BenchmarkScale$/^(Small|Medium|Large)$/^(ParseJSON|Projection|Filter|NegativeSlice|NegativeSliceEnd|Descendant)$/^(Decode|QueryJSON|Reader)$'
 )
@@ -44,8 +46,9 @@ extended_patterns=(
     '^BenchmarkStreamKeys$'
     '^BenchmarkRaw$/^(Filter|FilterWide|FilterWhole)$/^.*$'
     '^BenchmarkRaw$/^(Wildcard|Large)$/^(StreamRaw|StreamValues)$'
-    '^BenchmarkFilter$'
-    '^BenchmarkByteDescendant$'
+    '^Benchmark(Filter|FilterNested|NumberCompare)$'
+    '^BenchmarkStreamRootFilter$/^Full$'
+    '^BenchmarkByte(RootProjection|Descendant)$'
     '^BenchmarkScale$/^Huge$/^.*$/^.*$'
     '^BenchmarkScale$/^(Small|Medium|Large)$/^(Projection|Filter|Descendant)$/^ParseJSONAndQuery$'
     '^BenchmarkScale$/^(Small|Medium|Large)$/^(Projection|Filter)$/^RawReader$'
@@ -131,17 +134,22 @@ compare)
         -v time_limit="$time_limit" -v bytes_limit="$bytes_limit" -v allocs_limit="$allocs_limit" '
         $1 == "" { metric = $2; next }
         $1 == "geomean" { next }
-        $6 ~ /^\+[0-9.]+%$/ && $7 ~ /^p=/ {
-            delta = $6
-            sub(/^\+/, "", delta)
-            sub(/%$/, "", delta)
+        $7 ~ /^p=/ {
             limit = -1
             if (metric == "sec/op") { limit = time_limit }
             if (metric == "B/op") { limit = bytes_limit }
             if (metric == "allocs/op") { limit = allocs_limit }
-            if (limit >= 0 && delta + 0 > limit + 0) {
-                printf "significant regression: %s %s: +%s%% (limit %s%%, %s)\n", $1, metric, delta, limit, $7 > "/dev/stderr"
+            if (limit < 0) { next }
+            # benchstat uses "?" when a significant change starts at zero.
+            if ($6 == "?" && $2 == "0" && $4 + 0 > 0) {
+                printf "significant regression: %s %s: 0 -> %s (no finite percentage, %s)\n", $1, metric, $4, $7 > "/dev/stderr"
                 failed = 1
+            } else if ($6 ~ /^\+[0-9.]+%$/) {
+                delta = substr($6, 2, length($6) - 2)
+                if (delta + 0 > limit + 0) {
+                    printf "significant regression: %s %s: +%s%% (limit %s%%, %s)\n", $1, metric, delta, limit, $7 > "/dev/stderr"
+                    failed = 1
+                }
             }
         }
         END { exit failed ? 1 : 0 }
