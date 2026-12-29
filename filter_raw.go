@@ -66,7 +66,9 @@ type filterScan struct {
 	spans  []valueSpan
 	states []rawState
 	result valueSpan
-	err    error
+	// Keep this a flag: returning an error field from the scan makes the
+	// compiler treat its decoder pointer as escaping through that error.
+	tooLong bool
 }
 
 func (s *filterScan) record(raw []byte, node int32, start, end int) {
@@ -79,12 +81,12 @@ func (s *filterScan) record(raw []byte, node int32, start, end int) {
 		switch raw[start] {
 		case '"':
 			if !fitsLen(len(s.d.unquote(raw[start:end], true))) {
-				s.err = errValueTooLong
+				s.tooLong = true
 				return
 			}
 		case '{', '[':
 		default:
-			s.err = errValueTooLong
+			s.tooLong = true
 			return
 		}
 	}
@@ -175,8 +177,8 @@ func (s *filterScan) testObject(raw []byte, pred *streamPredicate, all bool) (bo
 		}
 		if s.first(0, child) {
 			s.member(raw, child, start, i)
-			if s.err != nil {
-				return false, s.err
+			if s.tooLong {
+				return false, errValueTooLong
 			}
 		}
 	}

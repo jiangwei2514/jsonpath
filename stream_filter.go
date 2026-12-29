@@ -214,8 +214,8 @@ func (s *streamer) filteredTailRaw(p *segmentPlan) (*Value, error) {
 			continue
 		}
 		scan.member(raw, child, 0, len(raw))
-		if scan.err != nil {
-			return nil, scan.err
+		if scan.tooLong {
+			return nil, errValueTooLong
 		}
 		if sp := scan.result; sp.end != 0 {
 			s.rawResult = append(s.rawResult, raw[sp.start:sp.end]...)
