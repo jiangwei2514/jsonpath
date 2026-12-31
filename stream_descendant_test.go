@@ -276,9 +276,16 @@ func TestReaderDescendantPlans(t *testing.T) {
 		p := MustParse(tc.query)
 		var plan *descendantPlan
 		if i := p.plan.streamPrefix(); i < len(p.plan.segments) {
-			plan = p.plan.segments[i].descendant
+			boundary := &p.plan.segments[i]
+			plan = boundary.descendant
+			if boundary.descNameOnly {
+				if plan != nil || !tc.ok || tc.kind != descName || tc.tail != 0 {
+					t.Fatalf("%s: unexpected terminal-name-only plan", tc.query)
+				}
+				continue
+			}
 		}
-		if (plan != nil) != tc.ok || (plan != nil && (plan.kind != tc.kind || len(plan.tail) != tc.tail)) {
+		if (plan != nil) != tc.ok || (plan != nil && (plan.kind == descName || plan.kind != tc.kind || len(plan.tail) != tc.tail)) {
 			t.Fatalf("%s: plan = %+v; want ok=%v kind=%v tail=%d", tc.query, plan, tc.ok, tc.kind, tc.tail)
 		}
 	}

@@ -397,6 +397,9 @@ func (s *streamer) value(i int, loc *location) bool {
 			if boundary.rootInputs > 0 {
 				return s.rootFilter(loc)
 			}
+			if boundary.descNameOnly {
+				return s.descendTokens(i, loc, descendantPlan{kind: descName, name: boundary.names.keys[0]})
+			}
 			if boundary.descendant != nil {
 				return s.descendTokens(i, loc, *boundary.descendant)
 			}

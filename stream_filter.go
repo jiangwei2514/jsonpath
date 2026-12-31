@@ -179,11 +179,17 @@ func (s *streamer) filterScan(fp *filterPlan) filterScan {
 // its whole parent, and don't materialize even a composite result on a miss.
 func (s *streamer) filteredTailRaw(p *segmentPlan) (*Value, error) {
 	fp := p.fp
-	if cap(s.rawStates) < fp.leaves {
-		s.rawStates = make([]rawState, fp.leaves)
+	var small [4]rawState
+	var states []rawState
+	if fp.leaves <= len(small) {
+		states = small[:fp.leaves]
+	} else {
+		if cap(s.rawStates) < fp.leaves {
+			s.rawStates = make([]rawState, fp.leaves)
+		}
+		states = s.rawStates[:fp.leaves]
+		clear(states)
 	}
-	states := s.rawStates[:fp.leaves]
-	clear(states)
 	scan := filterScan{plan: fp, d: &s.vd, states: states}
 	s.vd.projSeen = s.vd.projSeen[:0]
 	s.rawResult = s.rawResult[:0]
