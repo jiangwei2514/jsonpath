@@ -839,6 +839,12 @@ func integerMagnitude(s string, limit uint64) (uint64, bool) {
 	for i := range len(s) {
 		d := uint64(s[i] - '0')
 		if d > 9 || u > cutoff || (u == cutoff && d > remainder) {
+			// Overflow on the last digit is final. Otherwise an exponent
+			// may bring the value back into range; let decimalMagnitude
+			// find it without first scanning the suffix here.
+			if i == len(s)-1 && d <= 9 {
+				return 0, false
+			}
 			return decimalMagnitude(s, limit)
 		}
 		u = u*10 + d

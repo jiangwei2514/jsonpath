@@ -13,6 +13,8 @@ import (
 func TestReaderDescendantOrder(t *testing.T) {
 	for _, tc := range []struct{ query, doc string }{
 		{`$..id`, `{"a":{"b":{"id":1},"id":2},"c":[{"id":3}],"id":{"id":4},"d":{"id":5}}`},
+		// Reuse the same walker for blocked and unblocked containers.
+		{`$..id`, `[{"child":{"id":{"id":1}},"id":{"id":2}},{"id":{"id":3},"child":{"id":{"id":4}}}]`},
 		{`$..name`, `[{"a":{"name":1},"name":[{"name":2}]},{"na\u006de":3}]`},
 		{`$..price`, `{"one":[{"price":0},{"price":false}],"two":{"price":null}}`},
 		{`$.items..id`, `{"id":0,"items":[{"id":"a"},[{},1,{"id":2}]]}`},

@@ -252,6 +252,43 @@ func BenchmarkFilterExpr(b *testing.B) {
 	}
 }
 
+// BenchmarkNumberFilter varies the hit rate without varying the input or
+// retaining the results. Each hundred elements contains a single 1.
+func BenchmarkNumberFilter(b *testing.B) {
+	values := make([]*Value, 20000)
+	for i := range values {
+		values[i] = Int(0)
+		if i%100 == 0 {
+			values[i] = Int(1)
+		}
+	}
+	src := FromValue(Array(values...))
+	for _, tc := range []struct {
+		name, query string
+		want        int
+	}{
+		{"EqSparse", `$[?@ == 1]`, 200},
+		{"EqDense", `$[?@ == 0]`, 19800},
+		{"NeSparse", `$[?@ != 0]`, 200},
+		{"NeDense", `$[?@ != 1]`, 19800},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			p := MustParse(tc.query)
+			if got, err := p.Values(src).Collect(); err != nil || len(got) != tc.want {
+				b.Fatalf("got %d matches, %v; want %d", len(got), err, tc.want)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, err := range p.Values(src).All() {
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkStoreFilter measures Query with a filter on the small document of
 // RFC 9535 Section 1.5, where the fixed cost of a query dominates: the
 // locations of the leading name segments are built by the parser (see
@@ -374,6 +411,8 @@ func BenchmarkAsNumber(b *testing.B) {
 		{"SmallInt", `42`},
 		{"MaxInt64", `9223372036854775807`},
 		{"MinInt64Overflow", `-9223372036854775809`},
+		{"LongOverflow", strings.Repeat("9", 300)},
+		{"ScaledInteger", "1" + strings.Repeat("0", 10000) + "e-10000"},
 		{"MaxUint64", `18446744073709551615`},
 		{"DecimalInteger", `9007199254740993.0`},
 		{"ExponentInteger", `9.007199254740993e15`},

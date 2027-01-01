@@ -10,10 +10,12 @@ import (
 	"iter"
 	"math/rand/v2"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"unsafe"
 )
 
 func collect(t *testing.T, seq func(func(Node, error) bool)) ([]Node, error) {
@@ -2615,6 +2617,53 @@ func BenchmarkStreamName(b *testing.B) {
 						b.Fatal(err)
 					}
 				}
+			}
+		})
+	}
+}
+
+// Go 1.27 on amd64 adds an 8-byte malloc header to a pointer-containing
+// object this large. Guard both the token-only and tree fallback allocations.
+func TestStreamerSizeClass(t *testing.T) {
+	if runtime.GOARCH != "amd64" || runtime.Compiler != "gc" {
+		t.Skip("size budget is specific to gc on amd64")
+	}
+	const header = 8
+	if n := unsafe.Sizeof(streamer{}); n+header > 1792 {
+		t.Fatalf("streamer is %d bytes plus header, exceeding the 1792-byte class", n)
+	}
+	if n := unsafe.Sizeof(streamerWithWalker{}); n+header > 2304 {
+		t.Fatalf("streamer with walker is %d bytes plus header, exceeding the 2304-byte class", n)
+	}
+}
+
+// BenchmarkStreamEmit isolates per-match overhead for direct results and for
+// a non-streamable tail that needs a walker for every element.
+func BenchmarkStreamEmit(b *testing.B) {
+	const count = 20000
+	for _, tc := range []struct{ name, elem, query string }{
+		{"Direct", `null`, `$[*]`},
+		{"Reverse", `[null]`, `$[*][::-1]`},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			data := []byte("[" + strings.Repeat(tc.elem+",", count-1) + tc.elem + "]")
+			p := MustParse(tc.query)
+			run := func() int {
+				n := 0
+				for _, err := range p.Values(FromReader(bytes.NewReader(data))).All() {
+					if err != nil {
+						b.Fatal(err)
+					}
+					n++
+				}
+				return n
+			}
+			if n := run(); n != count {
+				b.Fatalf("got %d matches, want %d", n, count)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				run()
 			}
 		})
 	}

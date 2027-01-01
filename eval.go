@@ -824,10 +824,18 @@ func (e compareExpr) test(root, cur *Value) bool {
 // operand is a missing value, which only compares equal to a nil one.
 func compare(op cmpOp, l, r *Value) bool {
 	switch op {
-	case opEq:
-		return l.Equal(r)
-	case opNe:
-		return !l.Equal(r)
+	case opEq, opNe:
+		// Avoid the recursive Equal dispatch for numeric filters.
+		var equal bool
+		if l != nil && r != nil && l.kind == jsontext.KindNumber && r.kind == jsontext.KindNumber {
+			if shortNumbers(l, r) && l.num() != r.num() {
+				return op == opNe
+			}
+			equal = compareNumberText(l.str(), r.str()) == 0
+		} else {
+			equal = l.Equal(r)
+		}
+		return equal == (op == opEq)
 	case opLt:
 		return less(l, r)
 	case opLe:
