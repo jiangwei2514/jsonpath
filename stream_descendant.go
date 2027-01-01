@@ -257,11 +257,13 @@ func (stack descendantStack) walk(s *streamer, i, dest int, v *Value, loc *locat
 	if dest == 0 {
 		return s.emit(v, loc, i)
 	}
-	w := walker{segs: s.segs, lazy: true, frames: s.rest.frames, locs: s.rest.locs,
-		yield: func(n Node) bool { return stack.send(s, dest, n) }}
+	// The walk is synchronous: the stack cannot grow or resolve dest
+	// until all results from this container have been queued.
+	w := s.tailWalker()
+	s.rest.pending = &stack[dest].pending
 	w.start(loc)
 	ok := w.walk(i, v)
-	s.rest.frames, s.rest.locs = w.frames, w.locs
+	s.rest.pending = nil
 	return ok
 }
 

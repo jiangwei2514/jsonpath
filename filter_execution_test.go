@@ -375,6 +375,43 @@ func TestFilterRawReaderErrors(t *testing.T) {
 	}
 }
 
+func TestFilterRawValueTooLong(t *testing.T) {
+	defer func(old uint64) { maxValueLen = old }(maxValueLen)
+	maxValueLen = 3
+
+	for _, tc := range []struct {
+		name, doc, query string
+	}{
+		{"string", `[{"s":"abcd"}]`, `$[?@.s == 'x']`},
+		{"number", `[{"n":1234}]`, `$[?@.n == 1]`},
+		{"tail", `{"items":[{"ok":1,"id":"abcd"}]}`, `$.items[?@.ok == 1].id`},
+	} {
+		p := MustParse(tc.query)
+		for _, src := range []struct {
+			name string
+			make func() Source
+		}{
+			{"Reader", func() Source { return FromReader(strings.NewReader(tc.doc)) }},
+			{"Decoder", func() Source { return FromDecoder(jsontext.NewDecoder(strings.NewReader(tc.doc))) }},
+		} {
+			if _, err := p.Raw(src.make()).Collect(); !errors.Is(err, errValueTooLong) {
+				t.Errorf("%s/%s Raw: error = %v, want errValueTooLong", tc.name, src.name, err)
+			}
+			if _, err := p.Values(src.make()).Collect(); !errors.Is(err, errValueTooLong) {
+				t.Errorf("%s/%s Values: error = %v, want errValueTooLong", tc.name, src.name, err)
+			}
+		}
+	}
+
+	// An escaped string whose decoded text fits is accepted even when the raw
+	// text exceeds the limit.
+	const doc = `[{"s":"a\u0062c"}]`
+	got, err := MustParse(`$[?@.s == 'abc']`).Raw(FromReader(strings.NewReader(doc))).Collect()
+	if err != nil || len(got) != 1 || string(got[0]) != `{"s":"a\u0062c"}` {
+		t.Errorf("escaped Raw = %q, %v", got, err)
+	}
+}
+
 func TestFilterRawProjectionAllocs(t *testing.T) {
 	const count = 2000
 	var b strings.Builder

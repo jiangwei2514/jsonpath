@@ -221,7 +221,7 @@ func TestPathBackendSelection(t *testing.T) {
 				var descendant bool
 				var rootInputs int32
 				if prefix < len(p.segments) {
-					descendant = p.segments[prefix].descendant != nil
+					descendant = p.segments[prefix].descNameOnly || p.segments[prefix].descendant != nil
 					rootInputs = p.segments[prefix].rootInputs
 				}
 				if prefix != tc.prefix || p.byteEnabled() != wantByte || descendant != tc.descendant || rootInputs != tc.rootInputs {

@@ -220,9 +220,6 @@ func (q *query) countNodes(root, cur *Value) int {
 type walker struct {
 	root *Value // used by absolute queries inside filters
 	segs []*segment
-	// track is how the locations of the nodes are built, as set by start. It
-	// is trackNone, the zero value, unless Path.Nodes requested locations.
-	track trackMode
 	// cur is the location of the node being visited when track is
 	// trackEager: the locations are created as the nodes are visited, which
 	// is what a query without a descendant segment wants, since every node it
@@ -233,26 +230,29 @@ type walker struct {
 	// calls to start, so that a walker that is started once per streamed
 	// value does not allocate a stack each time.
 	frames []frame
-	// lazy reports that the locations are created when a node is emitted
-	// instead of when it is visited. It is set for a query with a descendant
-	// segment, which visits far more nodes than it selects. Since it is set
-	// exactly when the query has a descendant segment, a tracked walk that
-	// reaches segment.descend is always in trackLazy mode.
-	lazy bool
 	// locs allocates the locations of the nodes.
 	locs locArena
-	// yield receives the result nodes and returns false to stop. If yield is
-	// nil, the result nodes are collected according to mode.
+	// stream receives continuation results without allocating a bound method.
+	stream *streamer
+	// yield receives the result nodes for FromValue iteration.
 	yield func(Node) bool
 	out   sliceBuilder[Node]
 	vals  sliceBuilder[*Value]
-	limit int // stop after this many results (0 means no limit)
-	mode  walkMode
-	found bool   // a result node was reached (stopAtFirst)
+	limit int    // stop after this many results (0 means no limit)
 	count int    // number of result nodes (countOnly, firstValues, firstNodes)
 	first *Value // value of the first result node (firstValues, firstNodes)
 	// firstLoc is the location of the first result node (firstNodes).
 	firstLoc *location
+
+	// Pack these together to keep a standalone continuation in its size class.
+	mode  walkMode
+	found bool // a result node was reached (stopAtFirst)
+	// track is set by start and is trackNone unless locations are requested.
+	track trackMode
+	// lazy defers building locations until emission for descendant queries,
+	// which can visit many more nodes than they select. A tracked walk that
+	// reaches segment.descend is always in trackLazy mode.
+	lazy bool
 }
 
 // frame is one step of the path of the node being visited: the name of the
@@ -369,6 +369,7 @@ const (
 	countOnly                         // count the nodes
 	firstValues                       // keep the first value, count up to limit
 	firstNodes                        // keep the first value and location, count up to limit
+	streamNodes                       // emit to a stream or its blocked descendant queue
 )
 
 // walk visits v, the node at the top of the frame stack, through segments i,
@@ -406,6 +407,14 @@ func (w *walker) walk(i int, v *Value) bool {
 		}
 		w.count++
 		return w.count < w.limit
+	case streamNodes:
+		n := Node{Value: v, loc: w.loc()}
+		s := w.stream
+		if q := s.rest.pending; q != nil {
+			q.add(n)
+			return true
+		}
+		return s.yieldNode(n)
 	}
 	w.out.add(Node{Value: v, loc: w.loc()})
 	return w.limit == 0 || w.out.len() < w.limit
@@ -824,10 +833,18 @@ func (e compareExpr) test(root, cur *Value) bool {
 // operand is a missing value, which only compares equal to a nil one.
 func compare(op cmpOp, l, r *Value) bool {
 	switch op {
-	case opEq:
-		return l.Equal(r)
-	case opNe:
-		return !l.Equal(r)
+	case opEq, opNe:
+		// Avoid the recursive Equal dispatch for numeric filters.
+		var equal bool
+		if l != nil && r != nil && l.kind == jsontext.KindNumber && r.kind == jsontext.KindNumber {
+			if shortNumbers(l, r) && l.num() != r.num() {
+				return op == opNe
+			}
+			equal = compareNumberText(l.str(), r.str()) == 0
+		} else {
+			equal = l.Equal(r)
+		}
+		return equal == (op == opEq)
 	case opLt:
 		return less(l, r)
 	case opLe:

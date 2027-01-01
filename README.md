@@ -22,7 +22,7 @@ A **high-performance, low-memory** [RFC 9535](https://www.rfc-editor.org/rfc/rfc
 
 ## Installation
 
-Requires Go 1.27+ (`encoding/json/jsontext` and `encoding/json/v2` are in the standard library).
+Requires Go 1.27+ (`encoding/json/jsontext` and `encoding/json/v2` are in the standard library). Use the latest patch release of your Go version to pick up standard-library security fixes.
 
 ```bash
 go get github.com/jiangwei2514/jsonpath
@@ -194,7 +194,7 @@ Streaming is an optimization, not a constant-memory guarantee — memory depends
 
 For `$.items[?@.price < $.config.limit].name`, the byte evaluator validates the entire document (including number ranges) before yielding results. It retains `config.limit` even if it comes after `items`, then revisits the input to test one item at a time. Each root reference must start with a child name or a union of names. More complex steps can require decoding the referenced subtree. References such as `$`, `$[0]`, and `$..limit` still require the full document.
 
-For `FromReader` and `FromDecoder`, the filter must immediately follow a single named root member, and all root references must start at other members. In the example above, if `config` comes first, the filter tests each item as it arrives. If `items` comes first, the evaluator buffers its entire JSON text until `config` arrives or the root object ends, then replays it. This avoids building a tree for `items`, but the buffer grows with its size. Unrelated fields are skipped.
+For `FromReader` and `FromDecoder`, the filter must immediately follow a single named root member, and all root references must start at other members. In the example above, if `config` comes first, the filter tests each item as it arrives. If `items` comes first, the evaluator buffers its entire JSON text until `config` arrives or the root object ends, then replays it. This avoids building a tree for `items`, but the buffer grows with its size. If you control the producer, put small dependency fields such as `config` before large targets such as `items`. Unrelated fields are skipped.
 
 For `$.items[?@.price < 100 && @.meta.stock > 0].meta.name`, the filter scans each object for `price`, `meta.stock`, and `meta.name`. It checks number ranges throughout `price` and `meta`, but only decodes `meta.name` as a result if the object passes. Readers may buffer the selected member text until the predicate is resolved. A filter returning the whole object as a `Value` decodes it once instead.
 
@@ -235,16 +235,16 @@ From `[]byte` to results, including decoding. Each cell is time / allocated byte
 <!-- BEGIN BENCHMARK END-TO-END -->
 | Implementation | Projection | Filter | Single | Descendant |
 | --- | --- | --- | --- | --- |
-| This library `p.Raw(FromJSON(data)).All()` | 3.71 ms / 272 B | 5.68 ms / 10.39 KiB | 3.19 ms / 272 B | 12.83 ms / 1.52 MiB |
-| This library `p.Values(FromJSON(data)).All()` | 4.50 ms / 628.16 KiB | 5.68 ms / 8.83 KiB | 3.21 ms / 384 B | 11.37 ms / 1.21 MiB |
-| This library `p.Values(FromJSON(data)).Collect()` | 4.65 ms / 952.78 KiB | 5.65 ms / 13.09 KiB | 3.22 ms / 280 B | 11.87 ms / 1.84 MiB |
-| This library `p.Values(FromReader(r)).All()` | 8.76 ms / 636.01 KiB | 9.35 ms / 25.61 KiB | 5.84 ms / 11.04 KiB | 21.68 ms / 8.83 MiB |
-| This library `p.Raw(FromReader(r)).All()` | 7.54 ms / 11.03 KiB | 9.42 ms / 25.64 KiB | 5.84 ms / 11.03 KiB | 21.85 ms / 8.83 MiB |
-| This library `ParseJSON` + `p.Values(FromValue(v)).Collect()` | 12.31 ms / 9.13 MiB | 12.14 ms / 8.82 MiB | 11.84 ms / 8.82 MiB | 13.74 ms / 9.45 MiB |
-| ojg | 22.05 ms / 21.61 MiB | 21.79 ms / 18.75 MiB | 20.15 ms / 18.32 MiB | 31.15 ms / 26.22 MiB |
-| theory | 61.76 ms / 23.76 MiB | 62.83 ms / 23.45 MiB | 61.02 ms / 22.21 MiB | 75.21 ms / 31.13 MiB |
-| AsaiYusuke | 61.57 ms / 24.03 MiB | 61.16 ms / 22.54 MiB | 61.14 ms / 22.21 MiB | 67.16 ms / 25.41 MiB |
-| PaesslerAG | 65.46 ms / 25.39 MiB | 65.64 ms / 24.32 MiB | 60.75 ms / 22.21 MiB | 167.05 ms / 104.23 MiB |
+| This library `p.Raw(FromJSON(data)).All()` | 3.70 ms / 272 B | 5.76 ms / 9.24 KiB | 3.06 ms / 272 B | 12.60 ms / 1.52 MiB |
+| This library `p.Values(FromJSON(data)).All()` | 4.46 ms / 628.16 KiB | 5.71 ms / 7.68 KiB | 3.06 ms / 384 B | 11.13 ms / 1.21 MiB |
+| This library `p.Values(FromJSON(data)).Collect()` | 4.68 ms / 952.78 KiB | 5.72 ms / 11.94 KiB | 3.07 ms / 280 B | 11.56 ms / 1.84 MiB |
+| This library `p.Values(FromReader(r)).All()` | 9.13 ms / 636.26 KiB | 9.29 ms / 18.67 KiB | 5.78 ms / 11.29 KiB | 15.45 ms / 1.94 MiB |
+| This library `p.Raw(FromReader(r)).All()` | 7.49 ms / 11.28 KiB | 9.31 ms / 18.70 KiB | 5.80 ms / 11.28 KiB | 13.02 ms / 240.60 KiB |
+| This library `ParseJSON` + `p.Values(FromValue(v)).Collect()` | 12.39 ms / 9.13 MiB | 12.33 ms / 8.82 MiB | 11.86 ms / 8.82 MiB | 14.17 ms / 9.45 MiB |
+| ojg | 22.25 ms / 21.63 MiB | 22.36 ms / 18.85 MiB | 19.88 ms / 18.32 MiB | 31.06 ms / 26.31 MiB |
+| theory | 64.07 ms / 23.76 MiB | 65.03 ms / 23.45 MiB | 61.71 ms / 22.21 MiB | 74.65 ms / 31.13 MiB |
+| AsaiYusuke | 62.78 ms / 24.03 MiB | 62.76 ms / 22.54 MiB | 61.80 ms / 22.21 MiB | 67.02 ms / 25.31 MiB |
+| PaesslerAG | 66.51 ms / 25.39 MiB | 67.06 ms / 24.32 MiB | 62.19 ms / 22.21 MiB | 166.40 ms / 104.23 MiB |
 <!-- END BENCHMARK END-TO-END -->
 
 <details>
@@ -257,21 +257,21 @@ Decoding excluded. Each cell is time / allocation count (`allocs/op`). PaesslerA
 <!-- BEGIN BENCHMARK QUERY-ONLY -->
 | Implementation | Projection | Filter | Single | Descendant |
 | --- | --- | --- | --- | --- |
-| This library `p.Values(FromValue(v)).Collect()` | 487.85 µs / 20 | 414.22 µs / 9 | 26.07 ns / 1 | 2.47 ms / 26 |
-| This library `p.Nodes(FromValue(v)).Collect()` | 1.09 ms / 108 | 430.68 µs / 19 | 33.19 ns / 1 | 5.63 ms / 193 |
-| AsaiYusuke | 531.16 µs / 1 | 798.37 µs / 2 | 54.41 ns / 1 | 5.10 ms / 1 |
-| ojg | 1.56 ms / 36 | 1.41 ms / 20421 | 373.55 ns / 2 | 9.87 ms / 120047 |
-| theory | 1.53 ms / 40009 | 1.83 ms / 60410 | 97.13 ns / 4 | 13.88 ms / 280015 |
-| PaesslerAG | 4.45 ms / 99952 | 4.48 ms / 80766 | 1.09 µs / 18 | 107.22 ms / 2999901.5 |
+| This library `p.Values(FromValue(v)).Collect()` | 495.49 µs / 20 | 454.46 µs / 9 | 28.13 ns / 1 | 2.74 ms / 26 |
+| This library `p.Nodes(FromValue(v)).Collect()` | 1.12 ms / 108 | 458.59 µs / 19 | 31.89 ns / 1 | 5.74 ms / 193 |
+| AsaiYusuke | 579.27 µs / 1 | 893.65 µs / 2 | 55.64 ns / 1 | 4.92 ms / 1 |
+| ojg | 1.65 ms / 36 | 1.54 ms / 20421 | 372.15 ns / 2 | 9.82 ms / 120047 |
+| theory | 1.67 ms / 40009 | 1.97 ms / 60410 | 94.16 ns / 4 | 14.11 ms / 280015 |
+| PaesslerAG | 5.30 ms / 99952 | 5.12 ms / 80766 | 1.11 µs / 18 | 104.56 ms / 2999897 |
 <!-- END BENCHMARK QUERY-ONLY -->
 
 ### Environment
 
 <!-- BEGIN BENCHMARK METADATA -->
-Measured on **2026-12-23** using revision `b9d0c36`:
+Measured on **2026-12-29** using revision `6b4898b` with uncommitted working-tree changes:
 
-- **Environment**: Intel(R) Core(TM) i5-10400F CPU @ 2.90GHz, go1.27.4, linux/amd64, `GOMAXPROCS=12`.
-- **Method**: 64 cases run serially with `-benchtime=1s -count=8`; each metric is the median of 8 samples. Time spread `(max - min) / median` was 0.9%–11.6%; small differences are not reliable rankings.
+- **Environment**: Intel(R) Core(TM) i5-10400F CPU @ 2.90GHz, go1.27.5, linux/amd64, `GOMAXPROCS=12`.
+- **Method**: 64 cases run serially with `-benchtime=150ms -count=8`; each metric is the median of 8 samples. Time spread `(max - min) / median` was 0.9%–30.7%; small differences are not reliable rankings.
 <!-- END BENCHMARK METADATA -->
 
 <!-- BEGIN BENCHMARK VERSIONS -->
@@ -339,8 +339,8 @@ Performance benchmarks are split into tiers so pull requests stay fast while wid
 
 | Tier | When | Coverage |
 | --- | --- | --- |
-| Core | Every pull request | Parsing, decodes, common projections, filters, negative windows, `BenchmarkStreamFilter`, `BenchmarkStreamModes`, `BenchmarkStreamDescendant`, `BenchmarkDataset*` and Small/Medium/Large scale cases |
-| Extended | Weekly schedule | Core plus wide objects, Unicode, escape-heavy data, window edge cases and the Huge scale |
+| Core | Every pull request | Parsing, decoding, common projections, filters (including root dependencies before and after the target), negative windows, representative descendants (including reader `Raw`), datasets and Small/Medium/Large scale cases |
+| Extended | Weekly schedule | Core plus wide objects, Unicode, escape-heavy data, window edge cases, byte root projection, nested filters, exact number comparisons, the forced whole-document root-filter control and the Huge scale |
 | Full | Before a release (manual dispatch) | Every root benchmark, the competitor `benchmarks` module and the peak-memory profile |
 
 ```bash
@@ -354,6 +354,8 @@ scripts/benchstat.sh compare /tmp/jsonpath-old.txt /tmp/jsonpath-new.txt
 ```
 
 The comparison uses benchstat significance testing and fails on time regressions over 20%, allocation-size regressions over 10%, or any allocation-count regression. Set `BENCHTIME`, `COUNT` and the `BENCH_MAX_*_REGRESSION` variables to adjust the run. Pull requests run the Core comparison against the base revision with a 25% time threshold for CI noise; scheduled Extended runs and manual Full runs live in `.github/workflows/benchmarks.yml`.
+
+Before tagging a release, dispatch **Benchmark tiers** on the release candidate with `tier=full` and set `base_ref` to the previous release tag (for v0.3.0, `v0.2.0`), rather than comparing against the default `HEAD~1`. Review the benchmark and peak-memory artifacts along with CI and CTS. Cases not present in the previous release are new baselines, not measured speedups.
 
 ## References
 

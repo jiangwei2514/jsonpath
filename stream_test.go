@@ -10,10 +10,12 @@ import (
 	"iter"
 	"math/rand/v2"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"unsafe"
 )
 
 func collect(t *testing.T, seq func(func(Node, error) bool)) ([]Node, error) {
@@ -2615,6 +2617,81 @@ func BenchmarkStreamName(b *testing.B) {
 						b.Fatal(err)
 					}
 				}
+			}
+		})
+	}
+}
+
+// The Reader can continue in memory after taking a value out of a negative
+// window even when every segment has a token plan. The first such value
+// should allocate at most the walker, not a separate result callback.
+func TestStreamTailWalkerAllocs(t *testing.T) {
+	p := MustParse(`$[-1].id`)
+	v := mustParseJSON(t, []byte(`{"id":42}`))
+	want := v.Get("id")
+	var got *Value
+	s := p.newStreamer(nil, nil, func(v *Value, _ error) bool {
+		got = v
+		return true
+	})
+	allocs := testing.AllocsPerRun(10, func() {
+		s.rest.w = nil
+		got = nil
+		s.emit(v, nil, 1)
+	})
+	if got != want {
+		t.Fatalf("tail result = %v, want %v", got, want)
+	}
+	if allocs > 1 {
+		t.Fatalf("first in-memory continuation allocated %g times, want at most 1", allocs)
+	}
+}
+
+// Go 1.27 on amd64 adds an 8-byte malloc header to a pointer-containing
+// object this large. Guard the token-only and both tree fallback allocations.
+func TestStreamerSizeClass(t *testing.T) {
+	if runtime.GOARCH != "amd64" || runtime.Compiler != "gc" {
+		t.Skip("size budget is specific to gc on amd64")
+	}
+	const header = 8
+	if n := unsafe.Sizeof(streamer{}); n+header > 1792 {
+		t.Fatalf("streamer is %d bytes plus header, exceeding the 1792-byte class", n)
+	}
+	if n := unsafe.Sizeof(streamerWithWalker{}); n+header > 2304 {
+		t.Fatalf("streamer with walker is %d bytes plus header, exceeding the 2304-byte class", n)
+	}
+	if n := unsafe.Sizeof(walker{}); n+header > 576 {
+		t.Fatalf("standalone walker is %d bytes plus header, exceeding the 576-byte class", n)
+	}
+}
+
+// BenchmarkStreamEmit isolates per-match overhead for direct results and for
+// a non-streamable tail that needs a walker for every element.
+func BenchmarkStreamEmit(b *testing.B) {
+	const count = 20000
+	for _, tc := range []struct{ name, elem, query string }{
+		{"Direct", `null`, `$[*]`},
+		{"Reverse", `[null]`, `$[*][::-1]`},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			data := []byte("[" + strings.Repeat(tc.elem+",", count-1) + tc.elem + "]")
+			p := MustParse(tc.query)
+			run := func() int {
+				n := 0
+				for _, err := range p.Values(FromReader(bytes.NewReader(data))).All() {
+					if err != nil {
+						b.Fatal(err)
+					}
+					n++
+				}
+				return n
+			}
+			if n := run(); n != count {
+				b.Fatalf("got %d matches, want %d", n, count)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				run()
 			}
 		})
 	}

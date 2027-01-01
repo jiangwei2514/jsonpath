@@ -5,13 +5,17 @@ import (
 	"strings"
 )
 
-// compareNumbers compares the decimal values of two JSON numbers. For ordinary
-// literals, rounding to float64 is monotone: unequal floats settle the order,
-// but ties (including underflow) need the original text. Compare long literals
-// directly so that even extreme mantissa/exponent cancellation never depends
-// on the float parser's internal precision or exponent bounds.
+// shortNumbers reports when float64 rounding is monotone and unequal floats
+// settle the comparison. Ties (including underflow) need the original text.
+// Compare long literals directly so even extreme mantissa/exponent cancellation
+// never depends on the float parser's internal precision or exponent bounds.
+func shortNumbers(a, b *Value) bool {
+	return a.l <= 64 && b.l <= 64
+}
+
+// compareNumbers compares the decimal values of two JSON numbers.
 func compareNumbers(a, b *Value) int {
-	if a.l <= 64 && b.l <= 64 {
+	if shortNumbers(a, b) {
 		if a.num() < b.num() {
 			return -1
 		}
@@ -19,7 +23,10 @@ func compareNumbers(a, b *Value) int {
 			return 1
 		}
 	}
-	x, y := a.str(), b.str()
+	return compareNumberText(a.str(), b.str())
+}
+
+func compareNumberText(x, y string) int {
 	if x == y {
 		return 0
 	}

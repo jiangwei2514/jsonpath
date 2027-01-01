@@ -97,18 +97,25 @@
 //     trailing elements of the array that they can reach
 //   - a filter keeps each candidate while it is tested
 //
-// Some segments, such as descendant segments and slices with a negative step,
-// are evaluated in memory, together with the segments after them, on the
-// value they apply to. For filters referring to the root ($), [FromJSON] with
-// default options can retain just the referenced fields when each reference
-// starts with a child name and the query supports byte evaluation. [FromReader]
-// and [FromDecoder] also support sibling references for a named filter target,
-// buffering that target only when it appears before the referenced fields.
-// Otherwise the whole document is decoded. Selecting $ with Nodes or Values requires the whole decoded
-// value; Raw can return the whole input text without decoding a Value tree, but
-// still retains that entire text in memory. Streaming does not guarantee constant
-// memory: selected values, candidates, subtrees and buffers must fit in memory,
-// and Collect additionally retains all results.
+// Named descendant queries such as $..id and $..items[*].id can stream
+// directly from a reader or decoder. Matches inside an object may still wait
+// for the object's own match or closing delimiter to preserve result order.
+// Unsupported descendant shapes and slices with a negative step are evaluated
+// in memory on the current subtree, together with the segments after them.
+//
+// For filters referring to the root ($), [FromJSON] with default options can
+// retain just the referenced fields when each reference starts with a child
+// name and the query supports byte evaluation. [FromReader] and [FromDecoder]
+// also support sibling references for a named filter target. If the target
+// appears first, its full JSON text is buffered until the dependencies arrive
+// or the root object closes. Other root-referencing queries decode the whole
+// document.
+//
+// Selecting $ with Nodes or Values requires the whole decoded value; Raw can
+// return the whole input text without decoding a Value tree, but still retains
+// that entire text in memory. Streaming does not guarantee constant memory:
+// selected values, candidates, subtrees and buffers must fit in memory, and
+// Collect additionally retains all results.
 //
 // How a query is split between streaming and in-memory evaluation is not part of
 // the API and may change. Whole-input validation does not decode every number:

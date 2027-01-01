@@ -103,8 +103,8 @@ type streamer struct {
 	segs     []*segment
 	plans    []segmentPlan
 	prefix   int
-	keptTail tailPlan // direct-tail optimization within the streamed prefix
-	rest     walker   // evaluates the segments after the prefix in memory
+	keptTail tailPlan   // direct-tail optimization within the streamed prefix
+	rest     streamTail // reusable state for the in-memory continuation
 	// locs allocates the locations of the nodes of the streamed prefix; rest
 	// has its own arena for the locations of the segments after it.
 	locs  locArena
@@ -156,17 +156,26 @@ type streamer struct {
 	rawResult []byte
 }
 
+// A suffix without compiled plans always resumes in memory. Keep its walker
+// in the same allocation; token-only paths skip the collection builders.
+type streamerWithWalker struct {
+	streamer
+	w walker
+}
+
 func (p *Path) newStreamer(dec *jsontext.Decoder, yield func(Node, error) bool, yieldValue func(*Value, error) bool) *streamer {
-	s := &streamer{
-		dec:        dec,
-		segs:       p.q.segments,
-		plans:      p.plan.segments,
-		prefix:     p.plan.streamPrefix(),
-		keptTail:   p.plan.keptTail(),
-		yield:      yield,
-		yieldValue: yieldValue,
+	var s *streamer
+	if len(p.plan.segments) < len(p.q.segments) {
+		both := new(streamerWithWalker)
+		s = &both.streamer
+		s.rest.w = &both.w
+	} else {
+		s = new(streamer)
 	}
-	s.rest = walker{segs: s.segs, yield: s.yieldNode, lazy: p.q.lazy}
+	s.dec, s.segs, s.plans = dec, p.q.segments, p.plan.segments
+	s.prefix, s.keptTail = p.plan.streamPrefix(), p.plan.keptTail()
+	s.yield, s.yieldValue = yield, yieldValue
+	s.rest.lazy = p.q.lazy
 	s.start = rootLocation
 	if yieldValue != nil {
 		s.start = nil
@@ -349,8 +358,35 @@ func (s *streamer) eachChild(visit func(tok jsontext.Token, j int64) bool) (coun
 // the path: the segments evaluated in memory then add their own steps, and only
 // for the nodes they emit.
 func (s *streamer) emit(v *Value, loc *location, i int) bool {
-	s.rest.start(loc)
-	return s.rest.walk(i, v)
+	if i == len(s.segs) {
+		return s.yieldNode(Node{Value: v, loc: loc})
+	}
+	w := s.tailWalker()
+	w.start(loc)
+	return w.walk(i, v)
+}
+
+// streamTail holds the state shared by successive in-memory walks.
+type streamTail struct {
+	root    *Value
+	lazy    bool
+	w       *walker
+	pending *pendingQueue // non-nil only while walking a blocked descendant
+}
+
+// Initialize the continuation once, after any projected root is available.
+// Buffered hits may need a walker even for an otherwise streamable path.
+func (s *streamer) tailWalker() *walker {
+	w := s.rest.w
+	if w == nil {
+		w = new(walker)
+		s.rest.w = w
+	}
+	if w.stream == nil {
+		w.root, w.segs, w.lazy = s.rest.root, s.segs, s.rest.lazy
+		w.stream, w.mode = s, streamNodes
+	}
+	return w
 }
 
 // decode reads the next value of the decoder, which goes on to be evaluated.
@@ -396,6 +432,9 @@ func (s *streamer) value(i int, loc *location) bool {
 			boundary := &s.plans[i]
 			if boundary.rootInputs > 0 {
 				return s.rootFilter(loc)
+			}
+			if boundary.descNameOnly {
+				return s.descendTokens(i, loc, descendantPlan{kind: descName, name: boundary.names.keys[0]})
 			}
 			if boundary.descendant != nil {
 				return s.descendTokens(i, loc, *boundary.descendant)

@@ -49,6 +49,9 @@ type segmentPlan struct {
 	// function or cache candidate text, so its candidate may be decoded into
 	// the reusable checkpointable result arena and rolled back on a miss.
 	tempPred bool
+	// descNameOnly selects the terminal named descendant executor without
+	// allocating a separate plan. The member name is already in names.
+	descNameOnly bool
 	// rootInputs is the number of distinct sibling fields needed by the
 	// token root filter, or zero if this optimization does not apply.
 	rootInputs int32
@@ -287,7 +290,14 @@ func compileTokenBoundary(segs []*segment, plans []segmentPlan, prefix int) {
 		plans[0].rootInputs = planRootFilter(segs, plans, root)
 	} else if segs[prefix].descendant {
 		if plan, ok := planDescendant(segs[prefix:]); ok {
-			plans[prefix].descendant = &plan
+			if plan.kind == descName {
+				plans[prefix].descNameOnly = true
+			} else {
+				// Taking &plan would make it escape even on the descName path.
+				// Copy here so only the branch that stores a plan allocates.
+				copy := plan
+				plans[prefix].descendant = &copy
+			}
 		}
 	}
 }
