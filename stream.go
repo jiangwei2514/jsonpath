@@ -382,24 +382,11 @@ func (s *streamer) tailWalker() *walker {
 		w = new(walker)
 		s.rest.w = w
 	}
-	if w.yield == nil {
+	if w.stream == nil {
 		w.root, w.segs, w.lazy = s.rest.root, s.segs, s.rest.lazy
-		// Only descendant walks can be blocked by an unresolved ancestor.
-		if w.lazy {
-			w.yield = s.yieldTail
-		} else {
-			w.yield = s.yieldNode
-		}
+		w.stream, w.mode = s, streamNodes
 	}
 	return w
-}
-
-func (s *streamer) yieldTail(n Node) bool {
-	if q := s.rest.pending; q != nil {
-		q.add(n)
-		return true
-	}
-	return s.yieldNode(n)
 }
 
 // decode reads the next value of the decoder, which goes on to be evaluated.
